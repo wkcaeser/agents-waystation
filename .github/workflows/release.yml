@@ -111,7 +111,7 @@ jobs:
           CGO_ENABLED=0 GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
             go build -trimpath -o "dist/${prefix}_waystation-connector${ext}" ./src/services/connector/cmd/waystation-connector
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: waystation-go-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/${{ matrix.os }}-${{ matrix.arch }}_*

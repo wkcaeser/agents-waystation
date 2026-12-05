@@ -43,7 +43,7 @@ jobs:
         run: ./scripts/build-sidecar.sh
       - name: Build Tauri app
         run: pnpm --filter @waystation/desktop-shell build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: waystation-windows
           path: |
@@ -148,7 +148,7 @@ jobs:
             --out "$OUT" "$APK"
           "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT" | head -4
           echo "APK=$OUT" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: waystation-android-preview
           path: |
