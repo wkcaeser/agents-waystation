@@ -352,6 +352,9 @@ cpSync(join(root, 'icon.png'), join(out, 'icon.png'))
 // client IDs through the environment and the shells fall back to the browser
 // flow when they are empty.
 const clientConfig = {
+  // Server the packaged shells point at on first run. Forks can override this
+  // without editing HTML: WAYSTATION_DEFAULT_SERVER_URL=https://example.com.
+  defaultServerUrl: process.env.WAYSTATION_DEFAULT_SERVER_URL ?? 'https://aw.wkcaeser.top',
   googleAndroidClientId: process.env.WAYSTATION_GOOGLE_ANDROID_CLIENT_ID ?? '',
   googleDesktopClientId: process.env.WAYSTATION_GOOGLE_DESKTOP_CLIENT_ID ?? '',
   googleDesktopClientSecret: process.env.WAYSTATION_GOOGLE_DESKTOP_CLIENT_SECRET ?? '',

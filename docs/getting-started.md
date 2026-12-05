@@ -1,10 +1,11 @@
 # Getting started
 
 This guide takes a clean machine to a first agent session visible in the web
-client. The recommended path is Docker Compose; a source checkout is described
-at the end.
+client. You can start on the hosted instance in under a minute, or self-host
+with Docker Compose (recommended for private code); a source checkout is
+described at the end.
 
-Agents Waystation is at **0.1.1 preview**. Desktop installers are unsigned, the
+Agents Waystation is at **0.1.2 preview**. Desktop installers are unsigned, the
 CI Android APK is debug-signed, and the web client is Chinese-first (English
 strings are included).
 
@@ -12,12 +13,27 @@ strings are included).
 
 | Requirement | Notes |
 | --- | --- |
-| Docker Engine with Compose v2 | For the quick start; `docker compose version` must work |
-| A free port | `8080` by default; override with `WAYSTATION_PORT` |
+| Docker Engine with Compose v2 (Option B) | `docker compose version` must work |
+| A free port (Option B) | `8080` by default; override with `WAYSTATION_PORT` |
 | A machine to control | It needs the agent CLI you want to use (Codex, Claude Code, DSH or an ACP agent) |
 | Linux or macOS for the Connector | The shell installer targets Linux/macOS; Windows uses the PowerShell installer. The server runs anywhere Docker runs |
 
-## 1. Start the server
+## Option A: use the hosted instance
+
+Open [https://aw.wkcaeser.top](https://aw.wkcaeser.top) and register an account.
+Registration is open and requires email verification; Google sign-in is enabled
+when the instance is configured for it. Then continue with
+[Create the first account](#2-create-the-first-account) — the rest of the flow
+is identical.
+
+The hosted instance is a best-effort preview run by the maintainer: no
+availability guarantee, no data-retention guarantee, and a shared server. Use it
+to evaluate the product; self-host for private repositories, credentials or
+long-lived use. Desktop and Android packages default to this server.
+
+## Option B: self-host with Docker Compose
+
+### Start the server
 
 ```bash
 git clone https://github.com/wkcaeser/agents-waystation.git

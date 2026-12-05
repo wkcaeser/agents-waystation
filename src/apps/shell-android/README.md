@@ -20,7 +20,7 @@ pnpm --filter @waystation/desktop-shell exec tauri android init --ci
 node scripts/android-patch-manifest.mjs
 pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
   --target aarch64 \
-  --config '{"version":"0.1.1","bundle":{"android":{"versionCode":1001}}}'
+  --config '{"version":"0.1.2","bundle":{"android":{"versionCode":1001}}}'
 ```
 
 Sign the resulting `*-release-unsigned.apk` with `apksigner` before installing

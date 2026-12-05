@@ -1,6 +1,6 @@
 [package]
 name = "waystation-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "Agents Waystation desktop host"
 authors = ["wk"]
 edition = "2021"

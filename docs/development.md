@@ -78,6 +78,16 @@ runtime in the product; `make dev-client` no longer exists. The build also
 emits `connect.html`, `shell.html`, `settings.html`, `client-config.js` and the
 service worker, and copies the shell assets into `dist`.
 
+`client-config.js` carries build-time client settings and is generated, never
+edited. A fork (or a private build) can override them through the environment:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `WAYSTATION_DEFAULT_SERVER_URL` | `https://aw.wkcaeser.top` | Server pre-filled on the desktop/Android Connect screen (users can change it) |
+| `WAYSTATION_GOOGLE_ANDROID_CLIENT_ID` | empty | Android Credential Manager client; empty falls back to the browser Google flow |
+| `WAYSTATION_GOOGLE_DESKTOP_CLIENT_ID` | empty | Desktop native Google sign-in audience |
+| `WAYSTATION_GOOGLE_DESKTOP_CLIENT_SECRET` | empty | Installed-app OAuth client secret for the desktop native flow |
+
 The server serves that directory at the origin root, using `WAYSTATION_WEB_DIR`
 (default `src/apps/client/dist`). Rebuild and restart deployments that use the
 Docker image after client changes, and refresh the browser after a local
@@ -150,7 +160,7 @@ needs tests.
 `version.json` is the single release source:
 
 ```json
-{ "version": "0.1.1", "channel": "preview", "protocol": "2" }
+{ "version": "0.1.2", "channel": "preview", "protocol": "2" }
 ```
 
 `python3 scripts/version.py --check` (also part of `make check`) requires these
@@ -162,7 +172,7 @@ literals to match it:
 - `src/apps/client/src/aw-services.client.ts` (`BRAND_VERSION`)
 
 The Android `versionCode` is derived in CI as
-`major * 1_000_000 + minor * 1_000 + patch`, which is `1001` for `0.1.1`. It
+`major * 1_000_000 + minor * 1_000 + patch`, which is `1002` for `0.1.2`. It
 must never decrease: Android rejects an upgrade whose `versionCode` is lower
 than the installed APK's.
 

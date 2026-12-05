@@ -325,7 +325,11 @@ client identifiers are compiled into `client-config.js` at build time from
 the server's browser Google flow. The desktop client secret belongs to an
 installed-app OAuth client (not confidential) and is never committed.
 
-The server URL is entered on the shells' local Connect screen and stored in the
+The first-run server URL is also build-time configuration
+(`WAYSTATION_DEFAULT_SERVER_URL`, default `https://aw.wkcaeser.top`). Official
+packages point at the hosted instance; a fork sets the variable to its own
+server, and the value is never a secret. Users can override it at any time on
+the Connect screen (**Change server**), and the choice is stored in the
 WebView's local storage. Android accepts cleartext `http://` for LAN/loopback
 servers; use HTTPS beyond a trusted network. See [Desktop app](desktop.md) and
 [Android app](android.md).

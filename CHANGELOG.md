@@ -2,12 +2,32 @@
 
 All notable user-visible changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
-[Semantic Versioning](https://semver.org/). Agents Waystation 0.1.1 is the first
-public release.
+[Semantic Versioning](https://semver.org/). Agents Waystation 0.1.2 is the
+current public release.
 
 ## [Unreleased]
 
 No changes yet.
+
+## [0.1.2] - 2026-12-05
+
+### Changed
+
+- **Packaged clients default to the hosted instance.** The Windows/macOS desktop
+  app and the Android app now open the Connect screen pointed at
+  `https://aw.wkcaeser.top`, so a fresh download can sign in without typing a
+  server address. Choose **Change server** to point at your own deployment.
+  Fork builds can override the default with
+  `WAYSTATION_DEFAULT_SERVER_URL` at build time.
+- Desktop and Android release assets are attached to the GitHub release so the
+  download page contains installable packages, not only Go binaries.
+
+### Added
+
+- A "try the hosted instance" path in the README and getting-started guide,
+  including registration and data-retention expectations.
+- Release notes for 0.1.2 and hosted-instance documentation for the desktop and
+  Android clients.
 
 ## [0.1.1] - 2026-12-05
 
@@ -107,5 +127,6 @@ No changes yet.
 - No cloud-hosted agents: the server relays commands and mirrors history, but
   never runs an agent.
 
-[Unreleased]: https://github.com/wkcaeser/agents-waystation/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/wkcaeser/agents-waystation/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2
 [0.1.1]: https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1

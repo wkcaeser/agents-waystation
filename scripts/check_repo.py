@@ -50,7 +50,7 @@ REQUIRED = [
     "docs/queue.md",
     "docs/desktop.md",
     "docs/android.md",
-    "docs/releases/v0.1.1.md",
+    "docs/releases/v0.1.2.md",
     "src/README.md",
     "scripts/check_repo.py",
     ".github/workflows/ci.yml",

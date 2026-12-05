@@ -12,10 +12,12 @@ a Connector or scans local agent files on the phone.
 - `tauri.android.conf.json` replaces the desktop main window with
   `connect.html`, the local Connect screen, and explicitly disables the
   `externalBin` sidecar list.
-- On first launch, enter the server URL. The phone must be able to reach it:
-  `http://127.0.0.1:8080` means the phone itself, so use the server machine's
-  LAN address or an HTTPS domain. The URL is stored in the WebView's local
-  storage and reused on later launches.
+- On first launch the Connect screen is pre-filled with the hosted instance
+  (`https://aw.wkcaeser.top`) in official builds; tap **更改 / Change server** to
+  use your own. The phone must be able to reach the server: `http://127.0.0.1:8080`
+  means the phone itself, so use the server machine's LAN address or an HTTPS
+  domain. The URL is stored in the WebView's local storage and reused on later
+  launches.
 - After login, the WebView loads the server's web client. It is the same
   responsive UI as the browser and desktop builds, including sessions,
   approvals, steering, queueing, host monitoring and attachments.
@@ -67,7 +69,7 @@ node scripts/android-patch-manifest.mjs
 # 3. Build the arm64 release APK with the version and versionCode.
 pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
   --target aarch64 \
-  --config '{"version":"0.1.1","bundle":{"android":{"versionCode":1001}}}'
+  --config '{"version":"0.1.2","bundle":{"android":{"versionCode":1002}}}'
 ```
 
 `scripts/android-patch-manifest.mjs` is required before building. It:
@@ -130,7 +132,7 @@ with a `target` input (`both`, `windows`, or `android`). The Android job:
 
 - installs JDK 17, SDK 35, build-tools 35.0.0 and NDK 27.2.12479018;
 - derives `version` and `versionCode` from `version.json`
-  (`major * 1e6 + minor * 1e3 + patch`, so `1001` for `0.1.1`);
+  (`major * 1e6 + minor * 1e3 + patch`, so `1002` for `0.1.2`);
 - restores a shared debug keystore from the
   `ANDROID_DEBUG_KEYSTORE_BASE64` repository secret, or generates an ephemeral
   debug key when the secret is unset;

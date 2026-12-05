@@ -10,14 +10,16 @@ and it bundles a Go Connector so the machine it runs on can host agent sessions.
 ## How it starts
 
 The app product name is **Agents Waystation** and its bundle identifier is
-`com.wkcaeser.waystation`. The current preview is version `0.1.1` from
+`com.wkcaeser.waystation`. The current preview is version `0.1.2` from
 `version.json`.
 
 1. The frameless main window loads the bundled `shell.html`: title bar, window
    controls, tray menu and application menu.
 2. If a server was used before, the shell opens it directly in a content
    webview below the title bar. Otherwise it shows the bundled `connect.html`
-   screen (pictured above) and asks for the server URL.
+   screen (pictured above). Official builds pre-fill the hosted instance
+   (`https://aw.wkcaeser.top`); **Change server** points the app at your own
+   deployment.
 3. After login, the content webview stays on the server's web client. Closing
    the window hides the app to the tray; **Quit** in the menu really exits it.
 

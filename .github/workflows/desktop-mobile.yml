@@ -7,10 +7,12 @@ on:
         description: "Which package to build"
         type: choice
         options:
+          - all
           - both
           - windows
           - android
-        default: both
+          - macos
+        default: all
 
 permissions:
   contents: read
@@ -18,7 +20,7 @@ permissions:
 jobs:
   windows:
     name: Windows Tauri build
-    if: ${{ inputs.target == 'both' || inputs.target == 'windows' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'windows' }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -51,9 +53,46 @@ jobs:
             src/apps/shell-desktop/src-tauri/target/release/*.exe
           if-no-files-found: warn
 
+  macos:
+    name: macOS Tauri build (arm64)
+    if: ${{ inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'macos' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.15.0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/apps/shell-desktop/src-tauri -> target
+      - run: pnpm install --frozen-lockfile
+      - name: Build Connector sidecar
+        run: ./scripts/build-sidecar.sh
+      - name: Build Tauri app
+        run: pnpm --filter @waystation/desktop-shell build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waystation-macos-arm64
+          path: |
+            src/apps/shell-desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            src/apps/shell-desktop/src-tauri/target/release/bundle/macos/*.app
+          if-no-files-found: warn
+
   android:
     name: Android Tauri build (arm64)
-    if: ${{ inputs.target == 'both' || inputs.target == 'android' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'both' || inputs.target == 'android' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

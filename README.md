@@ -3,7 +3,7 @@
 **Run coding agents on the machines that own your code — and review, approve, and steer them from anywhere.**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1)
+[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -16,6 +16,12 @@ Agents Waystation is a self-hosted control plane for coding agents. Codex CLI,
 Claude Code, DeepSeek Harness (DSH), and ACP agents keep running where the
 repository, credentials, and toolchain already live. The server relays commands
 and mirrors conversation history; it never runs an agent in the cloud.
+
+> **Try the hosted instance:** [https://aw.wkcaeser.top](https://aw.wkcaeser.top)
+> — open registration with email verification. The desktop and Android packages
+> ship pointed at this server, so a fresh download can sign in immediately.
+> **Change server** points an app at your own deployment; self-hosting remains
+> the recommended path for private code.
 
 ## Why
 
@@ -72,14 +78,24 @@ cloud sandbox means copying code, secrets, and toolchains somewhere else.
 
 ![Connect screen](docs/images/connect-desktop.png)
 
-*The first-run Connect screen rendered by the desktop and Android shells. Enter any server URL, including a LAN or TLS origin.*
+*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL, including a LAN or TLS origin.*
 
 > **Preview packaging.** Desktop installers are unsigned, and the CI Android APK
-> is debug-signed. Install only from a source you trust, and expect warnings.
+> is debug-signed. A fresh install defaults to the hosted instance and can be
+> repointed with **Change server**. Install only from a source you trust, and
+> expect warnings.
 
 ## Quick Start
 
-### Docker Compose (recommended)
+### Use the hosted instance (fastest)
+
+Open [https://aw.wkcaeser.top](https://aw.wkcaeser.top), register an account
+(email verification; Google sign-in when configured), then use **Hosts → +
+Connect** to pair a machine. The desktop and Android packages already point at
+this server. It is a best-effort preview with no availability or data-retention
+guarantee — self-host for private repositories or long-lived use.
+
+### Self-host with Docker Compose (recommended for real use)
 
 You need Docker with Compose v2 and a free local port (default `8080`).
 
@@ -186,7 +202,7 @@ Connector flag. The settings most deployments touch first:
 
 ## Requirements and status
 
-**Agents Waystation 0.1.1 is a preview.** Interfaces and schemas may change. The
+**Agents Waystation 0.1.2 is a preview.** Interfaces and schemas may change. The
 server, web client, and Linux/macOS Connector are the supported path.
 
 | Area | Status |
@@ -196,6 +212,7 @@ server, web client, and Linux/macOS Connector are the supported path.
 | Windows Connector | Preview. Runs from a per-user startup entry; a native Windows service is not implemented. |
 | Desktop app | Windows/macOS preview. Installers are **unsigned**. |
 | Android app | Arm64 preview APK from CI is **debug-signed**. It is a viewer/controller. |
+| Hosted instance | [aw.wkcaeser.top](https://aw.wkcaeser.top) — best-effort preview, open registration; use it to try the product, self-host for anything private. |
 | iOS | Not supported. |
 | Scaling | Single server instance; multi-replica deployment is not supported. |
 | Language | The UI is currently Simplified Chinese; documentation is English. |
@@ -214,6 +231,7 @@ server, web client, and Linux/macOS Connector are the supported path.
 - [Desktop](docs/desktop.md) — Windows/macOS app, sidecar, and signing status.
 - [Android](docs/android.md) — APK build, Connect screen, and limitations.
 - [Development](docs/development.md) — build, tests, and repository layout.
+- [0.1.2 release notes](docs/releases/v0.1.2.md) — what changed in this release.
 - [Changelog](CHANGELOG.md) — what changed in each release.
 
 ## Contributing

@@ -4,7 +4,7 @@
 Usage::
 
     python3 scripts/artifact_manifest.py \\
-      --version 0.1.1 --component desktop --os windows --arch x64 \\
+      --version 0.1.2 --component desktop --os windows --arch x64 \\
       --git-sha "$GITHUB_SHA" --out-dir dist/bundle \\
       dist/bundle
 

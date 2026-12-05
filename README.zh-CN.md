@@ -3,7 +3,7 @@
 **让编码 Agent 运行在拥有你代码的机器上，并可从任意设备查看、审批和转向。**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1)
+[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -15,6 +15,10 @@
 Agents Waystation 是编码 Agent 的自托管控制面。Codex CLI、Claude Code、
 DeepSeek Harness（DSH）与 ACP Agent 继续运行在仓库、凭据和工具链所在的机器上。
 Server 只中继命令、镜像会话历史，绝不会在云端运行 Agent。
+
+> **直接试用托管实例：** [https://aw.wkcaeser.top](https://aw.wkcaeser.top)
+> ——开放注册，需邮箱验证。桌面与 Android 安装包默认指向该 Server，下载后登录即可
+> 使用；点 **更改服务器** 可改为你自己的部署。私有代码仍建议自托管。
 
 ## 为什么
 
@@ -71,15 +75,23 @@ Web 客户端始终由你自己的 Server 提供，因此所有 URL 天然同源
 
 ![首次连接页面](docs/images/connect-desktop.png)
 
-*桌面壳与 Android 壳渲染的首次启动 Connect 页面。可填写任意 Server 地址，包括
-局域网或 TLS 地址。*
+*桌面壳与 Android 壳渲染的首次启动 Connect 页面。官方安装包已预填托管实例地址；
+也可填写任意其他 Server 地址，包括局域网或 TLS 地址。*
 
 > **预览版打包说明。** 桌面安装包未签名，CI 产出的 Android APK 使用调试签名。
-> 只安装来自可信来源的包，并预期系统给出版本/来源警告。
+> 新安装默认连接托管实例，可点 **更改服务器** 改为自托管。只安装来自可信来源的包，
+> 并预期系统给出版本/来源警告。
 
 ## 快速开始
 
-### Docker Compose（推荐）
+### 使用托管实例（最快）
+
+打开 [https://aw.wkcaeser.top](https://aw.wkcaeser.top) 注册账号（需邮箱验证；
+配置了 Google 登录时也可用 Google），然后在 **主机 → + 连接** 生成配对码并连接
+一台机器。桌面与 Android 安装包已默认指向该 Server。该实例为尽力而为的预览服务，
+不保证可用性与数据保留；私有仓库或长期使用请自托管。
+
+### 使用 Docker Compose 自托管（正式使用推荐）
 
 需要 Docker Compose v2，以及一个空闲的本地端口（默认 `8080`）。
 
@@ -185,7 +197,7 @@ Server 配置全部来自环境变量，Connector 还接受命令行参数。完
 
 ## 环境要求与状态
 
-**Agents Waystation 0.1.1 是预览版。** 接口与数据结构可能变化。Server、Web
+**Agents Waystation 0.1.2 是预览版。** 接口与数据结构可能变化。Server、Web
 客户端以及 Linux/macOS Connector 是受支持的路径。
 
 | 范围 | 状态 |
@@ -195,6 +207,7 @@ Server 配置全部来自环境变量，Connector 还接受命令行参数。完
 | Windows Connector | 预览。通过当前用户登录启动项运行；尚未实现原生 Windows 服务。 |
 | 桌面应用 | Windows/macOS 预览。安装包**未签名**。 |
 | Android 应用 | CI 产出的 arm64 预览 APK 使用**调试签名**；仅作查看器/控制器。 |
+| 托管实例 | [aw.wkcaeser.top](https://aw.wkcaeser.top) ——尽力而为的预览服务，开放注册；用于试用，私有场景请自托管。 |
 | iOS | 不支持。 |
 | 横向扩展 | 单 Server 实例；不支持多副本部署。 |
 | 语言 | UI 目前为简体中文；文档为英文。 |
@@ -213,6 +226,7 @@ Server 配置全部来自环境变量，Connector 还接受命令行参数。完
 - [桌面端](docs/desktop.md) — Windows/macOS 应用、sidecar 与签名状态。
 - [Android](docs/android.md) — APK 构建、Connect 页面与限制。
 - [开发](docs/development.md) — 构建、测试与仓库结构。
+- [0.1.2 发布说明](docs/releases/v0.1.2.md) — 本次发布的变更。
 - [变更日志](CHANGELOG.md) — 每个版本的变更。
 
 ## 参与贡献

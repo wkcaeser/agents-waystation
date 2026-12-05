@@ -141,12 +141,16 @@
       var EMAIL_SERVER_KEY = 'waystation.loginEmailServer';
       var CLIENT_CONFIG = window.__WAYSTATION_CLIENT_CONFIG__ || {};
       var LOCAL_DEFAULT = 'http://127.0.0.1:8080';
+      // Official builds ship pointed at the public hosted instance; forks can
+      // override it with WAYSTATION_DEFAULT_SERVER_URL at build time.
+      var HOSTED_DEFAULT = CLIENT_CONFIG.defaultServerUrl || 'https://aw.wkcaeser.top';
       var AUTO_CONTINUE_DELAY_MS = 500;
 
       var card = document.getElementById('card');
       var serverSummary = document.getElementById('serverSummary');
       var serverEditor = document.getElementById('serverEditor');
       var serverInput = document.getElementById('server');
+      serverInput.placeholder = HOSTED_DEFAULT;
       var serverHost = document.getElementById('serverHost');
       var changeServer = document.getElementById('changeServer');
       var saveServer = document.getElementById('saveServer');
@@ -207,10 +211,10 @@
       }
 
       function platformDefault() {
-        // There is no hosted default: every deployment is self-hosted, so the
-        // shells start on the Connect screen and ask for the server URL.
+        // Packaged shells default to the hosted instance; a browser opening
+        // this page is already on a server, so it falls back to loopback.
         var agent = navigator.userAgent || '';
-        if (/Android/i.test(agent) || window.__TAURI_INTERNALS__) return '';
+        if (/Android/i.test(agent) || window.__TAURI_INTERNALS__) return HOSTED_DEFAULT;
         return LOCAL_DEFAULT;
       }
       function displayHost(value) {

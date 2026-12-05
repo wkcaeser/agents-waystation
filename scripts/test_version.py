@@ -7,7 +7,7 @@ import version
 
 
 class VersionCheckTests(unittest.TestCase):
-    def make_tree(self, version="0.1.1", tauri=None, cargo=None, connector=None, client=None):
+    def make_tree(self, version="0.1.2", tauri=None, cargo=None, connector=None, client=None):
         root = Path(tempfile.mkdtemp())
         (root / "version.json").write_text(json.dumps({"version": version}), encoding="utf-8")
         tauri_dir = root / "src/apps/shell-desktop/src-tauri"
@@ -29,10 +29,10 @@ class VersionCheckTests(unittest.TestCase):
     def test_matching_versions(self):
         root = self.make_tree()
         self.assertEqual(version.check(root), [])
-        self.assertEqual(version.read_tauri_version(root), "0.1.1")
-        self.assertEqual(version.read_cargo_version(root), "0.1.1")
-        self.assertEqual(version.read_connector_version(root), "0.1.1")
-        self.assertEqual(version.read_client_version(root), "0.1.1")
+        self.assertEqual(version.read_tauri_version(root), "0.1.2")
+        self.assertEqual(version.read_cargo_version(root), "0.1.2")
+        self.assertEqual(version.read_connector_version(root), "0.1.2")
+        self.assertEqual(version.read_client_version(root), "0.1.2")
 
     def test_drift_is_reported(self):
         root = self.make_tree(tauri="0.2.0", cargo="0.3.0")

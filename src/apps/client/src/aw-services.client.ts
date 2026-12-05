@@ -825,7 +825,7 @@ function createRowBadges() {
   }
 }
 
-const BRAND_VERSION = '0.1.1'
+const BRAND_VERSION = '0.1.2'
 const OPTION_STYLE = { background: '#1f1f23', color: '#f2f2f4' } as const
 
 /** Create-capable Host/Harness targets offered by the stock hero composer. */
