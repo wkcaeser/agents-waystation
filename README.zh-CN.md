@@ -8,6 +8,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+**下载：**[Windows 安装包](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
+[macOS（Apple 芯片）](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-macos.dmg) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
+[全部版本](https://github.com/wkcaeser/agents-waystation/releases)。安装包默认连接托管实例。
+
 ![Agents Waystation 会话界面](docs/images/web-session.png)
 
 *Web 客户端：实时工具调用、模型选择，原生 Codex 会话仍留在工作机上。*

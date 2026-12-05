@@ -8,6 +8,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+**Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
+[macOS (Apple silicon)](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-macos.dmg) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
+[all releases](https://github.com/wkcaeser/agents-waystation/releases). Packages default to the hosted instance.
+
 ![Agents Waystation conversation view](docs/images/web-session.png)
 
 *The web client: live tool calls, model selection, and the native Codex session staying on the working machine.*
