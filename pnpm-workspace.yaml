@@ -1,0 +1,5 @@
+packages:
+  - "src/apps/client"
+  - "src/apps/shell-desktop"
+  - "src/packages/protocol"
+  - "src/packages/client-core"

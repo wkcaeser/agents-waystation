@@ -1,0 +1,209 @@
+syntax = "proto3";
+
+package waystation.v2;
+
+import "waystation/v2/common.proto";
+import "waystation/v2/conversation.proto";
+
+option go_package = "waystation.dev/protocol/gen/go/waystation/v2;waystationv2";
+
+// Browser <-> Server sync frames.
+//
+// ServerFrame carries one of:
+//   * hello: protocol handshake with the event schema version;
+//   * events: replay or live append of ConversationEvent records in seq order;
+//   * snapshot: a contiguous window of a session log (latest complete turns);
+//   * fetch_result: an older contiguous page with an explicit terminator;
+//   * command_result / runtime / queue: non-timeline state;
+//   * resync: the client must re-subscribe because its cursor is not usable;
+//   * error / pong.
+message ClientFrame {
+  string request_id = 1;
+  oneof body {
+    AuthFrame auth = 10;
+    SubscribeFrame subscribe = 11;
+    UnsubscribeFrame unsubscribe = 12;
+    ClientAckFrame ack = 13;
+    FetchFrame fetch = 14;
+    CommandFrame command = 15;
+    PingFrame ping = 16;
+  }
+}
+
+message AuthFrame {
+  string ticket = 1;
+  string device_id = 2;
+  string protocol_version = 3;
+  string host_id = 4;
+}
+
+message SubscribeFrame {
+  string session_id = 1;
+  // Last seq the client has applied (0 when the session is opened cold). The
+  // server replays events after it when the cursor is inside the retained log,
+  // otherwise it answers with a window snapshot.
+  int64 after_seq = 2;
+}
+
+message UnsubscribeFrame {
+  string session_id = 1;
+}
+
+message ClientAckFrame {
+  string session_id = 1;
+  int64 seq = 2;
+}
+
+message FetchFrame {
+  // Older page request: the server returns events with seq < before_seq and an
+  // explicit has_more flag. `cursor` is the opaque history anchor returned by
+  // the previous snapshot/fetch_result; without it the server serves the
+  // retained window only.
+  string session_id = 1;
+  int64 before_seq = 2;
+  int32 limit = 3;
+  string cursor = 4;
+}
+
+message CommandFrame {
+  string command_id = 1;
+  string session_id = 2;
+  string host_id = 3;
+  string harness_id = 4;
+  string client_message_id = 5;
+  oneof command {
+    CreateSession create_session = 20;
+    SendMessage send_message = 21;
+    InterruptSession interrupt_session = 22;
+    RespondNotice respond_notice = 23;
+    UpdateSelection update_selection = 24;
+  }
+}
+
+message CreateSession {
+  string cwd = 1;
+  string initial_text = 2;
+  string model = 3;
+  string reasoning_effort = 4;
+  string permission_mode = 5;
+  repeated string attachment_ids = 6;
+}
+
+message SendMessage {
+  string text = 1;
+  repeated string attachment_ids = 2;
+  // queue (default) or steer.
+  string mode = 3;
+}
+
+message InterruptSession {}
+
+message RespondNotice {
+  string notice_id = 1;
+  int64 notice_revision = 2;
+  string option_id = 3;
+  string response_json = 4;
+}
+
+message UpdateSelection {
+  string catalog_revision = 1;
+  string selection_json = 2;
+}
+
+message ServerFrame {
+  string request_id = 1;
+  oneof body {
+    HelloFrame hello = 10;
+    SnapshotFrame snapshot = 11;
+    EventsFrame events = 12;
+    FetchResultFrame fetch_result = 13;
+    CommandResultFrame command_result = 14;
+    RuntimeStatusFrame runtime = 15;
+    QueueSnapshotFrame queue = 16;
+    ResyncFrame resync = 17;
+    ErrorFrame error = 18;
+    PongFrame pong = 19;
+    TransientDeltaFrame transient_delta = 20;
+  }
+}
+
+// TransientDeltaFrame carries live assistant deltas that are never persisted and
+// never assigned a seq. Clients fold them into the current message and drop them
+// on reconnect; the 5s durable checkpoint carries the same text.
+message TransientDeltaFrame {
+  string session_id = 1;
+  repeated ConversationEvent events = 2;
+}
+
+message HelloFrame {
+  // Wire protocol version, for example v2.
+  string protocol_version = 1;
+  // Event schema version; the client maps it to a DSH mapping revision.
+  string event_schema_version = 2;
+  string server_time = 3;
+  repeated string capabilities = 4;
+  int32 max_frame_bytes = 5;
+  string device_id = 6;
+}
+
+// Coverage describes how much of a session log the server currently holds.
+message Coverage {
+  int64 earliest_seq = 1;
+  int64 latest_seq = 2;
+  bool backfill_complete = 3;
+  // Retained window: the newest complete turns plus the open turn.
+  int64 hot_from_seq = 4;
+  // True when the Host confirmed there is no native history before the window.
+  bool history_known_to_start = 5;
+  string history_floor_turn_id = 6;
+}
+
+message SnapshotFrame {
+  string session_id = 1;
+  // Inclusive range of the returned contiguous window.
+  int64 from_seq = 2;
+  int64 to_seq = 3;
+  repeated ConversationEvent events = 4;
+  // True when older complete turns exist before from_seq (a fetch can load
+  // them).
+  bool has_older = 5;
+  Coverage coverage = 6;
+  RuntimeStatusFrame runtime = 7;
+  QueueSnapshot queue = 8;
+  // Opaque anchor for the next older history page.
+  string history_cursor = 9;
+  // True when older native history exists and the Host is online.
+  bool history_available = 10;
+  bool host_online = 11;
+  // True while the server is materializing the window from the Host.
+  bool pending = 12;
+}
+
+message EventsFrame {
+  string session_id = 1;
+  repeated ConversationEvent events = 2;
+}
+
+message FetchResultFrame {
+  string session_id = 1;
+  repeated ConversationEvent events = 2;
+  // Explicit terminator: false means the log start was reached.
+  bool has_more = 3;
+  // Opaque anchor for the next older page.
+  string next_cursor = 4;
+  // A page larger than one frame is split into parts with the same page_id;
+  // done=true marks the last part.
+  string page_id = 5;
+  bool done = 6;
+}
+
+message QueueSnapshotFrame {
+  QueueSnapshot queue = 1;
+  string cause = 2;
+}
+
+message ResyncFrame {
+  string session_id = 1;
+  string reason = 2;
+  int64 required_from_seq = 3;
+}

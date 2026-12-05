@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-waystation",
+  "description": "Notification and core IPC permissions for the user-configured remote Waystation web client. Keep this capability minimal: shell execution stays local-only.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://*:*", "https://*:*"]
+  },
+  "permissions": [
+    "core:default",
+    "notification:default"
+  ]
+}

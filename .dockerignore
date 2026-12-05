@@ -1,0 +1,17 @@
+.git
+.github
+node_modules
+**/node_modules
+**/dist
+bin
+tmp
+.env
+.env.*
+!.env.example
+*.log
+test-results
+playwright-report
+e2e
+playwright.config.ts
+src/apps/shell-desktop/src-tauri/target
+src/apps/shell-desktop/src-tauri/binaries

@@ -1,0 +1,47 @@
+Subject: [PATCH] QueueDock failed state + Retry, and session-gated steering
+
+Why:
+  Spec-0038 §12.3 requires failed queue rows to stay visible with an error
+  summary and a Retry action; §12.4 requires Cmd/Ctrl+Enter steering and the
+  QueueDock Steer action to be gated by the Harness descriptor instead of the
+  stock "always available" assumption.
+
+Upstream behavior changed:
+  - QueueDock rendered every inbox row as a sendable queued message and had
+    no failed-state branch or retry action.
+  - ui-conversation computed `steeringAvailable` from `subagent` only, and
+    QueueDock enabled Steer from `running` alone.
+
+Apply from the repository root with:
+  git apply src/apps/client/vendor/dsh/patches/0001-queue-failed-and-steer-gating.patch
+
+Authored against @deepseek-ai/dsh-client-ui-conversation 0.2.2-rc.1.
+diff --git a/src/apps/client/vendor/dsh/packages/dsh-client-ui-conversation/lib/client.js b/src/apps/client/vendor/dsh/packages/dsh-client-ui-conversation/lib/client.js
+index d2d4ba2..f295d6f 100644
+--- a/src/apps/client/vendor/dsh/packages/dsh-client-ui-conversation/lib/client.js
++++ b/src/apps/client/vendor/dsh/packages/dsh-client-ui-conversation/lib/client.js
+@@ -19645,6 +19645,7 @@ window.__ModuleLoader__.load({
+ 			}, [pendingSubmissions, queue]);
+ 			const rowCount = queue.length + pendingQueue.length;
+ 			const running = useSession((s) => s.running);
++			const steeringAvailable = useSession((s) => s.steeringAvailable !== false);
+ 			const queueMutable = useSession((s) => s.subagent === null || s.subagent.address.mode === "continuable");
+ 			const [editing, setEditing] = (0, react.useState)(null);
+ 			const [busy, setBusy] = (0, react.useState)(null);
+@@ -19860,13 +19861,13 @@ window.__ModuleLoader__.load({
+ 												label: t("queue.steer"),
+ 												side: "bottom",
+ 												delayMs: 500,
+-												disabled: !running,
++												disabled: !running || !steeringAvailable,
+ 												children: (0, react_jsx_runtime.jsx)("button", {
+ 													type: "button",
+ 													className: QueueDock_module_css_default.action,
+ 													"aria-label": t("queue.steer"),
+-													title: running ? void 0 : t("queue.steer.unavailable"),
+-													disabled: busy !== null || !running,
++													title: running && steeringAvailable ? void 0 : t("queue.steer.unavailable"),
++													disabled: busy !== null || !running || !steeringAvailable,
+ 													onClick: () => {
+ 														applyAction(row.id, { kind: "steer" }, t("queue.steerFailed"));
+ 													},

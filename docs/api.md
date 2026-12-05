@@ -1,0 +1,272 @@
+# API and realtime protocol
+
+The Server exposes a JSON HTTP API under `/api/v1`, a small set of
+server-rendered portal pages, and one multiplexed WebSocket per client. JSON
+request and response fields are camelCase.
+
+- Browser requests authenticate with the HttpOnly `ws_session` cookie.
+- API clients may send `Authorization: Bearer <accessToken>`.
+- Connector routes authenticate with the paired Connector token.
+- Errors use one envelope; the optional `detail` is intended for operators.
+
+```json
+{"error":{"code":"unauthenticated","message":"authentication required","retryable":false}}
+```
+
+Protobuf definitions for the realtime protocol live in
+`src/packages/protocol/proto/waystation/v2`; generated Go and TypeScript
+bindings are under `src/packages/protocol/gen`.
+
+## Service and metadata
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/healthz` | Liveness probe |
+| GET | `/readyz` | PostgreSQL readiness; Redis is reported separately and is not fatal |
+| GET | `/metrics` | Prometheus text exposition. When `WAYSTATION_METRICS_TOKEN` is set it is always required; without one, only development exposes it. Unauthorized requests get 404 |
+| GET | `/api/v1/meta` | API/protocol version, server capabilities, Google sign-in availability |
+| GET | `/` | Static web client from `WAYSTATION_WEB_DIR`; returns a small JSON banner when the client is not built |
+| GET | `/h`, `/h/*` | Explicit 404 for the retired gateway prefix |
+
+`GET /api/v1/meta` returns:
+
+```json
+{
+  "apiVersion": "v1",
+  "protocolVersion": "v2",
+  "capabilities": ["host.desktop", "connector.wss", "events.v2", "snapshot.v2", "fetch.v2", "ack.v2", "runtime.v2", "backfill.v2", "command.v2", "session.selection", "notice.v2", "queue.v2", "steer"],
+  "serverTime": "2026-01-01T00:00:00Z",
+  "google": {"web": false, "desktopClientId": ""}
+}
+```
+
+`queue.v2` and `steer` are present only while the durable queue is enabled.
+
+## Portal and sign-in pages
+
+These routes return HTML or redirects, not JSON.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/portal` | Account portal |
+| GET, POST | `/portal/login` | Login page and form submit |
+| POST | `/portal/logout` | Clear portal session |
+| GET | `/login` | Login page |
+| GET, POST | `/portal/register` | Registration page and form submit |
+| GET | `/register` | Registration page |
+| GET | `/auth/email/verified` | Email verification result page |
+| GET | `/auth/google/link` | Google account link page |
+| POST | `/portal/google/link` | Confirm a Google link |
+| GET, POST | `/auth/google/native-link` | Native-client Google link page and confirm |
+| GET | `/auth/app/complete` | Complete a native app sign-in |
+| GET | `/auth/app/boot` | Consume the one-time hand-off and start the app session |
+
+## Authentication
+
+| Method | Path | Request / response |
+| --- | --- | --- |
+| POST | `/api/v1/auth/register` | `{email, password, displayName?, inviteCode?, deviceId?, deviceName?, platform?}`; 201 with `{accessToken, expiresIn, user, device}` |
+| POST | `/api/v1/auth/login` | `{email, password, deviceId?, deviceName?, platform?}`; 200 with the same token envelope |
+| POST | `/api/v1/auth/refresh` | Rotates the `ws_refresh` cookie; 200 with a fresh access token |
+| POST | `/api/v1/auth/logout` | Revokes the refresh-token family and clears cookies |
+| GET | `/api/v1/auth/me` | `{user:{id,email,displayName,emailVerified,locale}}` |
+| PATCH | `/api/v1/auth/me` | `{locale:"zh"|"en"}`; locale is the only mutable profile field |
+| GET | `/api/v1/auth/email/verify?token=` | Consumes a verification token and redirects to the result page |
+| POST | `/api/v1/auth/email/resend` | Sends another verification email; 202 with `expiresIn` and `resendAfterSeconds` |
+| GET | `/api/v1/auth/google/start` | Starts browser Google OIDC; 501 `google_not_configured` when disabled |
+| GET | `/api/v1/auth/google/callback` | OIDC callback |
+| POST | `/api/v1/auth/google/link` | Links a Google identity to the current account |
+| POST | `/api/v1/auth/google/native` | Native-app Google sign-in |
+
+Registration returns `201`, login `200`. `POST /api/v1/devices/pairing-code`
+requires a verified email and is rejected with `email_verification_required`
+otherwise.
+
+## Hosts, pairing and realtime access
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| POST | `/api/v1/devices/pairing-code` | — | Mint a one-time Connector pairing code; 201 `{code, expiresIn}` |
+| POST | `/api/v1/connectors/pair` | `{code, deviceId?, deviceName, hostname, platform, version, hostKind}` | Pair a Connector; returns `{connectorId, deviceId, userId, token, hostKind}` |
+| GET | `/api/v1/hosts` | — | Host catalog plus online state, harnesses, agents and the latest metrics summary |
+| GET | `/api/v1/hosts/metrics` | — | `{metrics:{<hostId>: summary}}` for every visible host |
+| GET | `/api/v1/hosts/{id}/details` | — | On-demand process/accelerator/Docker view from the online Connector |
+| PATCH | `/api/v1/hosts/{id}` | `{name}` | Rename a Host; name is at most 64 characters |
+| DELETE | `/api/v1/hosts/{id}` | — | Remove a Host and its derived rows; returns `{ok, uninstalled}` |
+| POST | `/api/v1/realtime/ticket` | `{hostId, deviceId?}` | Mint a single-use 60-second WTP ticket for that Host |
+| GET | `/api/present.host` | — | Stock client host probe; always reports `{name, available:false, fileManager:null}` |
+
+`uninstalled` is `true` only when an online Connector advertised
+`uninstall.v1` and acknowledged the self-uninstall request. An offline Host is
+still removed server-side. See [Host monitoring](monitoring.md) for the metrics
+payloads and error codes.
+
+## Files
+
+| Method | Path | Query | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/file` | `path=` (absolute), `hostId?`, `sessionId?` | Stream one Host file through the online Connector |
+| GET | `/api/v1/files` | same | Alias of `/api/file` |
+| GET | `/api/v1/sessions/{id}/files` | — | `{files:[{path, name, turnId?, turnIndex?}]}` derived from tool calls |
+
+The download is a normal authenticated response with
+`Content-Disposition: attachment`; frames are 1 MiB and the Server caps one
+download at 256 MiB. See [Host files](files.md).
+
+## Sessions and the durable queue
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/sessions` | `hostId?` | `{sessions:[...]}` with runtime status (up to 100) |
+| GET | `/api/v1/sessions/{id}` | — | Session detail, runtime and (when enabled) the queue snapshot |
+| POST | `/api/v1/sessions/{id}/read` | `{seq}` | Advance the shared read cursor |
+| POST | `/api/v1/sessions/{id}/archive` | — | Archive |
+| POST | `/api/v1/sessions/{id}/unarchive` | — | Unarchive |
+| GET | `/api/v1/sessions/{id}/queue` | — | Inbox snapshot `{sessionId, revision, items[]}` |
+| POST | `/api/v1/sessions/{id}/queue` | `{clientItemId, content[], prepend?}` | Enqueue one row; 201, or 200 for an idempotent replay |
+| PATCH | `/api/v1/sessions/{id}/queue/{itemId}` | `{revision, content[]}` | Edit a queued or failed row (CAS on revision) |
+| DELETE | `/api/v1/sessions/{id}/queue/{itemId}` | `revision=` | Remove one row (idempotent for terminal rows) |
+| DELETE | `/api/v1/sessions/{id}/queue` | `all=true` | Cancel every queued or failed row |
+| POST | `/api/v1/sessions/{id}/queue/{itemId}/retry` | `{revision}` | Move a failed row back to queued |
+| POST | `/api/v1/sessions/{id}/queue/{itemId}/steer` | `{revision}` | Inject a queued row into the active turn; 202 with `{commandId, itemId}` |
+
+`content[]` blocks are `{type:"text", text}` or
+`{type:"image"|"file", assetId, mime?, name?}`. Queue routes answer 404
+`host_queue_disabled` when `WAYSTATION_HOST_QUEUE=0`. The queue snapshot lists
+only queued and failed rows. See [Durable send queue](queue.md) for limits,
+states, steering rules and every queue error code.
+
+## Push notifications
+
+| Method | Path | Body | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/push/config` | — | `{enabled}` plus `vapidPublicKey` when enabled |
+| POST | `/api/v1/push/subscriptions` | `{endpoint, keys:{p256dh, auth}}` | Register a browser push subscription; 201 |
+| DELETE | `/api/v1/push/subscriptions` | `{endpoint}` or `?endpoint=` | Remove a subscription |
+
+Push requires VAPID keys to survive a Server restart; without configured keys
+the Server uses ephemeral keys and warns. Notifications are sent only when the
+account has no online browser, and payloads are `{title, body, tag, url}`. The
+client registers the shipped `/sw.js` service worker.
+
+## Assets (attachments)
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| POST | `/api/v1/assets` | `multipart/form-data` with `file` and optional `sessionId` | Upload as the signed-in user |
+| POST | `/api/v1/connector/assets` | `multipart/form-data` with `file` and required `sessionId` | Connector-only image upload bound to its Host |
+| GET | `/api/v1/assets/{id}` | — | `{id, name, mime, size, sha256, url, thumbnailUrl:null}` |
+| GET | `/api/v1/assets/{id}/content` | `expires=`, `sig=` | Signed content URL; unauthenticated but only valid while the signature lasts |
+| DELETE | `/api/v1/assets/{id}` | — | Delete metadata and the object when no other reference remains; 409 `asset_in_use` while a queued prompt references it |
+
+Uploads are content-sniffed against the allowed MIME list and limited by image
+and generic size caps. Deleting an asset that is still referenced by a queued
+prompt fails with `asset_in_use`.
+
+## Realtime (WTP v2)
+
+| Endpoint | Who | Subprotocol |
+| --- | --- | --- |
+| `GET /api/v1/realtime` | Browsers, desktop and Android shells | `waystation.v2` |
+| `GET /api/v1/connector/ws` | Connectors | `waystation.v2` |
+
+The browser socket is authenticated by the first frame (`auth`), which carries
+a ticket or access token and the device id. The HTTP handshake can also carry
+the session cookie. Unauthenticated sockets are closed with a policy violation.
+
+### Client → Server frames
+
+| Frame | Purpose |
+| --- | --- |
+| `auth` | Authenticate the connection |
+| `subscribe` | Subscribe to a session, optionally after a known `seq` |
+| `unsubscribe` | Stop receiving a session |
+| `ack` | Acknowledge the highest applied `seq` |
+| `fetch` | Load an older page (`before_seq`, `limit`, `cursor`) |
+| `command` | Create a session, send a message, interrupt, answer a notice or update model selection |
+| `ping` | RTT / liveness |
+
+### Server → Client frames
+
+| Frame | Purpose |
+| --- | --- |
+| `hello` | Protocol version, event-schema version, capabilities, frame budget |
+| `snapshot` | Contiguous window plus coverage, runtime, queue and history anchors |
+| `events` | Replay or live append in `seq` order |
+| `transient_delta` | Live assistant text; never sequenced or persisted |
+| `fetch_result` | Older page; split parts share `page_id`, last part has `done=true` |
+| `command_result` | Terminal or intermediate command state |
+| `runtime` | Session runtime status |
+| `queue` | Durable queue snapshot |
+| `resync` | Cursor unusable; re-subscribe from the required `seq` |
+| `error` | `{code,message,retryable}` for the request id |
+| `pong` | Ping response |
+
+### Commands
+
+| Command | Fields |
+| --- | --- |
+| `create_session` | `cwd`, `initial_text`, `model`, `reasoning_effort`, `permission_mode`, `attachment_ids` |
+| `send_message` | `text`, `attachment_ids`, `mode` (`queue` or `steer`) |
+| `interrupt_session` | — |
+| `respond_notice` | `notice_id`, `notice_revision`, `option_id`, `response_json` |
+| `update_selection` | `catalog_revision`, `selection_json` |
+
+Every command has a client-supplied `command_id`; the Server treats it as the
+idempotency key and returns the outcome as `command_result`.
+
+### Subscribe, replay and older pages
+
+- A subscription with `after_seq=0` receives a snapshot of the newest complete
+  turns. A cursor inside the retained window receives a replay of events after
+  it; a cursor that is too far behind or outside the window gets a fresh
+  snapshot instead. If a replay detects a hole in the retained log, the Server
+  sends `resync` so the client re-subscribes from a snapshot.
+- `fetch(before_seq, limit, cursor)` reads older events. Inside the retained
+  window it pages PostgreSQL. Below the window it relays a native page from the
+  Connector (`history.relay.v1`); those events are streamed, not stored, and
+  numbered below the live seq space. The `cursor` anchors the next native page
+  and is returned as `history_cursor` / `next_cursor`.
+- A page larger than one frame is split into several `fetch_result` frames with
+  the same `page_id`; only the last one has `done=true`.
+- `ack` advances the client's applied position; it does not delete server data.
+- `transient_delta` carries live text that may never be persisted; clients drop
+  it on reconnect and recover the same content from the periodic durable
+  `assistant/delta` checkpoint.
+
+### Capabilities and errors
+
+The Server advertises protocol capabilities in `hello`, and the full list
+(including `host.desktop` and `connector.wss`) in `GET /api/v1/meta`: see the
+list above. A Connector advertises `steer`, `conversation.v2`,
+`history.relay.v1`, `uninstall.v1`, `host.file.v1`, `host.metrics.v1` and
+`host.metrics.details.v1`, plus optional section capabilities such as
+`host.metrics.docker` and the vendor GPU capabilities.
+
+Realtime errors use the same `{code,message,retryable}` shape inside an `error`
+frame. Common codes include `invalid_frame`, `unauthorized`,
+`protocol_mismatch`, `session_not_found`, `session/not-running`,
+`session/steer-unavailable`, `history_unavailable`, `host_offline`,
+`host_timeout`, `host_busy` and `internal`.
+
+## Common HTTP error codes
+
+| Code | Typical status | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 400 | Malformed JSON, missing field or invalid parameter |
+| `unauthenticated` | 401 | No valid cookie, bearer token or ticket |
+| `invalid_credentials` | 401 | Wrong email/password |
+| `forbidden` | 403 | Authenticated but not allowed |
+| `not_found` | 404 | Resource missing or not visible to this account |
+| `session_not_found` | 404 | Session missing or not owned by this account |
+| `host_not_found` | 404 | Host missing or not owned by this account |
+| `host_offline` | 503 | The Host has no live Connector socket |
+| `internal` | 500 | Unexpected server failure; retryable where marked |
+| `db_unavailable` | 503 | `/readyz` cannot reach PostgreSQL |
+| `asset_not_found` | 404 | Attachment missing |
+| `asset_signature_invalid` | 403 | Signed content URL expired or tampered with |
+| `asset_in_use` | 409 | Attachment still referenced by a queued prompt |
+| `host_metrics_unavailable` | 503 | Connector offline or too old for host details |
+| `host_metrics_timeout` | 504 | Connector did not answer the details request in time |
+
+Queue-specific codes are documented in [Durable send queue](queue.md).

@@ -1,0 +1,1112 @@
+package internal
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
+)
+
+// Conversation Event Protocol v2 storage: append-only session_events plus
+// coverage, turn index and runtime. The server is the only writer: seq is
+// assigned inside one transaction per session and never changes afterwards.
+// Duplicate event ids are no-ops, so connector retries are always safe.
+
+const (
+	// stateRunning is one of the documented RuntimeStatusFrame states.
+	stateRunning         = "running"
+	stateWaitingApproval = "waiting_approval"
+	stateWaitingInput    = "waiting_input"
+	stateIdle            = "idle"
+	stateError           = "error"
+	stateInterrupted     = "interrupted"
+	stateUnknown         = "unknown"
+
+	// sessionEventChunk bounds one read page so a snapshot/replay never builds
+	// an unbounded slice in memory.
+	sessionEventChunk = 200
+	// sessionWindowDefaultTurns is the number of latest complete turns a first
+	// paint must contain.
+	sessionWindowDefaultTurns = 2
+	// sessionWindowDefaultEvents bounds one snapshot window. Window boundaries
+	// still land on complete turns; the cap only drops older turns.
+	sessionWindowDefaultEvents = 400
+	// sessionFetchDefaultLimit is the default page size for fetch(before_seq).
+	sessionFetchDefaultLimit = 100
+	// sessionFetchMaxLimit bounds one fetch page.
+	sessionFetchMaxLimit = 500
+	// sessionWindowMaxBytes bounds one snapshot/replay frame so a window can
+	// never approach the 256 KiB WTP frame limit (invariant 13). The transport
+	// trims further to its own configured budget.
+	sessionWindowMaxBytes = 200 * 1024
+	// sessionSeqBase is the first seq of a session log. A large base leaves room
+	// below the live window for history pages that are numbered backwards from
+	// the window start (client seq must stay positive and contiguous).
+	sessionSeqBase int64 = 1_000_000_000_000
+)
+
+// runtimeStateTTL is how long a "busy" runtime state stays authoritative
+// without an update from the connector. Once it expires readers see "unknown"
+// instead of a session that is Deep diving forever. A variable so tests can
+// shorten it.
+var runtimeStateTTL = 30 * time.Minute
+
+// sessionWriteLockStripes serializes ingestion per session in-process so the
+// post-commit broadcast order always matches seq order. Striping keeps the map
+// bounded; different sessions may share a stripe at the cost of parallelism.
+const sessionWriteLockStripes = 64
+
+var sessionWriteLocks [sessionWriteLockStripes]sync.Mutex
+
+// sessionWriteMu returns the in-process writer lock for one session. The
+// database row lock alone cannot order broadcasts across goroutines, so the
+// ingest caller holds this lock across commit and broadcast.
+func (s *Store) sessionWriteMu(sessionID string) *sync.Mutex {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(sessionID))
+	return &sessionWriteLocks[int(hasher.Sum32())%sessionWriteLockStripes]
+}
+
+// SessionWriteMu is the exported variant used by the WTP v2 handlers.
+func (s *Store) SessionWriteMu(sessionID string) *sync.Mutex { return s.sessionWriteMu(sessionID) }
+
+// SessionCoverage is the explicit coverage state of one session log.
+type SessionCoverage struct {
+	SessionID           string
+	EarliestSeq         int64
+	LatestSeq           int64
+	HotFromSeq          int64
+	BackfillComplete    bool
+	NativeFirstOrder    string
+	NativeLastOrder     string
+	BackfillPending     bool
+	BackfillRequestedAt time.Time
+	HistoryKnownToStart bool
+	HistoryFloorTurnID  string
+	HistoryLostTurnID   string
+}
+
+// IngestResult reports the outcome of one connector batch.
+type IngestResult struct {
+	// Written holds the accepted events in seq order with Seq assigned.
+	Written []*waystationv2.ConversationEvent
+	// HighestSeq is the highest seq now persisted for the session.
+	HighestSeq int64
+	// Duplicates counts events skipped because their event_id was known.
+	Duplicates int
+	// RuntimeEvent is the latest runtime_state event in this batch, if any.
+	RuntimeEvent *waystationv2.ConversationEvent
+	// BackfillComplete reports that this batch proved the native start.
+	BackfillComplete bool
+	// EvictedEvents counts events dropped by the turn-retention gate.
+	EvictedEvents int64
+}
+
+// ingestedEvent is one accepted event with its stored protojson encoding, kept
+// so derived indexes (session files) can reuse the exact persisted payload.
+type ingestedEvent struct {
+	event   *waystationv2.ConversationEvent
+	encoded []byte
+}
+
+// SessionWindow is a contiguous log window aligned to complete turns.
+type SessionWindow struct {
+	SessionID string
+	FromSeq   int64
+	ToSeq     int64
+	Events    []*waystationv2.ConversationEvent
+	HasOlder  bool
+	Coverage  SessionCoverage
+}
+
+// sessionEventScanColumns is the read projection. The canonical payload is the
+// protojson data column; seq always comes from the primary key.
+const sessionEventScanColumns = `seq, data`
+
+// decodeStoredSessionEvent decodes one session_events row.
+func decodeStoredSessionEvent(seq int64, data []byte) (*waystationv2.ConversationEvent, error) {
+	event := &waystationv2.ConversationEvent{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, event); err != nil {
+		return nil, fmt.Errorf("decode session event seq %d: %w", seq, err)
+	}
+	event.Seq = seq
+	return event, nil
+}
+
+// IngestSessionEvents appends one connector batch inside a single transaction.
+// It returns only accepted events; repeated event ids are counted and skipped.
+// Callers must hold Store.SessionWriteMu(sessionID) around this call and the
+// subsequent broadcast so subscribers observe strictly increasing seq.
+func (s *Store) IngestSessionEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart bool) (IngestResult, error) {
+	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, false)
+}
+
+// IngestSessionEventsWithStart is the windowed-materialization entry point: an
+// authoritative batch makes at_native_start decisive, so a window that starts
+// mid-history clears a previously (wrongly) recorded "known to start".
+func (s *Store) IngestSessionEventsWithStart(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, authoritativeStart bool) (IngestResult, error) {
+	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, authoritativeStart)
+}
+
+func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, authoritativeStart bool) (IngestResult, error) {
+	result := IngestResult{}
+	if strings.TrimSpace(sessionID) == "" {
+		return result, eventInvalid("", "session_id is required")
+	}
+	if len(events) > 0 {
+		for _, event := range events {
+			if err := validateConversationEvent(event); err != nil {
+				return result, err
+			}
+		}
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback(ctx)
+
+	var latestSeq, seqBase int64
+	var sessionCwd string
+	err = tx.QueryRow(ctx, `SELECT latest_seq, seq_base, COALESCE(cwd,'') FROM agent_sessions WHERE id=$1 AND host_id=$2 FOR UPDATE`, sessionID, hostID).Scan(&latestSeq, &seqBase, &sessionCwd)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return result, ErrNotFound
+	}
+	if err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO session_event_coverage(session_id) VALUES($1) ON CONFLICT (session_id) DO NOTHING`, sessionID); err != nil {
+		return result, err
+	}
+	// A session log starts at seq_base so historical pages can be numbered
+	// below the live window. The column is authoritative: the server writes it
+	// when a session row is created.
+	if latestSeq == 0 && seqBase > 0 {
+		latestSeq = seqBase
+	}
+
+	// De-duplicate the batch and drop ids already persisted for this session.
+	// The filtering must happen before seq assignment: skipping a row after
+	// assigning seqs would leave a hole in the log.
+	seen := make(map[string]struct{}, len(events))
+	unique := make([]*waystationv2.ConversationEvent, 0, len(events))
+	duplicates := 0
+	for _, event := range events {
+		id := event.GetEventId()
+		if _, ok := seen[id]; ok {
+			duplicates++
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, event)
+	}
+	if len(unique) > 0 {
+		ids := make([]string, 0, len(unique))
+		for _, event := range unique {
+			ids = append(ids, event.GetEventId())
+		}
+		rows, err := tx.Query(ctx, `SELECT event_id FROM session_events
+			WHERE session_id=$1 AND event_id = ANY($2)`, sessionID, ids)
+		if err != nil {
+			return result, err
+		}
+		existing := make(map[string]struct{}, len(unique))
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return result, err
+			}
+			existing[id] = struct{}{}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return result, err
+		}
+		for _, event := range unique {
+			if _, ok := existing[event.GetEventId()]; ok {
+				duplicates++
+			}
+		}
+		filtered := unique[:0]
+		for _, event := range unique {
+			if _, ok := existing[event.GetEventId()]; !ok {
+				filtered = append(filtered, event)
+			}
+		}
+		unique = filtered
+	}
+	result.Duplicates = duplicates
+
+	pending := make([]ingestedEvent, 0, len(unique))
+	for _, event := range unique {
+		candidate := latestSeq + 1
+		stored := proto.Clone(event).(*waystationv2.ConversationEvent)
+		stored.Seq = candidate
+		encoded, err := protojson.MarshalOptions{}.Marshal(stored)
+		if err != nil {
+			return result, eventInvalid(event.GetEventId(), "could not encode event: %v", err)
+		}
+		encoded = sanitizeEventJSON(encoded)
+		if len(encoded) > maxEventBytes {
+			return result, fmt.Errorf("%w: event %q is %d bytes (limit %d)", ErrEventTooLarge, event.GetEventId(), len(encoded), maxEventBytes)
+		}
+		latestSeq = candidate
+		pending = append(pending, ingestedEvent{event: stored, encoded: encoded})
+	}
+
+	// One multi-row INSERT keeps a 400-event batch to a handful of round trips.
+	// The per-session row lock and the pre-filter above make a conflict
+	// impossible; a mismatch aborts the transaction instead of leaving a hole.
+	const insertColumns = 13
+	for start := 0; start < len(pending); start += 500 {
+		end := start + 500
+		if end > len(pending) {
+			end = len(pending)
+		}
+		chunk := pending[start:end]
+		var builder strings.Builder
+		builder.WriteString(`INSERT INTO session_events
+			(session_id,seq,event_id,type,ts,turn_id,step_id,message_id,attempt_id,call_id,data,ignorable,source_ordinal) VALUES `)
+		args := make([]any, 0, len(chunk)*insertColumns)
+		for index, item := range chunk {
+			if index > 0 {
+				builder.WriteString(",")
+			}
+			base := index * insertColumns
+			builder.WriteString("(")
+			for column := 0; column < insertColumns; column++ {
+				if column > 0 {
+					builder.WriteString(",")
+				}
+				builder.WriteString("$")
+				builder.WriteString(strconv.Itoa(base + column + 1))
+			}
+			builder.WriteString(")")
+			event := item.event
+			args = append(args, sessionID, event.GetSeq(), event.GetEventId(), event.GetType(),
+				time.UnixMilli(event.GetTsUnixMs()).UTC(), event.GetTurnId(), event.GetStepId(),
+				event.GetMessageId(), event.GetAttemptId(), event.GetCallId(), item.encoded,
+				event.GetIgnorable(), event.GetSourceOrdinal())
+		}
+		builder.WriteString(` ON CONFLICT (session_id,event_id) DO NOTHING RETURNING seq`)
+		rows, err := tx.Query(ctx, builder.String(), args...)
+		if err != nil {
+			return result, err
+		}
+		accepted := 0
+		for rows.Next() {
+			accepted++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return result, err
+		}
+		if accepted != len(chunk) {
+			return result, fmt.Errorf("ingest conflict after pre-filter: %d of %d events accepted", accepted, len(chunk))
+		}
+	}
+
+	firstWrittenSeq := int64(0)
+	firstOrdinal := ""
+	firstTurnID := ""
+	sawTurnEnd := false
+	for _, item := range pending {
+		stored := item.event
+		if firstWrittenSeq == 0 {
+			firstWrittenSeq = stored.GetSeq()
+			firstOrdinal = stored.GetSourceOrdinal()
+			if stored.GetTurnId() != "" {
+				firstTurnID = stored.GetTurnId()
+			}
+		} else if firstTurnID == "" && stored.GetTurnId() != "" {
+			firstTurnID = stored.GetTurnId()
+		}
+		if stored.GetType() == eventTurnEnd {
+			sawTurnEnd = true
+		}
+		result.Written = append(result.Written, stored)
+		if err := applySessionEventIndexTx(ctx, tx, sessionID, stored); err != nil {
+			return result, err
+		}
+		if stored.GetType() == eventRuntimeState {
+			result.RuntimeEvent = stored
+		}
+	}
+	if err := s.upsertSessionFilesTx(ctx, tx, sessionID, sessionCwd, pending); err != nil {
+		return result, err
+	}
+
+	result.HighestSeq = latestSeq
+	if len(result.Written) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE agent_sessions
+			SET latest_seq=$2,
+			    earliest_seq=CASE WHEN earliest_seq=0 THEN $3 ELSE LEAST(earliest_seq,$3) END,
+			    last_event_at=now(),
+			    updated_at=now()
+			WHERE id=$1`, sessionID, latestSeq, firstWrittenSeq); err != nil {
+			return result, err
+		}
+		ordinalLast := strings.TrimSpace(latestSourceOrdinal)
+		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+			SET earliest_seq=CASE WHEN earliest_seq=0 THEN $2 ELSE LEAST(earliest_seq,$2) END,
+			    hot_from_seq=CASE WHEN hot_from_seq=0 THEN $2 ELSE LEAST(hot_from_seq,$2) END,
+			    latest_seq=GREATEST(latest_seq,$3),
+			    history_floor_turn_id=CASE WHEN history_floor_turn_id='' THEN $7 ELSE history_floor_turn_id END,
+			    native_first_ordinal=CASE WHEN native_first_ordinal='' AND $4<>'' THEN $4 ELSE native_first_ordinal END,
+			    native_last_ordinal=CASE WHEN $5<>'' THEN $5 ELSE native_last_ordinal END,
+			    backfill_complete=CASE WHEN $8 THEN $6 ELSE (backfill_complete OR $6) END,
+			    history_known_to_start=CASE WHEN $8 THEN $6 ELSE (history_known_to_start OR $6) END,
+			    backfill_requested_at=CASE WHEN $6 THEN NULL ELSE backfill_requested_at END,
+			    updated_at=now()
+			WHERE session_id=$1`, sessionID, firstWrittenSeq, latestSeq, firstOrdinal, ordinalLast, atNativeStart, firstTurnID, authoritativeStart); err != nil {
+			return result, err
+		}
+	} else if atNativeStart {
+		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+			SET backfill_complete=true, history_known_to_start=true, backfill_requested_at=NULL, updated_at=now()
+			WHERE session_id=$1`, sessionID); err != nil {
+			return result, err
+		}
+	}
+	if atNativeStart {
+		result.BackfillComplete = true
+	}
+	// Turn retention is enforced in the same transaction as the turn/end that
+	// made an older turn eligible (gate A).
+	if sawTurnEnd && len(result.Written) > 0 {
+		evicted, err := s.evictRetainedTurnsTx(ctx, tx, sessionID)
+		if err != nil {
+			return result, err
+		}
+		result.EvictedEvents = evicted
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// applySessionEventIndexTx maintains the derived tables for one persisted
+// event: turn boundaries, runtime state and queue/session metadata.
+func applySessionEventIndexTx(ctx context.Context, tx pgx.Tx, sessionID string, event *waystationv2.ConversationEvent) error {
+	switch event.GetType() {
+	case eventTurnStart:
+		turn := event.GetBody().GetTurnStart()
+		if _, err := tx.Exec(ctx, `INSERT INTO session_turn_index(session_id,turn_id,turn_index,start_seq,status)
+			VALUES($1,$2,$3,$4,'open')
+			ON CONFLICT (session_id,turn_id) DO UPDATE
+			SET turn_index=EXCLUDED.turn_index,
+			    start_seq=CASE WHEN session_turn_index.start_seq=0 THEN EXCLUDED.start_seq ELSE LEAST(session_turn_index.start_seq,EXCLUDED.start_seq) END,
+			    updated_at=now()`,
+			sessionID, event.GetTurnId(), int64(turn.GetTurnIndex()), event.GetSeq()); err != nil {
+			return err
+		}
+	case eventTurnEnd:
+		turn := event.GetBody().GetTurnEnd()
+		if _, err := tx.Exec(ctx, `INSERT INTO session_turn_index(session_id,turn_id,turn_index,start_seq,end_seq,status)
+			VALUES($1,$2,$3,0,$4,$5)
+			ON CONFLICT (session_id,turn_id) DO UPDATE
+			SET turn_index=EXCLUDED.turn_index,
+			    end_seq=EXCLUDED.end_seq,
+			    status=EXCLUDED.status,
+			    updated_at=now()`,
+			sessionID, event.GetTurnId(), int64(turn.GetTurnIndex()), event.GetSeq(), turn.GetReason()); err != nil {
+			return err
+		}
+		// A durable turn end is the authoritative "not running" fact; the
+		// connector's runtime frame may lag or be lost on disconnect.
+		if _, err := tx.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
+			VALUES($1,$2,$3,$4,$5)
+			ON CONFLICT (session_id) DO UPDATE
+			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
+			WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
+			sessionID, event.GetTurnId(), runtimeStateForTurnEnd(turn.GetReason()), turn.GetReason(),
+			time.UnixMilli(event.GetTsUnixMs()).UTC()); err != nil {
+			return err
+		}
+	case eventRuntimeState:
+		runtime := event.GetBody().GetRuntimeState()
+		state := strings.TrimSpace(runtime.GetState())
+		if state == "" {
+			state = stateUnknown
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
+			VALUES($1,$2,$3,$4,$5)
+			ON CONFLICT (session_id) DO UPDATE
+			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
+			WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
+			sessionID, event.GetTurnId(), state, runtime.GetReason(), time.UnixMilli(event.GetTsUnixMs()).UTC()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runtimeStateForTurnEnd maps a durable turn end reason onto the runtime state
+// the client should render. An aborted/interrupted/error turn must not keep
+// showing "running", but it also must not be reported as a clean idle turn.
+func runtimeStateForTurnEnd(reason string) string {
+	switch reason {
+	case turnReasonCompleted:
+		return stateIdle
+	case turnReasonAborted, turnReasonInterrupted:
+		return stateInterrupted
+	case turnReasonError, turnReasonMaxTokens:
+		return stateError
+	default:
+		return stateIdle
+	}
+}
+
+// IngestEvents is the Task/FR-B2 name for IngestSessionEvents; the WTP v2
+// connector handler calls this path.
+func (s *Store) IngestEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart bool) (IngestResult, error) {
+	return s.IngestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart)
+}
+
+// TimelineEventsBefore is the Task/FR-B4 name for the WTP v2 fetch(before_seq)
+// read path.
+func (s *Store) TimelineEventsBefore(ctx context.Context, sessionID string, beforeSeq int64, limit int) ([]*waystationv2.ConversationEvent, bool, error) {
+	return s.SessionEventsBefore(ctx, sessionID, beforeSeq, limit)
+}
+
+// SessionCoverageFor reads the explicit coverage row, falling back to the
+// session summary when the row does not exist yet.
+func (s *Store) SessionCoverageFor(ctx context.Context, sessionID string) (SessionCoverage, error) {
+	coverage := SessionCoverage{SessionID: sessionID}
+	var requested *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT c.earliest_seq,c.latest_seq,c.backfill_complete,
+			COALESCE(c.native_first_ordinal,''),COALESCE(c.native_last_ordinal,''),c.backfill_requested_at,
+			c.hot_from_seq,c.history_known_to_start,COALESCE(c.history_floor_turn_id,''),COALESCE(c.history_lost_before_turn_id,'')
+		FROM session_event_coverage c WHERE c.session_id=$1`, sessionID).
+		Scan(&coverage.EarliestSeq, &coverage.LatestSeq, &coverage.BackfillComplete,
+			&coverage.NativeFirstOrder, &coverage.NativeLastOrder, &requested,
+			&coverage.HotFromSeq, &coverage.HistoryKnownToStart, &coverage.HistoryFloorTurnID, &coverage.HistoryLostTurnID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The v2 coverage row is authoritative. Do not fall back to
+		// agent_sessions.latest_seq: that column still carries the legacy v1
+		// timeline sequence during the coexistence window, and treating it as a
+		// v2 head would fabricate a non-zero empty window (client rejects
+		// "empty snapshot must have to_seq 0").
+		return coverage, nil
+	}
+	if err != nil {
+		return coverage, err
+	}
+	coverage.BackfillPending = requested != nil
+	if requested != nil {
+		coverage.BackfillRequestedAt = requested.UTC()
+	}
+	return coverage, nil
+}
+
+// MarkBackfillRequested records that the server asked the connector for older
+// history, so a subsequent batch can be announced as a window refresh.
+func (s *Store) MarkBackfillRequested(ctx context.Context, sessionID string) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO session_event_coverage(session_id,backfill_requested_at,updated_at)
+		VALUES($1,now(),now())
+		ON CONFLICT (session_id) DO UPDATE SET backfill_requested_at=now(), updated_at=now()`, sessionID)
+	return err
+}
+
+// SessionEventsAfter returns up to limit events with seq > afterSeq and
+// seq <= upTo. The caller loops until fewer than limit rows come back.
+func (s *Store) SessionEventsAfter(ctx context.Context, sessionID string, afterSeq, upTo int64, limit int) ([]*waystationv2.ConversationEvent, error) {
+	if limit <= 0 || limit > sessionFetchMaxLimit {
+		limit = sessionEventChunk
+	}
+	if upTo <= 0 || upTo < afterSeq {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+sessionEventScanColumns+` FROM session_events
+		WHERE session_id=$1 AND seq>$2 AND seq<=$3 ORDER BY seq ASC LIMIT $4`, sessionID, afterSeq, upTo, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := make([]*waystationv2.ConversationEvent, 0, limit)
+	for rows.Next() {
+		var seq int64
+		var data []byte
+		if err := rows.Scan(&seq, &data); err != nil {
+			return nil, err
+		}
+		event, err := decodeStoredSessionEvent(seq, data)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// SessionEventsBefore returns the newest page of events with seq < beforeSeq,
+// ordered ascending, plus an explicit has_more flag. beforeSeq <= 0 means "from
+// the current head".
+func (s *Store) SessionEventsBefore(ctx context.Context, sessionID string, beforeSeq int64, limit int) ([]*waystationv2.ConversationEvent, bool, error) {
+	if limit <= 0 {
+		limit = sessionFetchDefaultLimit
+	}
+	if limit > sessionFetchMaxLimit {
+		limit = sessionFetchMaxLimit
+	}
+	if beforeSeq <= 0 {
+		var latest int64
+		if err := s.pool.QueryRow(ctx, `SELECT latest_seq FROM agent_sessions WHERE id=$1`, sessionID).Scan(&latest); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, false, ErrNotFound
+			}
+			return nil, false, err
+		}
+		beforeSeq = latest + 1
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+sessionEventScanColumns+` FROM session_events
+		WHERE session_id=$1 AND seq<$2 ORDER BY seq DESC LIMIT $3`, sessionID, beforeSeq, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	descending := make([]*waystationv2.ConversationEvent, 0, limit+1)
+	for rows.Next() {
+		var seq int64
+		var data []byte
+		if err := rows.Scan(&seq, &data); err != nil {
+			return nil, false, err
+		}
+		event, err := decodeStoredSessionEvent(seq, data)
+		if err != nil {
+			return nil, false, err
+		}
+		descending = append(descending, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(descending) > limit
+	if hasMore {
+		descending = descending[:limit]
+	}
+	for i, j := 0, len(descending)-1; i < j; i, j = i+1, j-1 {
+		descending[i], descending[j] = descending[j], descending[i]
+	}
+	return descending, hasMore, nil
+}
+
+// turnWindowRow is one complete turn used to compute a client window.
+type turnWindowRow struct {
+	StartSeq int64
+	EndSeq   int64
+}
+
+// WindowForClient returns the contiguous log window a first paint should show:
+// the latest maxTurns complete turns (bounded by maxEvents) ending at head.
+// Boundaries always fall on a turn/start seq, never on a message count.
+func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, maxTurns, maxEvents int) (SessionWindow, error) {
+	window := SessionWindow{SessionID: sessionID}
+	session, err := s.GetSession(ctx, userID, sessionID)
+	if err != nil {
+		return window, err
+	}
+	if maxTurns <= 0 {
+		maxTurns = sessionWindowDefaultTurns
+	}
+	if maxEvents <= 0 {
+		maxEvents = sessionWindowDefaultEvents
+	}
+	coverage, err := s.SessionCoverageFor(ctx, sessionID)
+	if err != nil {
+		return window, err
+	}
+	latest := coverage.LatestSeq
+	if latest == 0 && session.LatestSeq > 0 {
+		// Coexistence safety: a session with ingested v2 events always has a
+		// coverage row; this fallback only covers a transient row-before-ingest
+		// read where the legacy counter must not be trusted as a v2 head.
+		latest = 0
+	}
+	window.ToSeq = latest
+	window.Coverage = coverage
+	window.Coverage.LatestSeq = latest
+	earliest := coverage.EarliestSeq
+	if earliest == 0 && latest > 0 {
+		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(MIN(seq),0) FROM session_events WHERE session_id=$1`, sessionID).Scan(&earliest); err != nil {
+			return window, err
+		}
+	}
+	window.Coverage.EarliestSeq = earliest
+	if latest <= 0 {
+		return window, nil
+	}
+
+	turns, err := s.completeTurnsDescending(ctx, sessionID, maxTurns, maxEvents)
+	if err != nil {
+		return window, err
+	}
+	from := selectWindowStart(turns, latest, maxTurns, maxEvents)
+	if earliest > 0 && from < earliest {
+		from = earliest
+	}
+	window.FromSeq = from
+	window.HasOlder = windowHasOlder(from, earliest)
+	events, err := s.sessionEventsBetween(ctx, sessionID, from, latest)
+	if err != nil {
+		return window, err
+	}
+	if trimmedFrom, kept, older := trimWindowEventsToBudget(turns, events, earliest, sessionWindowMaxBytes); len(kept) > 0 {
+		window.FromSeq, window.Events, window.HasOlder = trimmedFrom, kept, older
+	}
+	return window, nil
+}
+
+// trimWindowEventsToBudget keeps the newest whole turns that fit in maxBytes.
+// Turn boundaries are preserved when a turn bound is available; the newest turn
+// is always kept even when it alone exceeds the budget (the transport layer then
+// still trims the frame).
+func trimWindowEventsToBudget(turns []turnWindowRow, events []*waystationv2.ConversationEvent, earliest int64, maxBytes int) (int64, []*waystationv2.ConversationEvent, bool) {
+	if len(events) == 0 {
+		return 0, events, false
+	}
+	if maxBytes <= 0 || len(turns) == 0 {
+		from := events[0].GetSeq()
+		return from, events, windowHasOlder(from, earliest)
+	}
+	sizes := make(map[int64]int, len(events))
+	for _, event := range events {
+		sizes[event.GetSeq()] = proto.Size(event) + 64
+	}
+	// Attribute each event to its turn once (events and turns are both in
+	// ascending seq order), then walk turns newest -> oldest keeping whole turns
+	// while the accumulated bytes fit and always keeping the newest turn.
+	turnBytes := make([]int, len(turns))
+	eventIndex := 0
+	for turnIndex, turn := range turns {
+		upper := int64(1<<63 - 1)
+		if turnIndex+1 < len(turns) {
+			upper = turns[turnIndex+1].StartSeq
+		}
+		for eventIndex < len(events) && events[eventIndex].GetSeq() < turn.StartSeq {
+			eventIndex++
+		}
+		for eventIndex < len(events) && events[eventIndex].GetSeq() < upper {
+			turnBytes[turnIndex] += sizes[events[eventIndex].GetSeq()]
+			eventIndex++
+		}
+	}
+	keepFrom := turns[len(turns)-1].StartSeq
+	total := 0
+	for index := len(turns) - 1; index >= 0; index-- {
+		if index < len(turns)-1 && total+turnBytes[index] > maxBytes {
+			break
+		}
+		total += turnBytes[index]
+		keepFrom = turns[index].StartSeq
+	}
+	if keepFrom <= events[0].GetSeq() {
+		return events[0].GetSeq(), events, windowHasOlder(events[0].GetSeq(), earliest)
+	}
+	kept := make([]*waystationv2.ConversationEvent, 0, len(events))
+	for _, event := range events {
+		if event.GetSeq() >= keepFrom {
+			kept = append(kept, event)
+		}
+	}
+	return keepFrom, kept, windowHasOlder(keepFrom, earliest)
+}
+
+// completeTurnsDescending returns at most maxTurns complete turn rows ordered
+// by start seq descending, bounded so the newest turn is never dropped for the
+// event cap. The returned slice is ordered oldest -> newest.
+func (s *Store) completeTurnsDescending(ctx context.Context, sessionID string, maxTurns, maxEvents int) ([]turnWindowRow, error) {
+	rows, err := s.pool.Query(ctx, `SELECT start_seq,end_seq FROM session_turn_index
+		WHERE session_id=$1 AND start_seq>0 AND end_seq>=start_seq
+		ORDER BY start_seq DESC LIMIT $2`, sessionID, maxTurns*4+8)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	selected := make([]turnWindowRow, 0, maxTurns)
+	events := int64(0)
+	for rows.Next() {
+		var turn turnWindowRow
+		if err := rows.Scan(&turn.StartSeq, &turn.EndSeq); err != nil {
+			return nil, err
+		}
+		if len(selected) >= maxTurns {
+			break
+		}
+		count := turn.EndSeq - turn.StartSeq + 1
+		if count < 1 {
+			count = 1
+		}
+		if len(selected) > 0 && events+count > int64(maxEvents) {
+			break
+		}
+		selected = append(selected, turn)
+		events += count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].StartSeq < selected[j].StartSeq })
+	return selected, nil
+}
+
+// selectWindowStart returns the seq a client window begins at. When complete
+// turns are known the boundary is the start of the oldest selected turn; when
+// none are known (a brand new or turn-less harness) it falls back to the tail
+// bounded by maxEvents. The boundary always lands on an event that exists.
+func selectWindowStart(turns []turnWindowRow, latest int64, maxTurns, maxEvents int) int64 {
+	if len(turns) > 0 {
+		return turns[0].StartSeq
+	}
+	if maxEvents <= 0 {
+		maxEvents = sessionWindowDefaultEvents
+	}
+	from := latest - int64(maxEvents) + 1
+	if from < 1 {
+		from = 1
+	}
+	return from
+}
+
+// windowHasOlder reports whether older events exist before the returned window.
+func windowHasOlder(fromSeq, earliestSeq int64) bool {
+	return earliestSeq > 0 && fromSeq > earliestSeq
+}
+
+// sessionEventsBetween loads a contiguous seq range ascending. It chunks the
+// query so a pathological window cannot allocate an unbounded slice.
+func (s *Store) sessionEventsBetween(ctx context.Context, sessionID string, fromSeq, toSeq int64) ([]*waystationv2.ConversationEvent, error) {
+	if toSeq < fromSeq {
+		return nil, nil
+	}
+	events := make([]*waystationv2.ConversationEvent, 0, sessionEventChunk)
+	cursor := fromSeq - 1
+	for cursor < toSeq {
+		page, err := s.SessionEventsAfter(ctx, sessionID, cursor, toSeq, sessionEventChunk)
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		events = append(events, page...)
+		cursor = page[len(page)-1].GetSeq()
+		if len(page) < sessionEventChunk {
+			break
+		}
+	}
+	return events, nil
+}
+
+// SessionEventsBeforeAligned returns one older page whose first event is a
+// complete-turn boundary (turn/start). A raw seq page can start mid-turn, which
+// would render a prompt-less answer after "Load earlier"; this expands the page
+// backwards to the containing turn when that stays within the fetch cap, and
+// otherwise advances the boundary to the next turn start (dropping the partial
+// turn from this page while has_more stays true, so the next fetch sees it).
+func (s *Store) SessionEventsBeforeAligned(ctx context.Context, sessionID string, beforeSeq int64, limit int) ([]*waystationv2.ConversationEvent, bool, error) {
+	events, hasMore, err := s.SessionEventsBefore(ctx, sessionID, beforeSeq, limit)
+	if err != nil || len(events) == 0 {
+		return events, hasMore, err
+	}
+	if events[0].GetType() == eventTurnStart {
+		return events, hasMore, nil
+	}
+	turnStart, err := s.sessionTurnStartAt(ctx, sessionID, events[0].GetSeq())
+	if err != nil || turnStart <= 0 || turnStart >= events[0].GetSeq() {
+		return events, hasMore, nil
+	}
+	prefix, err := s.sessionEventsBetween(ctx, sessionID, turnStart, events[0].GetSeq()-1)
+	if err != nil {
+		return events, hasMore, nil
+	}
+	if len(prefix)+len(events) <= sessionFetchMaxLimit {
+		merged := make([]*waystationv2.ConversationEvent, 0, len(prefix)+len(events))
+		merged = append(merged, prefix...)
+		merged = append(merged, events...)
+		return merged, hasMore, nil
+	}
+	// The complete turn does not fit: start at the next turn boundary instead
+	// and leave the partial turn for the following (older) fetch.
+	for index := 1; index < len(events); index++ {
+		if events[index].GetType() == eventTurnStart {
+			return events[index:], true, nil
+		}
+	}
+	// A single pathological turn larger than the page cap: keep the raw page
+	// rather than silently returning nothing.
+	return events, hasMore, nil
+}
+
+// sessionTurnStartAt finds the start seq of the complete turn containing seq.
+func (s *Store) sessionTurnStartAt(ctx context.Context, sessionID string, seq int64) (int64, error) {
+	var start int64
+	err := s.pool.QueryRow(ctx, `SELECT start_seq FROM session_turn_index
+		WHERE session_id=$1 AND start_seq>0 AND start_seq<=$2 AND end_seq>=$2
+		ORDER BY start_seq DESC LIMIT 1`, sessionID, seq).Scan(&start)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return start, err
+}
+
+// SessionRuntimeState reads the persisted runtime state and applies the TTL: a
+// busy state whose owner stopped updating it degrades to "unknown" for readers
+// instead of keeping a session running forever.
+func (s *Store) SessionRuntimeState(ctx context.Context, sessionID string) (*waystationv2.RuntimeStatusFrame, error) {
+	return s.sessionRuntimeStateAt(ctx, sessionID, time.Now().UTC(), runtimeStateTTL)
+}
+
+// sessionRuntimeStateAt is SessionRuntimeState with an injectable clock for
+// tests.
+func (s *Store) sessionRuntimeStateAt(ctx context.Context, sessionID string, now time.Time, ttl time.Duration) (*waystationv2.RuntimeStatusFrame, error) {
+	var turnID, state, reason string
+	var updated time.Time
+	err := s.pool.QueryRow(ctx, `SELECT turn_id,state,reason,updated_at FROM session_runtime WHERE session_id=$1`, sessionID).
+		Scan(&turnID, &state, &reason, &updated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	frame := &waystationv2.RuntimeStatusFrame{
+		SessionId:       sessionID,
+		TurnId:          turnID,
+		State:           state,
+		Reason:          reason,
+		UpdatedAtUnixMs: updated.UnixMilli(),
+		Source:          "connector",
+	}
+	if ttl > 0 && eventExpiredRuntimeState(state) && now.Sub(updated) > ttl {
+		frame.State = stateUnknown
+		frame.Reason = "runtime_expired"
+		frame.Source = "server"
+	}
+	return frame, nil
+}
+
+// UpsertSessionRuntime persists an authoritative runtime frame. Older frames
+// are ignored so an out-of-order connector retry cannot roll the state back.
+func (s *Store) UpsertSessionRuntime(ctx context.Context, frame *waystationv2.RuntimeStatusFrame) error {
+	if frame == nil || strings.TrimSpace(frame.GetSessionId()) == "" {
+		return errors.New("runtime frame session_id is required")
+	}
+	state := strings.TrimSpace(frame.GetState())
+	if state == "" {
+		state = stateUnknown
+	}
+	updated := frame.GetUpdatedAtUnixMs()
+	if updated <= 0 {
+		updated = time.Now().UnixMilli()
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
+		VALUES($1,$2,$3,$4,$5)
+		ON CONFLICT (session_id) DO UPDATE
+		SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
+		WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
+		frame.GetSessionId(), frame.GetTurnId(), state, frame.GetReason(), time.UnixMilli(updated).UTC())
+	return err
+}
+
+// DowngradeHostSessionsRuntime marks every busy session of one host as
+// interrupted. It runs when a connector disconnects so a crashed host cannot
+// leave sessions Deep diving forever.
+func (s *Store) DowngradeHostSessionsRuntime(ctx context.Context, hostID, reason string) ([]string, error) {
+	if strings.TrimSpace(hostID) == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "connector_disconnected"
+	}
+	rows, err := s.pool.Query(ctx, `UPDATE session_runtime r
+		SET state=$2, reason=$3, updated_at=now()
+		FROM agent_sessions s
+		WHERE r.session_id=s.id AND s.host_id=$1
+		  AND r.state IN ('running','working','active','busy','streaming','in_progress','pending','waiting_approval','waiting_input')
+		RETURNING r.session_id`, hostID, stateInterrupted, reason)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sessions := []string{}
+	for rows.Next() {
+		var sessionID string
+		if err := rows.Scan(&sessionID); err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, sessionID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return sessions, nil
+}
+
+// SessionEventsCount reports how many events the session log holds; used by
+// tests and diagnostics.
+func (s *Store) SessionEventsCount(ctx context.Context, sessionID string) (int64, error) {
+	var count int64
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM session_events WHERE session_id=$1`, sessionID).Scan(&count)
+	return count, err
+}
+
+// SessionEventSeqs returns the ordered seq list for tests that assert
+// contiguity without relying on the payloads.
+func (s *Store) SessionEventSeqs(ctx context.Context, sessionID string) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `SELECT seq FROM session_events WHERE session_id=$1 ORDER BY seq ASC`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seqs := []int64{}
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return nil, err
+		}
+		seqs = append(seqs, seq)
+	}
+	return seqs, rows.Err()
+}
+
+// Compile-time guard that the generated v2 frame type stays proto.Message.
+var _ proto.Message = (*waystationv2.ServerFrame)(nil)
+
+// AppendServerSessionEvent appends one server-authored state event (queue_state,
+// session_meta, ...) to a session log. The server owns seq assignment and the
+// caller supplies a stable event_id (idempotent on retries); the returned event
+// is the stored copy with its assigned seq. Callers broadcast it to session
+// subscribers through the hub.
+func (s *Store) AppendServerSessionEvent(ctx context.Context, sessionID string, event *waystationv2.ConversationEvent) (*waystationv2.ConversationEvent, bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, false, eventInvalid("", "session_id is required")
+	}
+	if event == nil || strings.TrimSpace(event.GetEventId()) == "" {
+		return nil, false, eventInvalid("", "server event_id is required")
+	}
+	if err := validateConversationEvent(event); err != nil {
+		return nil, false, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback(ctx)
+	var latestSeq int64
+	err = tx.QueryRow(ctx, `SELECT latest_seq FROM agent_sessions WHERE id=$1 FOR UPDATE`, sessionID).Scan(&latestSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO session_event_coverage(session_id) VALUES($1) ON CONFLICT (session_id) DO NOTHING`, sessionID); err != nil {
+		return nil, false, err
+	}
+	candidate := latestSeq + 1
+	stored := proto.Clone(event).(*waystationv2.ConversationEvent)
+	stored.Seq = candidate
+	encoded, err := protojson.MarshalOptions{}.Marshal(stored)
+	if err != nil {
+		return nil, false, eventInvalid(event.GetEventId(), "could not encode event: %v", err)
+	}
+	if len(encoded) > maxEventBytes {
+		return nil, false, fmt.Errorf("%w: event %q is %d bytes (limit %d)", ErrEventTooLarge, event.GetEventId(), len(encoded), maxEventBytes)
+	}
+	var assigned int64
+	err = tx.QueryRow(ctx, `INSERT INTO session_events
+		(session_id,seq,event_id,type,ts,turn_id,step_id,message_id,attempt_id,call_id,data,ignorable,source_ordinal)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (session_id,event_id) DO NOTHING
+		RETURNING seq`,
+		sessionID, candidate, stored.GetEventId(), stored.GetType(), time.UnixMilli(stored.GetTsUnixMs()).UTC(),
+		stored.GetTurnId(), stored.GetStepId(), stored.GetMessageId(), stored.GetAttemptId(), stored.GetCallId(),
+		encoded, stored.GetIgnorable(), stored.GetSourceOrdinal()).Scan(&assigned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	stored.Seq = assigned
+	if err := applySessionEventIndexTx(ctx, tx, sessionID, stored); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE agent_sessions
+		SET latest_seq=$2,
+		    earliest_seq=CASE WHEN earliest_seq=0 THEN $2 ELSE LEAST(earliest_seq,$2) END,
+		    updated_at=now()
+		WHERE id=$1`, sessionID, assigned); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+		SET earliest_seq=CASE WHEN earliest_seq=0 THEN $2 ELSE LEAST(earliest_seq,$2) END,
+		    latest_seq=GREATEST(latest_seq,$2),
+		    updated_at=now()
+		WHERE session_id=$1`, sessionID, assigned); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	return stored, false, nil
+}
+
+// SessionHasUnread reports whether the session log contains a non-state event
+// newer than the shared read cursor. Queue/meta/runtime events update the
+// replay cursor but must not make a session look unread.
+func (s *Store) SessionHasUnread(ctx context.Context, sessionID string, lastReadSeq int64) (bool, error) {
+	var unread bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM session_events e
+		WHERE e.session_id=$1 AND e.seq>$2
+		  AND e.type NOT IN ('queue_state','session_meta','runtime_state'))`, sessionID, lastReadSeq).Scan(&unread)
+	return unread, err
+}
+
+// sanitizeEventJSON replaces escaped NUL code points. PostgreSQL JSONB rejects
+// the JSON NUL escape ("unsupported Unicode escape sequence"), and native
+// session payloads occasionally contain it. The replacement character preserves
+// the event instead of rejecting the whole connector batch forever.
+func sanitizeEventJSON(encoded []byte) []byte {
+	if !bytes.Contains(encoded, []byte(`\u0000`)) {
+		return encoded
+	}
+	return bytes.ReplaceAll(encoded, []byte(`\u0000`), []byte(`\uFFFD`))
+}
+
+// SessionTurnIDForSeq returns the id of the turn containing seq. It lets the
+// server page history for clients that do not send an opaque cursor (older
+// bundles): the boundary is the turn at the requested seq, not the current
+// coverage floor, so the page ends exactly at earliest-1.
+func (s *Store) SessionTurnIDForSeq(ctx context.Context, sessionID string, seq int64) (string, error) {
+	if seq <= 0 {
+		return "", nil
+	}
+	var turnID string
+	err := s.pool.QueryRow(ctx, `SELECT turn_id FROM session_turn_index
+		WHERE session_id=$1 AND start_seq>0 AND start_seq <= $2 AND (end_seq >= $2 OR end_seq = 0)
+		ORDER BY start_seq DESC LIMIT 1`, sessionID, seq).Scan(&turnID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return turnID, err
+}

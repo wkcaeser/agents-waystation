@@ -1,0 +1,21 @@
+{
+  "name": "@waystation/protocol-bindings",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    "./v2/common": "./gen/ts/waystation/v2/common_pb.ts",
+    "./v2/conversation": "./gen/ts/waystation/v2/conversation_pb.ts",
+    "./v2/sync": "./gen/ts/waystation/v2/sync_pb.ts",
+    "./v2/connector": "./gen/ts/waystation/v2/connector_pb.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit --allowJs false --moduleResolution bundler --module esnext --target es2022 gen/ts/waystation/v2/common_pb.ts gen/ts/waystation/v2/conversation_pb.ts gen/ts/waystation/v2/sync_pb.ts gen/ts/waystation/v2/connector_pb.ts"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.17.0"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

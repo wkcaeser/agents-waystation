@@ -1,0 +1,1 @@
+ALTER TABLE harnesses ADD COLUMN IF NOT EXISTS entry text NOT NULL DEFAULT '';

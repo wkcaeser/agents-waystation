@@ -1,0 +1,29 @@
+# Connector image for Docker deployments.
+#
+# The Connector runs with host network and mounts the machine's agent homes and
+# CLIs (see deploy/compose.production.yml). This image only carries the static
+# Go binary; agent runtimes stay on the host.
+FROM golang:1.27.3-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+# Build the connector module outside the go.work workspace: this image only
+# copies the two modules it needs, while go.work also lists src/services/server,
+# and a workspace load fails when that module directory is absent.
+COPY src/packages/protocol src/packages/protocol
+COPY src/services/connector src/services/connector
+WORKDIR /src/src/services/connector
+RUN CGO_ENABLED=0 GOWORK=off go build -trimpath -o /out/waystation-connector ./cmd/waystation-connector
+
+FROM ubuntu:24.04
+# The current ubuntu:24.04 tag already ships user and group `ubuntu`
+# (1000:1000); compose runs the Connector with the host's numeric 1000:1001
+# mapping, which needs no matching passwd entries inside the image. Only create
+# them when the base image does not provide them, so a refreshed base tag cannot
+# break the build with "group 'ubuntu' already exists".
+RUN if ! getent group ubuntu >/dev/null; then groupadd -g 1001 ubuntu; fi \
+ && if ! getent passwd ubuntu >/dev/null; then useradd -u 1000 -g ubuntu -m -s /bin/bash ubuntu; fi
+COPY --from=build /out/waystation-connector /usr/local/bin/waystation-connector
+USER ubuntu
+ENTRYPOINT ["waystation-connector"]

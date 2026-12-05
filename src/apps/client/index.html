@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+
+    <script>
+      // Android WebView may lag behind Chromium. Keep the stock client working
+      // on older system WebViews by installing the few modern APIs it uses.
+      (() => {
+        if (typeof Promise.withResolvers !== 'function') {
+          Promise.withResolvers = function withResolvers() {
+            let resolve, reject;
+            const promise = new Promise((res, rej) => { resolve = res; reject = rej });
+            return { promise, resolve, reject };
+          };
+        }
+        if (typeof URL.canParse !== 'function') {
+          URL.canParse = function canParse(url, base) {
+            try { new URL(url, base); return true } catch { return false }
+          };
+        }
+        if (typeof Array.prototype.findLast !== 'function') {
+          Array.prototype.findLast = function findLast(predicate, thisArg) {
+            for (let i = this.length - 1; i >= 0; i--) {
+              if (predicate.call(thisArg, this[i], i, this)) return this[i];
+            }
+            return undefined;
+          };
+        }
+        if (typeof Array.prototype.findLastIndex !== 'function') {
+          Array.prototype.findLastIndex = function findLastIndex(predicate, thisArg) {
+            for (let i = this.length - 1; i >= 0; i--) {
+              if (predicate.call(thisArg, this[i], i, this)) return i;
+            }
+            return -1;
+          };
+        }
+        if (typeof AbortSignal.any !== 'function') {
+          AbortSignal.any = function any(signals) {
+            const controller = new AbortController();
+            const abort = (reason) => {
+              if (!controller.signal.aborted) controller.abort(reason);
+            };
+            for (const signal of signals) {
+              if (signal.aborted) { abort(signal.reason); break }
+              signal.addEventListener('abort', () => abort(signal.reason), { once: true });
+            }
+            return controller.signal;
+          };
+        }
+        if (typeof AbortSignal.timeout !== 'function') {
+          AbortSignal.timeout = function timeout(ms) {
+            const controller = new AbortController();
+            setTimeout(() => controller.abort(new DOMException('TimeoutError', 'TimeoutError')), ms);
+            return controller.signal;
+          };
+        }
+        if (typeof structuredClone !== 'function') {
+          structuredClone = function structuredCloneFallback(value) {
+            return value === undefined ? value : JSON.parse(JSON.stringify(value));
+          };
+        }
+      })();
+    </script>
+
+    <script>
+      // Android WebView has no built-in handler for the blob: download links
+      // produced by the stock file-actions UI. Hand those bytes to the native
+      // MediaStore bridge installed by MainActivity; regular http(s) downloads
+      // go through its DownloadListener instead.
+      (() => {
+        function blobToBase64(blob) {
+          return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(reader.error);
+            reader.onload = () => {
+              const value = typeof reader.result === 'string' ? reader.result : '';
+              resolve(value.slice(value.indexOf(',') + 1));
+            };
+            reader.readAsDataURL(blob);
+          });
+        }
+        document.addEventListener('click', (event) => {
+          const target = event.target;
+          if (!(target instanceof Element)) return;
+          const anchor = target.closest('a[download]');
+          if (anchor === null) return;
+          const href = anchor.href;
+          if (!/^(blob|data):/i.test(href)) return;
+          if (typeof window.AWAndroidDownload?.saveBase64 !== 'function') return;
+          event.preventDefault();
+          event.stopPropagation();
+          void fetch(href)
+            .then((response) => response.blob())
+            .then(async (blob) => {
+              const data = await blobToBase64(blob);
+              window.AWAndroidDownload.saveBase64(data, anchor.download || 'download', blob.type || '');
+            })
+            .catch((error) => console.error('AW download failed', error));
+        }, true);
+      })();
+
+      // Any /api/file link in a conversation is a download, not navigation.
+      // Creating an explicit download anchor also lets Android's native
+      // DownloadListener take over instead of opening the bytes in the WebView.
+      (() => {
+        function startDownload(href, name) {
+          const download = document.createElement('a');
+          download.href = href;
+          download.download = name;
+          download.setAttribute('data-aw-direct-download', 'true');
+          document.body.append(download);
+          download.click();
+          download.remove();
+        }
+        document.addEventListener('click', (event) => {
+          const target = event.target;
+          if (!(target instanceof Element)) return;
+          // DSH deliverable file cards render the absolute path as the preview
+          // button's title; clicking the card should download the original.
+          const card = target.closest('[data-presented-file]');
+          if (card !== null) {
+            const title = card.querySelector('button[title]')?.getAttribute('title') || '';
+            if (title.startsWith('/') || /^[A-Za-z]:[\\/]/.test(title)) {
+              event.preventDefault();
+              event.stopPropagation();
+              const href = `/api/file?path=${encodeURIComponent(title)}`;
+              const name = title.split(/[\\/]/).pop() || 'download';
+              // Android's DownloadListener does not reliably fire for
+              // programmatic anchors in Tauri's WebView; use the native bridge.
+              if (typeof window.AWAndroidDownload?.downloadUrl === 'function') {
+                window.AWAndroidDownload.downloadUrl(href, name);
+              } else {
+                startDownload(href, name);
+              }
+              return;
+            }
+          }
+          const anchor = target.closest('a[href]');
+          if (anchor === null || anchor.hasAttribute('data-aw-direct-download')) return;
+          const href = anchor.href;
+          if (!href.includes('/api/file?')) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const url = new URL(href);
+          const path = url.searchParams.get('path') || 'download';
+          const name = path.split(/[\\/]/).pop() || 'download';
+          if (typeof window.AWAndroidDownload?.downloadUrl === 'function') {
+            window.AWAndroidDownload.downloadUrl(href, name);
+          } else {
+            startDownload(href, name);
+          }
+        }, true);
+      })();
+    </script>
+    <meta name="theme-color" content="#090b0e" />
+    <title>Agents Waystation</title>
+    <!--
+      Manual canary / rollback switch: `?ui=legacy` serves the previous
+      self-drawn client deployed at `/legacy/`. The stock UI remains the
+      default; nothing is selected automatically.
+    -->
+    <script>
+      (() => {
+        // The desktop/Android shell loads this page from a remote Waystation
+        // server after the local Connect screen. Tauri injects its IPC globals
+        // into remote content too; hide them so the web client behaves exactly
+        // like a browser instead of hitting the shell ACL (for example
+        // plugin:notification|is_permission_granted not allowed by ACL).
+        const hostInvoke = (() => {
+          // Tauri's IPC entry points are captured before they are hidden from
+          // the remote page. Only the one narrow command below is ever called,
+          // so a compromised server cannot reach the rest of the shell API.
+          try {
+            const internals = window.__TAURI_INTERNALS__
+            if (internals && typeof internals.invoke === 'function') return internals.invoke.bind(internals)
+            const tauri = window.__TAURI__
+            if (tauri && tauri.core && typeof tauri.core.invoke === 'function') return tauri.core.invoke.bind(tauri.core)
+          } catch {}
+          return null
+        })()
+        if (location.protocol === 'http:' || location.protocol === 'https:') {
+          for (const key of ['__TAURI_INTERNALS__', '__TAURI__']) {
+            try {
+              delete window[key]
+            } catch {}
+            if (key in window) {
+              try {
+                Object.defineProperty(window, key, { value: undefined, configurable: true })
+              } catch {}
+            }
+          }
+        }
+        // The desktop/Android shell owns the system browser hand-off. Open
+        // http(s) links outside the app instead of letting the WebView's
+        // window.open hit an ACL-gated plugin command (which used to paint the
+        // fatal overlay over the whole client).
+        if (hostInvoke !== null && (location.protocol === 'http:' || location.protocol === 'https:')) {
+          const externalUrl = (raw) => {
+            try {
+              const url = new URL(String(raw), location.href)
+              if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+              if (url.origin === location.origin) return null
+              return url.toString()
+            } catch (_error) {
+              return null
+            }
+          }
+          const openExternal = (url) => {
+            try {
+              const pending = hostInvoke('open_external', { url })
+              if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+            } catch (_error) {}
+          }
+          const originalOpen = window.open.bind(window)
+          window.open = function (url, target, features) {
+            const external = externalUrl(url)
+            if (external !== null) {
+              openExternal(external)
+              return null
+            }
+            return originalOpen(url, target, features)
+          }
+          document.addEventListener(
+            'click',
+            (event) => {
+              if (event.defaultPrevented) return
+              const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null
+              if (anchor === null) return
+              const external = externalUrl(anchor.href)
+              if (external === null) return
+              event.preventDefault()
+              event.stopPropagation()
+              openExternal(external)
+            },
+            true,
+          )
+        }
+        const params = new URLSearchParams(location.search)
+        if (params.get('ui') === 'legacy') location.replace('/legacy/')
+      })()
+    </script>
+    <!--
+      Static root base: the client is served same-origin at "/" by the
+      Waystation Server, and deep links (`/s/<id>`) must resolve `shell/` and
+      `plugins/` from the origin root. A dynamically inserted <base> races the
+      HTML preload scanner, so it must be a parser-visible tag before any
+      stylesheet/script link.
+    -->
+    <base href="/" />
+    <style>
+      html, body { height: 100%; margin: 0; }
+      body {
+        /* Android Tauri WebView is edge-to-edge; keep the app clear of status
+           and navigation bars while the browser version stays unchanged. */
+        padding-top: env(safe-area-inset-top, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+        padding-left: env(safe-area-inset-left, 0px);
+        padding-right: env(safe-area-inset-right, 0px);
+        box-sizing: border-box;
+      }
+      #root { height: 100%; }
+      #aw-fatal {
+        position: fixed; inset: 0; z-index: 2147483646; display: flex;
+        align-items: center; justify-content: center; padding: 24px;
+        background: #0b0b0e; color: #e8e8ea;
+        font: 14px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      #aw-fatal[hidden] { display: none; }
+      #aw-fatal .aw-card {
+        width: min(680px, 100%); border: 1px solid #3a3a40; border-radius: 12px;
+        background: #17171a; padding: 24px; box-shadow: 0 12px 48px rgb(0 0 0 / 45%);
+      }
+      #aw-fatal h1 { margin: 0 0 8px; font-size: 18px; color: #9ecbff; }
+      #aw-fatal p { margin: 0 0 16px; color: #d8d8dc; white-space: pre-wrap; overflow-wrap: anywhere; }
+      #aw-fatal button {
+        font: inherit; color: #0b0b0e; background: #9ecbff; border: 0;
+        border-radius: 8px; padding: 8px 14px; cursor: pointer;
+      }
+    </style>
+    <!--
+      window.__ModuleLoader__ bootstrap facade: the same queue/create seam the
+      DSH web host inlines into its index.html. Vendored DSH client bundles are
+      classic scripts that call __ModuleLoader__.load({id, factory}); the module
+      system consumes this queue exactly once. Source: DSH 0.2.2-rc.1 served
+      index.html (MIT), see vendor/dsh/README.md.
+    -->
+    <script>
+      (() => {
+        const pendingQueue = []
+        window.__AW_BOOT_ERRORS__ = window.__AW_BOOT_ERRORS__ || []
+        // Boot-audit hook: the shell only reports the final state, so record
+        // which graph entries actually reached `apply` and why one failed.
+        window.__AW_BOOT_APPLIED__ = window.__AW_BOOT_APPLIED__ || []
+        window.__AW_BOOT_LOADED__ = window.__AW_BOOT_LOADED__ || []
+        function track(id, factory) {
+          return (require) => {
+            let exports
+            try {
+              exports = factory(require)
+            } catch (error) {
+              window.__AW_BOOT_ERRORS__.push({ scope: id + '.factory', error: String((error && error.stack) || error) })
+              throw error
+            }
+            window.__AW_BOOT_LOADED__.push({ id, inject: Array.isArray(exports?.inject) ? exports.inject.slice() : [] })
+            if (exports === null || typeof exports !== 'object' || typeof exports.apply !== 'function') return exports
+            const apply = exports.apply
+            exports.apply = (ctx) => {
+              let result
+              try {
+                result = apply(ctx)
+              } catch (error) {
+                window.__AW_BOOT_ERRORS__.push({ scope: id + '.apply', error: String((error && error.stack) || error) })
+                throw error
+              }
+              if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+                return result.then(
+                  (value) => {
+                    window.__AW_BOOT_APPLIED__.push(id)
+                    return value
+                  },
+                  (error) => {
+                    window.__AW_BOOT_ERRORS__.push({ scope: id + '.apply', error: String((error && error.stack) || error) })
+                    throw error
+                  },
+                )
+              }
+              window.__AW_BOOT_APPLIED__.push(id)
+              return result
+            }
+            return exports
+          }
+        }
+        window.__ModuleLoader__ = {
+          mode: 'queue',
+          pendingQueue,
+          load(registration) {
+            pendingQueue.push({ ...registration, factory: track(registration.id, registration.factory) })
+          },
+          create(options) {
+            if (this.mode !== 'queue') throw new Error('client-modules: window.__ModuleLoader__.create called after module-system boot')
+            const index = pendingQueue.findIndex((registration) => registration.id === '@deepseek-ai/dsh-client-modules')
+            const registration = pendingQueue[index]
+            if (registration === undefined) throw new Error('client-modules: HTML did not preload @deepseek-ai/dsh-client-modules/client.js')
+            pendingQueue.splice(index, 1)
+            const exports = registration.factory((specifier) => {
+              throw new Error('client-modules: @deepseek-ai/dsh-client-modules/client.js requested external "' + specifier + '" before the module system existed')
+            })
+            if (typeof exports !== 'object' || exports === null || typeof exports.createClientModuleSystem !== 'function' || typeof exports.apply !== 'function') {
+              throw new Error('client-modules: @deepseek-ai/dsh-client-modules/client.js did not export the bootstrap module face')
+            }
+            const system = exports.createClientModuleSystem(this, { id: registration.id, exports }, options)
+            // After `create`, the module system replaces `__ModuleLoader__.load`
+            // with its own `register`; wrap that too so every graph entry is tracked.
+            if (typeof system.register === 'function') {
+              const originalRegister = system.register.bind(system)
+              system.register = (next) => originalRegister({ ...next, factory: track(next.id, next.factory) })
+            }
+            window.__AW_MODULE_SYSTEM__ = system
+            return system
+          },
+        }
+      })()
+    </script>
+    <script>
+      /*
+       * Global error boundary: every uncaught error becomes a readable panel
+       * over #root, never a white page. Text is assigned with textContent.
+       */
+      (() => {
+        function describe(value) {
+          if (value instanceof Error) return value.stack || (value.name + ': ' + value.message)
+          if (typeof value === 'string') return value
+          try { return JSON.stringify(value) } catch (_error) { return String(value) }
+        }
+        function ensurePanel() {
+          let panel = document.getElementById('aw-fatal')
+          if (panel !== null) return panel
+          panel = document.createElement('div')
+          panel.id = 'aw-fatal'
+          panel.setAttribute('role', 'alert')
+          const card = document.createElement('div')
+          card.className = 'aw-card'
+          const title = document.createElement('h1')
+          title.dataset.title = ''
+          const detail = document.createElement('p')
+          detail.dataset.detail = ''
+          const hint = document.createElement('p')
+          hint.textContent = '如果刷新后仍然失败，请检查服务端日志或稍后重试。'
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.textContent = '刷新页面'
+          button.addEventListener('click', () => location.reload())
+          card.append(title, detail, hint, button)
+          panel.append(card)
+          document.body.appendChild(panel)
+          return panel
+        }
+        function showFatal(title, detail) {
+          if (window.__AW_REDIRECTING__ === true) return
+          const panel = ensurePanel()
+          panel.querySelector('[data-title]').textContent = String(title)
+          panel.querySelector('[data-detail]').textContent = String(detail)
+          panel.hidden = false
+        }
+        window.__AW_SHOW_FATAL__ = showFatal
+        /*
+         * A lazily imported shell chunk (syntax-highlight grammar, KaTeX font
+         * module) can 404 when this page predates a deploy or the request fails on
+         * a flaky link. That is recoverable: reload once to pick up the current
+         * asset hashes instead of trapping the whole client on the fatal panel.
+         * The timestamp guard keeps a genuinely missing chunk from reload-looping.
+         */
+        function isChunkLoadFailure(value) {
+          const message = value instanceof Error ? value.name + ': ' + value.message : String(value)
+          return /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|dynamically imported module|MIME type/i.test(message)
+        }
+        function reloadOnceForChunkFailure() {
+          try {
+            const key = 'aw.chunkReloadAt'
+            const last = Number(sessionStorage.getItem(key) || 0)
+            if (Number.isFinite(last) && Date.now() - last < 30000) return false
+            sessionStorage.setItem(key, String(Date.now()))
+          } catch (_error) {
+            return false
+          }
+          location.reload()
+          return true
+        }
+        window.addEventListener('error', (event) => {
+          if (!(event instanceof ErrorEvent)) return
+          if (isChunkLoadFailure(event.error || event.message) && reloadOnceForChunkFailure()) return
+          showFatal('客户端发生未捕获错误', describe(event.error || event.message))
+        })
+        window.addEventListener('unhandledrejection', (event) => {
+          if (isChunkLoadFailure(event.reason) && reloadOnceForChunkFailure()) return
+          // After a successful boot a stray rejection (an optional host call,
+          // a background refresh) must not replace the whole client with the
+          // fatal panel; only boot-time failures are fatal.
+          if (window.__AW_BOOT_READY__ === true) {
+            console.error('[aw.client] unhandled rejection:', event.reason)
+            return
+          }
+          showFatal('客户端 Promise 未处理错误', describe(event.reason))
+        })
+      })()
+    </script>
+    <!--
+      Stock ui-file-upload expects a DSH host route for raw uploads
+      (`/api/session/uploadFileBinary`). The Waystation Server owns a single
+      asset endpoint (`/api/v1/assets`), so adapt the transport here before the
+      file-upload plugin captures `__DSH_FILE_UPLOAD__`.
+    -->
+    <script>
+      (() => {
+        const readStream = async (stream) => {
+          const reader = stream.getReader()
+          const chunks = []
+          let total = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            chunks.push(value)
+            total += value.byteLength
+          }
+          const bytes = new Uint8Array(total)
+          let offset = 0
+          for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.byteLength
+          }
+          return bytes
+        }
+        const readBody = async (body) => {
+          if (body instanceof Uint8Array) return body
+          if (body instanceof Blob) return new Uint8Array(await body.arrayBuffer())
+          if (body && typeof body.getReader === 'function') return readStream(body)
+          if (typeof body === 'string') return new TextEncoder().encode(body)
+          throw new Error('unsupported upload body')
+        }
+        const upload = async (path, init) => {
+          if (!path.startsWith('/api/session/uploadFileBinary') && !path.startsWith('api/session/uploadFileBinary')) return fetch(path, init)
+          const url = new URL(path, location.href)
+          const mediaType = url.searchParams.get('mediaType') || ''
+          const name = url.searchParams.get('name') || (mediaType.startsWith('image/') ? 'image' : 'file')
+          const bytes = await readBody(init.body)
+          const type = mediaType || 'application/octet-stream'
+          const form = new FormData()
+          form.append('file', new File([bytes], name, { type }))
+          const response = await fetch('/api/v1/assets', { method: 'POST', body: form })
+          const text = await response.text()
+          let data = null
+          try { data = JSON.parse(text) } catch (_error) {}
+          if (!response.ok || data === null || typeof data.id !== 'string') {
+            return new Response(JSON.stringify({
+              ok: false,
+              error: { code: 'asset_upload_failed', message: text || 'HTTP ' + response.status, details: {} },
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          let width = 1
+          let height = 1
+          if (type.startsWith('image/')) {
+            try {
+              const bitmap = await createImageBitmap(new Blob([bytes], { type }))
+              width = bitmap.width
+              height = bitmap.height
+              bitmap.close()
+            } catch (_error) {}
+          }
+          const payload = mediaType.startsWith('image/')
+            ? { receiptId: data.id, image: { attachmentId: data.id, mediaType: type, bytes: bytes.length, width, height, name } }
+            : { receiptId: data.id, file: { attachmentId: data.id, name, bytes: bytes.length } }
+          return new Response(JSON.stringify({ ok: true, value: payload }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        window.__DSH_FILE_UPLOAD__ = { fetch: upload }
+      })()
+    </script>
+    <!-- Our boot graph: the shell boots exactly these entries; no host, no __DSH_TRANSPORT__. -->
+    <script>
+      window.__DSH_BOOT__ = /*__BOOT_JSON__*/{}
+    </script>
+    <!--__SHELL_CSS__-->
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      /*
+       * Login gate and bootstrap loader.
+       *
+       * Production builds always check `/api/v1/auth/me` before loading any DSH
+       * shell code: 401 → server portal /login with the original route as
+       * `next`; any other failure → readable error panel (never a blank page).
+       * `?skipAuth=1` only works in a `build:dev` artifact served from loopback
+       * and is never enabled by the default `build` script.
+       */
+      (() => {
+        const DEV = /*__AW_CLIENT_DEV__*/false
+        const SHELL_ENTRY = '__SHELL_ENTRY__'
+        const showFatal = window.__AW_SHOW_FATAL__
+
+        // The vendored shell may hard-code its product title; the browser tab
+        // is always branded by us. The in-app sidebar brand is overridden by
+        // the `sidebar.brand.*` slots in aw.services, not by patching vendor.
+        const BRAND_TITLE = 'Agents Waystation'
+        const VENDOR_TITLE = 'DeepSeek Harness'
+        const titleElement = document.querySelector('title')
+        if (titleElement !== null) {
+          new MutationObserver(() => {
+            const current = titleElement.textContent ?? ''
+            if (!current.includes(VENDOR_TITLE)) return
+            titleElement.textContent = current.replaceAll(VENDOR_TITLE, BRAND_TITLE)
+          }).observe(titleElement, { childList: true, characterData: true, subtree: true })
+        }
+
+        function loadClassic(src) {
+          return new Promise((resolve, reject) => {
+            const script = document.createElement('script')
+            script.src = src
+            script.onload = () => resolve()
+            script.onerror = () => reject(new Error('failed to load ' + src))
+            document.head.appendChild(script)
+          })
+        }
+        function loadModule(src) {
+          return new Promise((resolve, reject) => {
+            const script = document.createElement('script')
+            script.type = 'module'
+            script.src = src
+            script.onload = () => resolve()
+            script.onerror = () => reject(new Error('failed to load ' + src))
+            document.body.appendChild(script)
+          })
+        }
+        async function boot() {
+          await loadClassic('plugins/@deepseek-ai/dsh-client-modules/client.js')
+          await loadModule(SHELL_ENTRY)
+        }
+
+        ;(async () => {
+          const skipAuth =
+            DEV === true &&
+            new URLSearchParams(location.search).get('skipAuth') === '1' &&
+            /^(127\.0\.0\.1|localhost)$/.test(location.hostname)
+          if (skipAuth) {
+            console.warn('[aw.client] auth gate skipped by dev-only ?skipAuth=1')
+            await boot()
+            return
+          }
+          if (location.pathname === '/login' || location.pathname === '/portal/login') {
+            showFatal('登录由服务端门户提供', '客户端不渲染登录页。请通过服务端 /login 门户登录后回到 /。')
+            return
+          }
+          const next = location.pathname + location.search
+          let response
+          try {
+            response = await fetch('/api/v1/auth/me', {
+              credentials: 'include',
+              headers: { Accept: 'application/json' },
+              cache: 'no-store',
+            })
+          } catch (error) {
+            showFatal('无法连接 Waystation 服务端', '登录状态检查请求失败：' + String(error))
+            return
+          }
+          if (response.status === 401) {
+            location.replace('/login?next=' + encodeURIComponent(next))
+            return
+          }
+          if (!response.ok) {
+            showFatal(
+              '登录状态检查失败',
+              '服务端返回 HTTP ' + response.status + '。客户端已停止加载，避免渲染未授权界面。',
+            )
+            return
+          }
+          try {
+            window.__AW_ME__ = await response.json()
+          } catch (error) {
+            console.warn('[aw.client] /api/v1/auth/me body is not JSON:', error)
+          }
+          try {
+            await boot()
+            window.__AW_BOOT_READY__ = true
+          } catch (error) {
+            showFatal('Waystation 客户端加载失败', String((error && error.stack) || error))
+          }
+        })().catch((error) => {
+          showFatal('Waystation 客户端启动失败', String((error && error.stack) || error))
+        })
+      })()
+    </script>
+  </body>
+</html>

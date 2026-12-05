@@ -1,0 +1,84 @@
+name: waystation
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-waystation}
+      POSTGRES_USER: ${POSTGRES_USER:-waystation}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-waystation_dev_password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-waystation} -d ${POSTGRES_DB:-waystation}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  waystation:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Required: copy .env.example to .env and set the required secrets.
+    # env_file passes optional settings (metrics/trust proxy/rate limit/
+    # retention/Google issuer/S3/asset limits); explicit environment values
+    # below win, so infrastructure endpoints cannot be overridden by .env.
+    env_file:
+      - ../.env
+    environment:
+      WAYSTATION_ENV: ${WAYSTATION_ENV:-production}
+      WAYSTATION_PUBLIC_URL: ${WAYSTATION_PUBLIC_URL:-http://127.0.0.1:8080}
+      WAYSTATION_HOST: 0.0.0.0
+      WAYSTATION_PORT: 8080
+      WAYSTATION_DB_URL: postgresql://${POSTGRES_USER:-waystation}:${POSTGRES_PASSWORD:-waystation_dev_password}@postgres:5432/${POSTGRES_DB:-waystation}?sslmode=disable
+      WAYSTATION_REDIS_URL: redis://redis:6379/0
+      WAYSTATION_SECRET: ${WAYSTATION_SECRET:?set WAYSTATION_SECRET in a .env file}
+      WAYSTATION_WEB_DIR: /app/web
+      WAYSTATION_ASSET_DIR: /data/assets
+      WAYSTATION_ALLOWED_ORIGINS: ${WAYSTATION_ALLOWED_ORIGINS:-}
+      WAYSTATION_GOOGLE_CLIENT_ID: ${WAYSTATION_GOOGLE_CLIENT_ID:-}
+      WAYSTATION_GOOGLE_CLIENT_SECRET: ${WAYSTATION_GOOGLE_CLIENT_SECRET:-}
+      WAYSTATION_GOOGLE_REDIRECT_URL: ${WAYSTATION_GOOGLE_REDIRECT_URL:-}
+      WAYSTATION_SMTP_URL: ${WAYSTATION_SMTP_URL:-}
+      WAYSTATION_EMAIL_FROM: ${WAYSTATION_EMAIL_FROM:-waystation@example.com}
+      WAYSTATION_REQUIRE_EMAIL_VERIFICATION: ${WAYSTATION_REQUIRE_EMAIL_VERIFICATION:-}
+    ports:
+      - "${WAYSTATION_PORT:-8080}:8080"
+    volumes:
+      - waystation-assets:/data/assets
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres-data:
+  redis-data:
+  waystation-assets:

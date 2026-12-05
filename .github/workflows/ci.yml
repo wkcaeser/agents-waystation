@@ -1,0 +1,170 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: repo / Go / TypeScript / protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: waystation_test
+          POSTGRES_USER: waystation
+          POSTGRES_PASSWORD: waystation_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U waystation -d waystation_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/server/go.sum
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.15.0"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install buf
+        # Do not depend on the flaky buf-setup GitHub Action; installing from
+        # the pinned Go module is reproducible and uses the Go module proxy.
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.50.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install protobuf Go generators
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check
+        env:
+          WAYSTATION_TEST_DB_URL: postgresql://waystation:waystation_test_password@127.0.0.1:5432/waystation_test?sslmode=disable
+        run: make check
+
+      - name: Build client
+        run: pnpm --filter @waystation/client build
+
+  docker-smoke:
+    name: docker / compose smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f deploy/Dockerfile -t waystation:ci .
+
+      - name: Compose up and health check
+        run: |
+          set -euo pipefail
+          cat > .env <<'ENV'
+          WAYSTATION_SECRET=ci-secret-0123456789-0123456789-0123456789
+          WAYSTATION_PUBLIC_URL=http://127.0.0.1:8080
+          WAYSTATION_REQUIRE_EMAIL_VERIFICATION=false
+          ENV
+          docker compose -f deploy/compose.yml --env-file .env config >/dev/null
+          docker compose -f deploy/compose.yml --env-file .env up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/readyz >/tmp/readyz.json 2>/dev/null; then
+              cat /tmp/readyz.json
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/readyz
+          curl -fsS http://127.0.0.1:8080/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/v1/assets/nope)" = "401"
+          # Self-hosted onboarding: registration auto-verifies and can mint a
+          # Connector pairing code without SMTP.
+          curl -fsS -c /tmp/aw-cookies -H 'Content-Type: application/json' \
+            -d '{"email":"ci-owner@example.com","password":"password123","displayName":"CI"}' \
+            http://127.0.0.1:8080/api/v1/auth/register >/tmp/register.json
+          test "$(curl -s -o /tmp/pair.json -w '%{http_code}' -b /tmp/aw-cookies -X POST http://127.0.0.1:8080/api/v1/devices/pairing-code)" = "201"
+          grep -q '"code"' /tmp/pair.json
+          docker compose -f deploy/compose.yml --env-file .env ps
+          docker compose -f deploy/compose.yml --env-file .env down -v
+
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose.yml --env-file .env logs --no-color || true
+
+  cross-build:
+    name: cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/server/go.sum
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+
+      - name: Build Go target
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -o "dist/waystation-server-$GOOS-$GOARCH$EXT" ./src/services/server/cmd/waystation-server
+          CGO_ENABLED=0 go build -trimpath -o "dist/waystation-connector-$GOOS-$GOARCH$EXT" ./src/services/connector/cmd/waystation-connector

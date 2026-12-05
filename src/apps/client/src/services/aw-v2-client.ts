@@ -1,0 +1,1067 @@
+// Shared WTP v2 browser transport for the fused client (protocol v2).
+//
+// One authenticated WebSocket carries every open session. The client-core
+// `SessionSyncController` is per-session, so this module provides:
+//
+//   * `SharedV2Transport`  - connect/state/frame fan-out over one
+//     `WaystationV2Socket`, plus a test seam (`transport`) so unit tests drive
+//     the registry with a fake `V2Transport` instead of a real socket;
+//   * `SessionScopedTransport` - per-session facade handed to one controller.
+//     Client-core already filters snapshot/events/fetch_result/resync by
+//     session id; the facade makes that explicit and drops other sessions'
+//     frames before they reach a controller. `command_result` frames carry only
+//     `command_id` (no session id) and are safe to pass to every controller
+//     because each controller matches them against its own outbox.
+//     `error` frames carry no session id either, so they are delivered to every
+//     open controller; a protocol/transport failure is connection-scoped.
+//   * `AwV2Client`         - controller registry, command correlation and the
+//     `create_session` command. A draft session has no controller yet, so the
+//     create round-trip and its acceptance/terminal states must be observed on
+//     the shared connection.
+//
+// REST keeps using the single `AwClient` instance from `aw-client.ts`; this
+// module never builds a second HTTP client. Only the device id logic is
+// mirrored from `AwClientImpl.deviceId()` (it is private there) so the v2
+// socket presents the same device identity as the v1 socket would.
+
+import { create } from "@bufbuild/protobuf";
+import {
+  CommandFrameSchema,
+  CreateSessionSchema,
+  type CommandFrame,
+  type ServerFrame,
+} from "@waystation/protocol-bindings/v2/sync";
+import type { CommandResultFrame } from "@waystation/protocol-bindings/v2/common";
+import {
+  SessionSyncController,
+  WaystationV2Socket,
+  type SessionSyncOptions,
+  type V2ConnectionState,
+  type V2FrameHandler,
+  type V2StateHandler,
+  type V2Transport,
+} from "@waystation/client-core";
+import type { AwClient, AwHost, AwHostHarness, AwSessionRow } from "./aw-client";
+
+/* -------------------------------------------------------------------------- */
+/* Constants                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Same localStorage key scheme as `AwClientImpl.deviceId()`. */
+const DEVICE_ID_KEY = "waystation.deviceId";
+/** Default realtime endpoint: same-origin, cookie-authenticated WTP v2. */
+export const DEFAULT_V2_REALTIME_URL = "/api/v1/realtime";
+/** A turn can legitimately run for a long time; the command outbox must not
+ *  declare it `uncertain` after the default 30s. Terminal delivery is still
+ *  bounded (six hours) so a dead turn cannot leak a waiter forever. */
+const DEFAULT_COMMAND_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_ACCEPT_TIMEOUT_MS = 20_000;
+const DEFAULT_CREATE_RESOLVE_TIMEOUT_MS = 60_000;
+const DEFAULT_CREATE_POLL_MS = 400;
+const MAX_CACHED_COMMAND_RESULTS = 256;
+
+/** Server command states that mean "the request was written and admitted". */
+const COMMAND_ACCEPT_STATES: ReadonlySet<string> = new Set([
+  "accepted",
+  "running",
+  "succeeded",
+  "failed",
+  "expired",
+  "result_unknown",
+]);
+const COMMAND_TERMINAL_STATES: ReadonlySet<string> = new Set(["succeeded", "result_unknown"]);
+const COMMAND_FAILURE_STATES: ReadonlySet<string> = new Set(["failed", "expired"]);
+
+/* -------------------------------------------------------------------------- */
+/* Public types                                                               */
+/* -------------------------------------------------------------------------- */
+
+export interface AwV2ClientOptions {
+  /** Same-origin realtime URL. Defaults to `/api/v1/realtime`. */
+  url?: string;
+  /** One-time ticket; empty for cookie-authenticated same-origin sockets. */
+  ticket?: string;
+  hostId?: string;
+  /** Explicit device id; otherwise the account-scoped localStorage id is used. */
+  deviceId?: string;
+  /** Test seam: resolve the device id without calling `/auth/me`. */
+  deviceIdProvider?: () => Promise<string>;
+  WebSocketImpl?: typeof WebSocket;
+  pingIntervalMs?: number;
+  reconnectMinMs?: number;
+  reconnectMaxMs?: number;
+  /** Refresh the auth cookie before opening/reopening the realtime socket. */
+  beforeConnect?: () => Promise<void> | void;
+  /** Extra SessionSyncController options (timeouts, limits, factories, ...). */
+  controller?: Omit<SessionSyncOptions, "transport">;
+  /** Deadline for a command to be admitted (accepted/running). Default 20s. */
+  acceptTimeoutMs?: number;
+  /**
+   * Test seam: use this transport instead of opening a WebSocket. The injected
+   * transport owns connect/state and is bridged exactly like the socket.
+   */
+  transport?: V2Transport;
+}
+
+/** Normalized `command_result` state used by the session projection. */
+export interface AwV2CommandResult {
+  readonly commandId: string;
+  readonly state: string;
+  readonly errorCode: string;
+  readonly errorMessage: string;
+  readonly resultJson: string;
+}
+
+/** A failed command (rejected/expired) or an acceptance timeout. */
+export class AwV2CommandError extends Error {
+  readonly code: string;
+  readonly commandId: string;
+  readonly state: string;
+
+  constructor(message: string, options: { commandId: string; state: string; code: string }) {
+    super(message);
+    this.name = "AwV2CommandError";
+    this.code = options.code;
+    this.commandId = options.commandId;
+    this.state = options.state;
+  }
+}
+
+/** The v2 realtime connection is not open, so a frame cannot be written. */
+export class AwV2OfflineError extends Error {
+  readonly code = "offline";
+
+  constructor(message = "实时连接尚未建立，请稍后重试。") {
+    super(message);
+    this.name = "AwV2OfflineError";
+  }
+}
+
+/** One registered per-session sync controller. */
+export interface AwV2SessionEntry {
+  readonly sessionId: string;
+  readonly controller: SessionSyncController;
+  /** Tear down the controller and its scoped transport registration. */
+  dispose(): void;
+}
+
+export interface AwV2OpenSessionOptions {
+  afterSeq?: bigint | number;
+  timeoutMs?: number;
+}
+
+export interface AwV2CreateSessionInput {
+  initialText: string;
+  cwd?: string;
+  model?: string;
+  reasoningEffort?: string;
+  permissionMode?: string;
+  attachmentIds?: string[];
+  /** Explicit target; otherwise the first online create-capable harness wins. */
+  hostId?: string;
+  harnessId?: string;
+  /** Optimistic-echo identity; becomes the wire `client_message_id`. */
+  clientMessageId?: string;
+  commandId?: string;
+  /** Session ids the caller already knows; used to disambiguate the new row. */
+  knownSessionIds?: Iterable<string>;
+  acceptTimeoutMs?: number;
+  resolveTimeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface AwV2CreatedSession {
+  readonly sessionId: string;
+  readonly commandId: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Small helpers                                                              */
+/* -------------------------------------------------------------------------- */
+
+function uuid(): string {
+  const cryptoRef = globalThis.crypto as Crypto | undefined;
+  if (cryptoRef && typeof cryptoRef.randomUUID === "function") return cryptoRef.randomUUID();
+  return `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizePath(value: string): string {
+  return value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function samePath(left: string, right: string): boolean {
+  if (left === "" || right === "") return true;
+  return normalizePath(left) === normalizePath(right);
+}
+
+function sessionIdFromResultJson(resultJson: string): string {
+  if (!resultJson) return "";
+  try {
+    const parsed = JSON.parse(resultJson) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+    const record = parsed as Record<string, unknown>;
+    const value = record.sessionId ?? record.session_id ?? record.sessionID;
+    return typeof value === "string" ? value.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function normalizeCommandResult(frame: CommandResultFrame): AwV2CommandResult {
+  return {
+    commandId: frame.commandId,
+    state: (frame.state || "unknown").trim().toLowerCase(),
+    errorCode: frame.errorCode,
+    errorMessage: frame.errorMessage,
+    resultJson: frame.resultJson,
+  };
+}
+
+function commandErrorFrom(result: AwV2CommandResult): AwV2CommandError {
+  const code = result.errorCode || "protocol_error";
+  const message = result.errorMessage || `command ${result.commandId} ${result.state}`;
+  return new AwV2CommandError(message, { commandId: result.commandId, state: result.state, code });
+}
+
+function timer(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+  const handle = setTimeout(callback, Math.max(1, Math.trunc(ms)));
+  // Node (unit tests) keeps the event loop alive for pending timers; a leaked
+  // long command waiter must not block process exit there.
+  const unref = (handle as unknown as { unref?: () => void }).unref;
+  if (typeof unref === "function") unref.call(handle);
+  return handle;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Device identity                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Read (or mint) the account-scoped device id the v1 client would use.
+ * Mirrors `AwClientImpl.deviceId()`; the legacy global key is only a fallback
+ * so an existing installation keeps its identity.
+ *
+ * @param accountId - signed-in account id (`""` when unknown).
+ */
+export function resolveV2DeviceId(accountId: string): string {
+  const accountKey = accountId !== "" ? `${DEVICE_ID_KEY}:${accountId}` : "";
+  const keys = accountKey !== "" ? [accountKey, DEVICE_ID_KEY] : [DEVICE_ID_KEY];
+  let stored = "";
+  for (const key of keys) {
+    try {
+      stored = (globalThis.localStorage?.getItem(key) ?? "").trim();
+    } catch {
+      stored = "";
+    }
+    if (stored !== "") {
+      // Promote a legacy global id to the account-scoped key so both clients
+      // converge on one device identity.
+      if (accountKey !== "" && key !== accountKey) {
+        try {
+          globalThis.localStorage?.setItem(accountKey, stored);
+        } catch {
+          // Private-mode storage failures are harmless.
+        }
+      }
+      return stored;
+    }
+  }
+  const generated = uuid();
+  try {
+    globalThis.localStorage?.setItem(accountKey !== "" ? accountKey : DEVICE_ID_KEY, generated);
+  } catch {
+    // The Server re-provisions unknown viewer devices on connect.
+  }
+  return generated;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared transport                                                           */
+/* -------------------------------------------------------------------------- */
+
+interface SharedTransportOptions {
+  url?: string;
+  beforeConnect?: () => Promise<void> | void;
+  ticket?: string;
+  hostId?: string;
+  deviceId?: string;
+  WebSocketImpl?: typeof WebSocket;
+  pingIntervalMs?: number;
+  reconnectMinMs?: number;
+  reconnectMaxMs?: number;
+}
+
+/**
+ * Fan-out transport over exactly one WTP v2 connection. Registered handlers
+ * (one per session-scoped facade) see every inbound frame; the scoped facade
+ * decides what its controller may observe.
+ */
+export class SharedV2Transport implements V2Transport {
+  private readonly options: SharedTransportOptions;
+  private readonly deviceIdProvider: () => Promise<string>;
+  private readonly frameHandlers = new Set<V2FrameHandler>();
+  private readonly stateHandlers = new Set<V2StateHandler>();
+  private inner: V2Transport | null = null;
+  private injectedTransport: V2Transport | undefined;
+  private socket: WaystationV2Socket | null = null;
+  private bridged = false;
+  private connection: Promise<void> | null = null;
+  private state: V2ConnectionState = "offline";
+
+  constructor(options: SharedTransportOptions & { deviceIdProvider: () => Promise<string> }) {
+    this.options = options;
+    this.deviceIdProvider = options.deviceIdProvider;
+  }
+
+  /** Test-only construction over an injected transport. */
+  static overTransport(
+    transport: V2Transport,
+    options: Omit<SharedTransportOptions, "deviceIdProvider"> = {},
+  ): SharedV2Transport {
+    const shared = new SharedV2Transport({ ...options, deviceIdProvider: () => Promise.resolve("fake-device") });
+    shared.injectedTransport = transport;
+    return shared;
+  }
+
+  /* ------------------------------ V2Transport ----------------------------- */
+
+  connect(): Promise<void> {
+    if (this.isOpen()) return Promise.resolve();
+    if (this.connection !== null) return this.connection;
+    const run = (async (): Promise<void> => {
+      if (this.inner === null) {
+        this.inner = this.injectedTransport ?? (await this.createSocket());
+        this.bridge(this.inner);
+      }
+      await this.inner.connect();
+    })();
+    this.connection = run;
+    const clear = (): void => {
+      if (this.connection === run) this.connection = null;
+    };
+    run.then(clear, clear);
+    return run;
+  }
+
+  disconnect(): void {
+    this.inner?.disconnect();
+  }
+
+  /**
+   * Recover a suspended tab: if the socket is gone, connect immediately
+   * (bypassing the exponential reconnect backoff); with force=true, replace a
+   * possibly half-open socket so every controller resubscribes.
+   */
+  wake(force = false): void {
+    if (this.socket !== null) {
+      this.socket.wake(force);
+      return;
+    }
+    if (this.injectedTransport !== undefined) return;
+    if (!this.isOpen()) void this.connect().catch(() => undefined);
+  }
+
+  isOpen(): boolean {
+    return this.inner !== null && this.inner.isOpen();
+  }
+
+  subscribe(sessionId: string, afterSeq: bigint): void {
+    this.requireInner().subscribe(sessionId, afterSeq);
+  }
+
+  unsubscribe(sessionId: string): void {
+    this.requireInner().unsubscribe(sessionId);
+  }
+
+  fetch(sessionId: string, beforeSeq: bigint, limit: number): void {
+    this.requireInner().fetch(sessionId, beforeSeq, limit);
+  }
+
+  ack(sessionId: string, seq: bigint): void {
+    this.requireInner().ack(sessionId, seq);
+  }
+
+  sendCommand(command: CommandFrame): void {
+    this.requireInner().sendCommand(command);
+  }
+
+  onEvents(handler: V2FrameHandler): () => void {
+    this.frameHandlers.add(handler);
+    return () => {
+      this.frameHandlers.delete(handler);
+    };
+  }
+
+  onState(handler: V2StateHandler): () => void {
+    this.stateHandlers.add(handler);
+    handler(this.state);
+    return () => {
+      this.stateHandlers.delete(handler);
+    };
+  }
+
+  /* -------------------------------- accessors ----------------------------- */
+
+  connectionState(): V2ConnectionState {
+    return this.state;
+  }
+
+  helloFrame(): ReturnType<WaystationV2Socket["helloFrame"]> {
+    return this.socket?.helloFrame() ?? null;
+  }
+
+  /* -------------------------------- internals ----------------------------- */
+
+  private async createSocket(): Promise<V2Transport> {
+    await this.options.beforeConnect?.();
+    const deviceId = (this.options.deviceId ?? "").trim() || (await this.deviceIdProvider());
+    const socket = new WaystationV2Socket({
+      url: this.options.url ?? DEFAULT_V2_REALTIME_URL,
+      deviceId,
+      ticket: this.options.ticket ?? "",
+      ...(this.options.hostId !== undefined && this.options.hostId !== ""
+        ? { hostId: this.options.hostId }
+        : {}),
+      ...(this.options.pingIntervalMs !== undefined ? { pingIntervalMs: this.options.pingIntervalMs } : {}),
+      ...(this.options.reconnectMinMs !== undefined ? { reconnectMinMs: this.options.reconnectMinMs } : {}),
+      ...(this.options.reconnectMaxMs !== undefined ? { reconnectMaxMs: this.options.reconnectMaxMs } : {}),
+      // Frames are fanned out through `onEvents` below; there is no second
+      // consumer, so the required constructor callback is a no-op.
+      onFrame: () => undefined,
+      ...(this.options.WebSocketImpl !== undefined ? { WebSocketImpl: this.options.WebSocketImpl } : {}),
+    });
+    this.socket = socket;
+    return socket;
+  }
+
+  private bridge(inner: V2Transport): void {
+    if (this.bridged) return;
+    this.bridged = true;
+    inner.onEvents((frame) => {
+      for (const handler of [...this.frameHandlers]) handler(frame);
+    });
+    inner.onState?.((state, detail) => {
+      this.state = state;
+      for (const handler of [...this.stateHandlers]) handler(state, detail);
+    });
+  }
+
+  private requireInner(): V2Transport {
+    if (this.inner === null || !this.inner.isOpen()) throw new AwV2OfflineError();
+    return this.inner;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Session-scoped transport                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Per-session facade over the shared connection. Client-core filters most
+ * session-scoped frames itself; this facade additionally prevents one open
+ * controller from observing another session's snapshot/events/fetch/resync.
+ */
+export class SessionScopedTransport implements V2Transport {
+  private readonly frameHandlers = new Set<V2FrameHandler>();
+  private readonly stateHandlers = new Set<V2StateHandler>();
+  private readonly unsubscribers: Array<() => void> = [];
+
+  constructor(
+    private readonly shared: SharedV2Transport,
+    readonly sessionId: string,
+  ) {
+    this.unsubscribers.push(
+      shared.onEvents((frame) => {
+        if (!this.accepts(frame)) return;
+        for (const handler of [...this.frameHandlers]) handler(frame);
+      }),
+    );
+    this.unsubscribers.push(
+      shared.onState((state, detail) => {
+        for (const handler of [...this.stateHandlers]) handler(state, detail);
+      }),
+    );
+  }
+
+  connect(): Promise<void> {
+    return this.shared.connect();
+  }
+
+  disconnect(): void {
+    // The shared connection outlives one session; closing it here would break
+    // every other open conversation. The registry's dispose path handles it.
+  }
+
+  isOpen(): boolean {
+    return this.shared.isOpen();
+  }
+
+  subscribe(sessionId: string, afterSeq: bigint): void {
+    this.shared.subscribe(sessionId, afterSeq);
+  }
+
+  unsubscribe(sessionId: string): void {
+    this.shared.unsubscribe(sessionId);
+  }
+
+  fetch(sessionId: string, beforeSeq: bigint, limit: number): void {
+    this.shared.fetch(sessionId, beforeSeq, limit);
+  }
+
+  ack(sessionId: string, seq: bigint): void {
+    this.shared.ack(sessionId, seq);
+  }
+
+  sendCommand(command: CommandFrame): void {
+    this.shared.sendCommand(command);
+  }
+
+  onEvents(handler: V2FrameHandler): () => void {
+    this.frameHandlers.add(handler);
+    return () => {
+      this.frameHandlers.delete(handler);
+    };
+  }
+
+  onState(handler: V2StateHandler): () => void {
+    this.stateHandlers.add(handler);
+    handler(this.shared.connectionState());
+    return () => {
+      this.stateHandlers.delete(handler);
+    };
+  }
+
+  dispose(): void {
+    for (const unsubscribe of this.unsubscribers.splice(0, this.unsubscribers.length)) unsubscribe();
+    this.frameHandlers.clear();
+    this.stateHandlers.clear();
+  }
+
+  /**
+   * Session attribution for one ServerFrame. `command_result` and `error`
+   * frames have no session id in WTP v2, so they are delivered to all scoped
+   * controllers (command results match by `command_id`; errors are
+   * connection-scoped protocol failures).
+   */
+  private accepts(frame: ServerFrame): boolean {
+    switch (frame.body.case) {
+      case "snapshot":
+      case "events":
+      case "fetchResult":
+        return frame.body.value.sessionId === this.sessionId;
+      case "resync":
+        return frame.body.value.sessionId === "" || frame.body.value.sessionId === this.sessionId;
+      case "runtime":
+        return frame.body.value.sessionId === "" || frame.body.value.sessionId === this.sessionId;
+      case "queue":
+        // Live mailbox snapshots are session-scoped. The durable queue_state
+        // event remains the source of truth, but applying the frame keeps the
+        // composer's queue dock instant after a reconnect.
+        {
+          const queueSession = frame.body.value.queue?.sessionId ?? "";
+          return queueSession === "" || queueSession === this.sessionId;
+        }
+      case "commandResult":
+      case "hello":
+      case "error":
+      case "pong":
+        return true;
+      default:
+        return false;
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Command tracker                                                            */
+/* -------------------------------------------------------------------------- */
+
+type WaiterKind = "accept" | "terminal";
+
+interface CommandWaiter {
+  readonly kind: WaiterKind;
+  readonly resolve: (result: AwV2CommandResult) => void;
+  readonly reject: (error: AwV2CommandError) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Client                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One shared WTP v2 connection plus a per-session `SessionSyncController`
+ * registry. REST stays on the injected `AwClient`; only commands that need raw
+ * framing (session creation) are built here.
+ */
+export class AwV2Client {
+  readonly transport: SharedV2Transport;
+  private readonly client: AwClient;
+  private readonly controllerOptions: Omit<SessionSyncOptions, "transport">;
+  private readonly acceptTimeoutMs: number;
+  private readonly sessions = new Map<string, AwV2SessionEntry>();
+  private readonly commandWaiters = new Map<string, Set<CommandWaiter>>();
+  private readonly commandResults = new Map<string, AwV2CommandResult>();
+  private readonly unsubscribeFrames: () => void;
+  private disposed = false;
+  private idCounter = 0;
+
+  constructor(client: AwClient, options: AwV2ClientOptions = {}) {
+    this.client = client;
+    const deviceIdProvider =
+      options.deviceIdProvider ??
+      (async (): Promise<string> => {
+        let accountId = "";
+        try {
+          accountId = (await client.me()).id;
+        } catch {
+          accountId = "";
+        }
+        return resolveV2DeviceId(accountId);
+      });
+    const sharedOptions: SharedTransportOptions & { deviceIdProvider: () => Promise<string> } = {
+      deviceIdProvider,
+      ...(options.url !== undefined ? { url: options.url } : {}),
+      ...(options.beforeConnect !== undefined ? { beforeConnect: options.beforeConnect } : {}),
+      ...(options.ticket !== undefined ? { ticket: options.ticket } : {}),
+      ...(options.hostId !== undefined ? { hostId: options.hostId } : {}),
+      ...(options.deviceId !== undefined ? { deviceId: options.deviceId } : {}),
+      ...(options.WebSocketImpl !== undefined ? { WebSocketImpl: options.WebSocketImpl } : {}),
+      ...(options.pingIntervalMs !== undefined ? { pingIntervalMs: options.pingIntervalMs } : {}),
+      ...(options.reconnectMinMs !== undefined ? { reconnectMinMs: options.reconnectMinMs } : {}),
+      ...(options.reconnectMaxMs !== undefined ? { reconnectMaxMs: options.reconnectMaxMs } : {}),
+    };
+    this.transport =
+      options.transport !== undefined
+        ? SharedV2Transport.overTransport(options.transport, sharedOptions)
+        : new SharedV2Transport(sharedOptions);
+    const controllerOptions = options.controller ?? {};
+    this.controllerOptions = {
+      ...controllerOptions,
+      timeouts: {
+        commandMs: DEFAULT_COMMAND_TIMEOUT_MS,
+        ...(controllerOptions.timeouts ?? {}),
+      },
+    };
+    this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
+    this.unsubscribeFrames = this.transport.onEvents((frame) => this.handleFrame(frame));
+  }
+
+  /* ------------------------------- connection ---------------------------- */
+
+  /** Establish the shared connection (idempotent, single-flight). */
+  connect(): Promise<void> {
+    return this.transport.connect();
+  }
+
+  isOnline(): boolean {
+    return this.transport.isOpen();
+  }
+
+  connectionState(): V2ConnectionState {
+    return this.transport.connectionState();
+  }
+
+  onState(handler: V2StateHandler): () => void {
+    return this.transport.onState(handler);
+  }
+
+  helloFrame(): ReturnType<SharedV2Transport["helloFrame"]> {
+    return this.transport.helloFrame();
+  }
+
+  /* ------------------------------ registry ------------------------------- */
+
+  /** Register (or return) the controller for one session. Does not subscribe. */
+  ensureSession(sessionId: string): AwV2SessionEntry {
+    const existing = this.sessions.get(sessionId);
+    if (existing !== undefined) return existing;
+    const scoped = new SessionScopedTransport(this.transport, sessionId);
+    const controller = new SessionSyncController({ ...this.controllerOptions, transport: scoped });
+    const entry: AwV2SessionEntry = {
+      sessionId,
+      controller,
+      dispose: () => {
+        controller.dispose();
+        scoped.dispose();
+        if (this.sessions.get(sessionId) === entry) this.sessions.delete(sessionId);
+      },
+    };
+    this.sessions.set(sessionId, entry);
+    return entry;
+  }
+
+  /** The live controller for a session, if one is registered. */
+  session(sessionId: string): AwV2SessionEntry | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  /** Create the controller when needed and open the session window. */
+  async openSession(sessionId: string, options: AwV2OpenSessionOptions = {}): Promise<AwV2SessionEntry> {
+    const entry = this.ensureSession(sessionId);
+    if (entry.controller.phase !== "open") await entry.controller.openSession(sessionId, options);
+    return entry;
+  }
+
+  /**
+   * Release one session: unsubscribe, stop timers and drop the controller.
+   * The shared socket stays open for the other conversations.
+   */
+  closeSession(sessionId: string): void {
+    const entry = this.sessions.get(sessionId);
+    if (entry !== undefined) entry.dispose();
+  }
+
+  /** Tear down every controller and the shared socket (logout/teardown). */
+  /** Wake the shared transport after the page/app became visible again. */
+  wake(force = false): void {
+    this.transport.wake(force);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const entry of [...this.sessions.values()]) entry.dispose();
+    this.sessions.clear();
+    this.rejectAllWaiters("v2 client disposed");
+    this.unsubscribeFrames();
+    this.transport.disconnect();
+  }
+
+  /* ------------------------------- commands ------------------------------ */
+
+  /**
+   * Resolve when a command is admitted (accepted/running) or already terminal.
+   * Rejects on failed/expired or when the acceptance deadline passes.
+   */
+  observeCommand(
+    commandId: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<AwV2CommandResult> {
+    const cached = this.commandResults.get(commandId);
+    if (cached !== undefined && COMMAND_ACCEPT_STATES.has(cached.state)) {
+      if (COMMAND_FAILURE_STATES.has(cached.state)) return Promise.reject(commandErrorFrom(cached));
+      return Promise.resolve(cached);
+    }
+    const timeoutMs = options.timeoutMs ?? this.acceptTimeoutMs;
+    return new Promise<AwV2CommandResult>((resolve, reject) => {
+      const waiter: CommandWaiter = {
+        kind: "accept",
+        resolve,
+        reject,
+        timer: timer(() => {
+          this.removeWaiter(commandId, waiter);
+          reject(
+            new AwV2CommandError(`command ${commandId} was not accepted in ${timeoutMs}ms`, {
+              commandId,
+              state: "timeout",
+              code: "command_accept_timeout",
+            }),
+          );
+        }, timeoutMs),
+      };
+      this.addWaiter(commandId, waiter);
+    });
+  }
+
+  /**
+   * Resolve on the durable terminal success of a command (`succeeded` /
+   * `result_unknown`); reject on terminal failure. Callers that already
+   * observed acceptance use this for the long tail, so the default timeout is
+   * deliberately generous.
+   */
+  awaitCommandTerminal(
+    commandId: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<AwV2CommandResult> {
+    const cached = this.commandResults.get(commandId);
+    if (cached !== undefined && COMMAND_TERMINAL_STATES.has(cached.state)) return Promise.resolve(cached);
+    if (cached !== undefined && COMMAND_FAILURE_STATES.has(cached.state)) return Promise.reject(commandErrorFrom(cached));
+    const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    return new Promise<AwV2CommandResult>((resolve, reject) => {
+      const waiter: CommandWaiter = {
+        kind: "terminal",
+        resolve,
+        reject,
+        timer: timer(() => {
+          this.removeWaiter(commandId, waiter);
+          reject(
+            new AwV2CommandError(`command ${commandId} did not reach a terminal state`, {
+              commandId,
+              state: "timeout",
+              code: "command_timeout",
+            }),
+          );
+        }, timeoutMs),
+      };
+      this.addWaiter(commandId, waiter);
+    });
+  }
+
+  /**
+   * Send `create_session` and resolve once the new WTP session id is known.
+   *
+   * The Server may report the id in the command result JSON, in the terminal
+   * result, or only through the session list after its post-command scan. All
+   * three are checked; the list fallback matches a row that was not known
+   * before the command (cwd + initial-text prefix, then "the only new row").
+   */
+  async createSession(input: AwV2CreateSessionInput): Promise<AwV2CreatedSession> {
+    await this.connect();
+    const knownIds = new Set<string>(input.knownSessionIds ?? []);
+    for (const row of await this.refreshRows()) knownIds.add(row.id);
+
+    const target = await resolveCreateTarget(this.client, input);
+    const commandId = input.commandId ?? this.newCommandId();
+    const clientMessageId = input.clientMessageId ?? this.newClientMessageId();
+    const frame = create(CommandFrameSchema, {
+      commandId,
+      hostId: target.hostId,
+      harnessId: target.harnessId,
+      clientMessageId,
+      command: {
+        case: "createSession",
+        value: create(CreateSessionSchema, {
+          cwd: input.cwd ?? "",
+          initialText: input.initialText,
+          model: input.model ?? "",
+          reasoningEffort: input.reasoningEffort ?? "",
+          permissionMode: input.permissionMode ?? "",
+          attachmentIds: input.attachmentIds ?? [],
+        }),
+      },
+    });
+
+    const acceptedPromise = this.observeCommand(commandId, {
+      timeoutMs: input.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS,
+    });
+    acceptedPromise.catch(() => undefined);
+    this.transport.sendCommand(frame);
+    const accepted = await acceptedPromise;
+
+    let sessionId = sessionIdFromResultJson(accepted.resultJson);
+    if (sessionId !== "") return { sessionId, commandId };
+
+    const resolveTimeoutMs = input.resolveTimeoutMs ?? DEFAULT_CREATE_RESOLVE_TIMEOUT_MS;
+    const pollIntervalMs = Math.max(50, input.pollIntervalMs ?? DEFAULT_CREATE_POLL_MS);
+    const terminalPromise = this.awaitCommandTerminal(commandId, { timeoutMs: resolveTimeoutMs });
+    terminalPromise.catch(() => undefined);
+    const deadline = Date.now() + resolveTimeoutMs;
+    const prefix = input.initialText.slice(0, 32);
+    const cwd = input.cwd ?? "";
+
+    while (sessionId === "" && Date.now() < deadline) {
+      const winner = await Promise.race([
+        terminalPromise.then(
+          (result) => ({ kind: "terminal" as const, result }),
+          (error: unknown) => ({ kind: "error" as const, error }),
+        ),
+        sleep(pollIntervalMs).then(() => ({ kind: "tick" as const })),
+      ]);
+      if (winner.kind === "error") {
+        throw winner.error instanceof AwV2CommandError
+          ? winner.error
+          : new AwV2CommandError(String(winner.error), { commandId, state: "failed", code: "command_failed" });
+      }
+      if (winner.kind === "terminal") {
+        sessionId = sessionIdFromResultJson(winner.result.resultJson);
+        if (sessionId !== "") break;
+      }
+      const rows = await this.refreshRows();
+      const candidates = rows.filter((row) => !knownIds.has(row.id) && row.archived !== true);
+      const matched = candidates.find(
+        (row) => samePath(row.cwd, cwd) && (prefix === "" || row.title.includes(prefix)),
+      );
+      const chosen = matched ?? (candidates.length === 1 ? candidates[0] : undefined);
+      if (chosen !== undefined) sessionId = chosen.id;
+    }
+    if (sessionId === "") {
+      throw new AwV2CommandError("会话已创建但服务端未返回 session id", {
+        commandId,
+        state: accepted.state,
+        code: "invalid_response",
+      });
+    }
+    return { sessionId, commandId };
+  }
+
+  private newCommandId(): string {
+    const randomUUID = globalThis.crypto?.randomUUID;
+    if (typeof randomUUID === "function") return `cmd_${randomUUID.call(globalThis.crypto)}`;
+    this.idCounter += 1;
+    return `cmd_${Date.now()}_${this.idCounter}`;
+  }
+
+  private newClientMessageId(): string {
+    const randomUUID = globalThis.crypto?.randomUUID;
+    if (typeof randomUUID === "function") return `msg_${randomUUID.call(globalThis.crypto)}`;
+    this.idCounter += 1;
+    return `msg_${Date.now()}_${this.idCounter}`;
+  }
+
+  /* -------------------------------- frames ------------------------------- */
+
+  private handleFrame(frame: ServerFrame): void {
+    if (frame.body.case === "hello") {
+      // The v2 hello is the only negotiated capability source now that the v1
+      // socket is deleted; the REST adapter reads this for queue.v2 etc.
+      this.client.setServerCapabilities?.(frame.body.value.capabilities);
+      return;
+    }
+    if (frame.body.case !== "commandResult") return;
+    const result = normalizeCommandResult(frame.body.value);
+    if (result.commandId === "") return;
+    this.rememberCommandResult(result);
+    const waiters = this.commandWaiters.get(result.commandId);
+    if (waiters === undefined) return;
+    for (const waiter of [...waiters]) {
+      if (waiter.kind === "accept") {
+        if (COMMAND_FAILURE_STATES.has(result.state)) {
+          this.settleWaiter(result.commandId, waiter, result, commandErrorFrom(result));
+        } else if (COMMAND_ACCEPT_STATES.has(result.state)) {
+          this.settleWaiter(result.commandId, waiter, result, null);
+        }
+        continue;
+      }
+      if (COMMAND_TERMINAL_STATES.has(result.state)) {
+        this.settleWaiter(result.commandId, waiter, result, null);
+      } else if (COMMAND_FAILURE_STATES.has(result.state)) {
+        this.settleWaiter(result.commandId, waiter, result, commandErrorFrom(result));
+      }
+    }
+  }
+
+  private rememberCommandResult(result: AwV2CommandResult): void {
+    this.commandResults.set(result.commandId, result);
+    while (this.commandResults.size > MAX_CACHED_COMMAND_RESULTS) {
+      const oldest = this.commandResults.keys().next();
+      if (oldest.done === true) break;
+      this.commandResults.delete(oldest.value);
+    }
+  }
+
+  private addWaiter(commandId: string, waiter: CommandWaiter): void {
+    let waiters = this.commandWaiters.get(commandId);
+    if (waiters === undefined) {
+      waiters = new Set();
+      this.commandWaiters.set(commandId, waiters);
+    }
+    waiters.add(waiter);
+  }
+
+  private removeWaiter(commandId: string, waiter: CommandWaiter): void {
+    const waiters = this.commandWaiters.get(commandId);
+    if (waiters === undefined) return;
+    waiters.delete(waiter);
+    if (waiters.size === 0) this.commandWaiters.delete(commandId);
+    if (waiter.timer !== null) {
+      clearTimeout(waiter.timer);
+      waiter.timer = null;
+    }
+  }
+
+  private settleWaiter(
+    commandId: string,
+    waiter: CommandWaiter,
+    result: AwV2CommandResult,
+    error: AwV2CommandError | null,
+  ): void {
+    this.removeWaiter(commandId, waiter);
+    if (error !== null) waiter.reject(error);
+    else waiter.resolve(result);
+  }
+
+  private rejectAllWaiters(message: string): void {
+    for (const [commandId, waiters] of [...this.commandWaiters]) {
+      for (const waiter of [...waiters]) {
+        this.settleWaiter(
+          commandId,
+          waiter,
+          { commandId, state: "failed", errorCode: "offline", errorMessage: message, resultJson: "" },
+          new AwV2CommandError(message, { commandId, state: "failed", code: "offline" }),
+        );
+      }
+    }
+  }
+
+  private async refreshRows(): Promise<AwSessionRow[]> {
+    try {
+      const refresh = this.client.refreshSessions;
+      if (typeof refresh === "function") return await refresh.call(this.client);
+      return await this.client.listSessions();
+    } catch {
+      try {
+        return await this.client.listSessions();
+      } catch {
+        return [];
+      }
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Create target selection                                                    */
+/* -------------------------------------------------------------------------- */
+
+function harnessSupportsCreate(harness: AwHostHarness): boolean {
+  if (harness.enabled === false) return false;
+  // Declared capability lists are authoritative; an empty list means the
+  // Harness has not reported metadata yet and must not be assumed capable.
+  return harness.capabilities.includes("create");
+}
+
+/**
+ * Pick the Host/Harness pair for `create_session`, mirroring the v1 client:
+ * explicit target first, then the selected/first online create-capable pair.
+ */
+async function resolveCreateTarget(
+  client: AwClient,
+  input: Pick<AwV2CreateSessionInput, "hostId" | "harnessId">,
+): Promise<{ hostId: string; harnessId: string }> {
+  if (input.hostId !== undefined && input.hostId !== "" && input.harnessId !== undefined && input.harnessId !== "") {
+    return { hostId: input.hostId, harnessId: input.harnessId };
+  }
+  let hosts: AwHost[] = [];
+  try {
+    hosts = (await client.hosts?.()) ?? [];
+  } catch {
+    hosts = [];
+  }
+  if (input.hostId !== undefined && input.hostId !== "") {
+    const host = hosts.find((candidate) => candidate.id === input.hostId);
+    const harness =
+      input.harnessId !== undefined && input.harnessId !== ""
+        ? host?.harnesses.find((candidate) => candidate.id === input.harnessId)
+        : host?.harnesses.find(harnessSupportsCreate);
+    if (harness !== undefined && host !== undefined) return { hostId: host.id, harnessId: harness.id };
+  }
+  if (input.harnessId !== undefined && input.harnessId !== "") {
+    for (const host of hosts) {
+      const harness = host.harnesses.find((candidate) => candidate.id === input.harnessId);
+      if (harness !== undefined) return { hostId: host.id, harnessId: harness.id };
+    }
+  }
+  const ordered = [...hosts.filter((host) => host.online), ...hosts.filter((host) => !host.online)];
+  for (const host of ordered) {
+    for (const harness of host.harnesses) {
+      if (harnessSupportsCreate(harness)) return { hostId: host.id, harnessId: harness.id };
+    }
+  }
+  throw new AwV2CommandError("没有可用的 Host/Harness 支持新建会话", {
+    commandId: "",
+    state: "failed",
+    code: "unsupported_capability",
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Factory                                                                    */
+/* -------------------------------------------------------------------------- */
+
+export function createAwV2Client(client: AwClient, options: AwV2ClientOptions = {}): AwV2Client {
+  return new AwV2Client(client, options);
+}

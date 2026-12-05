@@ -1,0 +1,81 @@
+name: Feature
+description: Propose a concrete behavior change or improvement
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the **problem** before the solution; "add a button" is not a
+        problem statement. Keep one issue focused on one behavior.
+
+        Read [README.md](/README.md) and [docs/architecture.md](/docs/architecture.md)
+        first. Security issues go through [SECURITY.md](/SECURITY.md), never a
+        public issue. Larger changes should be discussed here before code so
+        scope, behavior, and testing can be agreed.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Who is stuck, in which situation, and why does it matter? Do not start with the implementation.
+      placeholder: On a phone, it is hard to see which sessions are waiting for approval...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should become possible? Optionally sketch the interaction, API, configuration, or data changes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Current workarounds, other designs, and why they are not enough.
+    validations:
+      required: false
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What is in scope, what is explicitly out of scope, and the observable acceptance criteria (one per line).
+      placeholder: |
+        In scope:
+        - Session list shows a waiting state within one second
+        Out of scope:
+        - Redesigning the approval dialog
+        Acceptance:
+        - Two devices open the same session without overwriting each other's unread state
+        - Reconnecting after 30 seconds offline does not duplicate counts
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - server
+        - connector
+        - protocol
+        - web-client
+        - desktop
+        - mobile
+        - docs
+        - tooling/ci
+        - other
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Related issues or docs, redacted screenshots, platforms affected, dependencies, and risks.
+    validations:
+      required: false

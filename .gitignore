@@ -1,0 +1,98 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+dist-dev/
+build/
+coverage/
+*.tsbuildinfo
+
+# Logs / local state
+*.log
+.local-dev/
+tmp/
+.cache/
+
+# OS/archives
+*.zip
+*.tar.gz
+
+# Lockfiles are committed except pnpm, which is committed too; never ignore here.
+
+# Go / Rust / Tauri build artifacts
+/bin/
+/tmp/
+*.test
+src/apps/shell-desktop/src-tauri/target/
+src/apps/shell-desktop/src-tauri/dist/
+src/apps/shell-desktop/src-tauri/binaries/*
+!src/apps/shell-desktop/src-tauri/binaries/.gitkeep
+# Tauri generated Android/iOS projects (tauri android|ios init)
+src/apps/shell-desktop/src-tauri/gen/
+
+# Release staging written by the release workflow
+/release/
+
+# Signing material: never commit
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+!**/testdata/**/*.pem
+
+# Packaged installers / app bundles
+*.apk
+*.aab
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.nupkg
+
+# Playwright
+/test-results/
+/playwright-report/
+/blob-report/
+
+# E2E: Playwright storage state (session cookies) and generated artifacts
+src/apps/client/.auth/
+e2e/.auth/
+e2e/artifacts/
+
+# Client bundles that are preview-only
+src/apps/client/dist-stock/
+
+# OS noise
+Thumbs.db
+Desktop.ini

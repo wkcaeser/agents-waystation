@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Agents Waystation — 登录</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f5f6f8; color: #1d1d1f; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #111214; color: #f2f3f5; }
+      .card { background: #1b1d22 !important; border-color: #2d3038 !important; }
+      input { background: #0f1115 !important; color: #f2f3f5 !important; border-color: #3a3e48 !important; }
+      .server { background: #14161a !important; border-color: #2d3038 !important; }
+      .google { background: #14161a !important; border-color: #3a3e48 !important; }
+      .btn-ghost { border-color: #3a3e48 !important; }
+      .divider::before, .divider::after { background: #2d3038 !important; }
+      .connecting { background: #17233d !important; color: #a8c3f0 !important; }
+    }
+    [hidden] { display: none !important; }
+    .card { width: min(560px, calc(100vw - 32px)); box-sizing: border-box; background: #fff; border: 1px solid #e3e5e8; border-radius: 16px; padding: 24px; box-shadow: 0 18px 60px rgba(0,0,0,.10); }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    .sub { font-size: 13px; line-height: 20px; color: #6b7078; margin: 0 0 4px; }
+    label { display: block; font-size: 12px; font-weight: 600; margin: 14px 0 6px; }
+    input { width: 100%; box-sizing: border-box; height: 42px; padding: 0 12px; font: inherit; border-radius: 10px; border: 1px solid #cfd3d9; background: #fff; }
+    .btn { height: 42px; padding: 0 18px; border-radius: 10px; border: 0; font: inherit; font-weight: 600; cursor: pointer; }
+    .btn-primary { background: #2f6fed; color: #fff; }
+    .btn-ghost { background: transparent; color: #2f6fed; border: 1px solid #cfd3d9; }
+    .btn-small { height: 34px; padding: 0 14px; font-size: 13px; }
+    .link { border: 0; background: transparent; color: #2f6fed; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+    .server { margin-top: 14px; border: 1px solid #e3e5e8; border-radius: 12px; background: #fafbfc; padding: 12px 14px; }
+    .server-head { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; }
+    .server-label { color: #6b7078; flex: none; }
+    .server-host { font-weight: 600; overflow-wrap: anywhere; flex: 1; }
+    .server-edit label { margin-top: 0; }
+    .server-actions { display: flex; gap: 8px; margin-top: 10px; }
+    #login { width: 100%; margin-top: 16px; }
+    .google { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; box-sizing: border-box; height: 42px; margin-top: 0; border: 1px solid #cfd3d9; border-radius: 10px; background: #fff; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+    .google svg { width: 18px; height: 18px; flex: none; }
+.google-fallback { margin-top: 10px; }
+.code-row { display: flex; gap: 8px; margin-top: 8px; }
+.code-row input { flex: 1 1 auto; height: 38px; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
+.code-row .btn { flex: none; height: 38px; }
+    .divider { display: flex; align-items: center; gap: 10px; color: #6b7078; font-size: 12px; margin: 16px 0 12px; }
+    .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: #e3e5e8; }
+    .hint { margin-top: 14px; font-size: 12px; line-height: 18px; color: #6b7078; text-align: center; }
+    .hint a { color: #2f6fed; }
+    .error { color: #c62828; font-size: 12px; line-height: 18px; margin-top: 10px; min-height: 17px; }
+    .error.notice { color: #6b7078; }
+    .connecting { margin-top: 14px; padding: 14px 16px; border-radius: 12px; background: #eef3fe; color: #2f4f8f; font-size: 13px; display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+    .connecting-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+    .connecting-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .connecting-label { font-size: 12px; opacity: .8; }
+    .connecting-account { font-weight: 600; overflow-wrap: anywhere; }
+    .connecting-cancel { flex: none; white-space: nowrap; align-self: center; }
+    .spinner { width: 15px; height: 15px; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: aw-spin .8s linear infinite; }
+    @keyframes aw-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
+  </style>
+</head>
+<body>
+  <main class="card" id="card">
+    <h1>Agents Waystation</h1>
+    <p class="sub">登录你的 Waystation 账号，进入服务器上的 Web 工作台。</p>
+
+    <section class="server" aria-label="服务器地址">
+      <div class="server-head" id="serverSummary">
+        <span class="server-label">服务器</span>
+        <span class="server-host" id="serverHost">…</span>
+        <button id="changeServer" class="link" type="button">更改</button>
+      </div>
+      <div class="server-edit" id="serverEditor" hidden>
+        <label for="server">服务器地址</label>
+        <input id="server" inputmode="url" autocomplete="url" spellcheck="false" placeholder="https://your-server.example" />
+        <div class="server-actions">
+          <button id="saveServer" class="btn btn-primary btn-small" type="button">保存</button>
+          <button id="cancelServer" class="btn btn-ghost btn-small" type="button">取消</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="connecting" id="connecting" hidden role="status" aria-live="polite">
+      <span class="connecting-main">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="connecting-text">
+          <span class="connecting-label">正在自动登录…</span>
+          <span class="connecting-account" id="connectingHost"></span>
+        </span>
+      </span>
+      <button id="cancelConnect" class="link connecting-cancel" type="button">取消</button>
+    </div>
+
+    <div class="error" id="message" role="status" aria-live="polite"></div>
+
+    <section id="credentials" hidden>
+      <label for="email">邮箱</label>
+      <input id="email" type="email" autocomplete="email" spellcheck="false" placeholder="you@example.com" />
+      <label for="password">密码</label>
+      <input id="password" type="password" autocomplete="current-password" />
+      <button id="login" class="btn btn-primary" type="button">登录</button>
+
+      <div class="divider">或</div>
+      <button id="google" class="google" type="button">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+        使用 Google 账号登录
+      </button>
+      <div class="google-fallback" id="googleFallback" hidden>
+        <button id="googleBrowser" class="btn btn-ghost btn-small" type="button">在浏览器中继续 Google 登录</button>
+        <div class="code-row">
+          <input id="googleCode" type="text" inputmode="text" autocomplete="one-time-code" spellcheck="false" placeholder="浏览器页面上的 8 位登录码" />
+          <button id="googleCodeSubmit" class="btn btn-primary btn-small" type="button">完成登录</button>
+        </div>
+        <div class="hint">授权完成后浏览器会显示一个 8 位登录码；输入后即可进入工作台。</div>
+      </div>
+      <div class="hint">还没有账号？<a id="register" href="#">用邮箱注册</a></div>
+      <div class="hint">登录后会在当前窗口打开服务器的 Web 工作台；账号、会话与 Connector 配对都保存在该服务器上。</div>
+    </section>
+
+    <div class="hint" id="settingsRow" hidden>
+      <button id="openSettings" class="link" type="button">设置</button> · 开机启动 / 静默启动 / 本机 Connector
+    </div>
+
+    <!-- The password only ever travels in this cross-origin POST body (never
+         in a URL), so the server can set its normal HttpOnly session cookies
+         on the top-level navigation. The server allow-lists the app origin. -->
+    <form id="loginPost" method="post" action="/portal/login" target="_self" hidden>
+      <input type="hidden" name="email" />
+      <input type="hidden" name="password" />
+      <input type="hidden" name="next" value="/" />
+    </form>
+  </main>
+  <script src="client-config.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var SERVER_KEY = 'waystation.serverUrl';
+      var SESSION_KEY = 'waystation.appSession';
+      var EMAIL_KEY = 'waystation.loginEmail';
+      var EMAIL_SERVER_KEY = 'waystation.loginEmailServer';
+      var CLIENT_CONFIG = window.__WAYSTATION_CLIENT_CONFIG__ || {};
+      var LOCAL_DEFAULT = 'http://127.0.0.1:8080';
+      var AUTO_CONTINUE_DELAY_MS = 500;
+
+      var card = document.getElementById('card');
+      var serverSummary = document.getElementById('serverSummary');
+      var serverEditor = document.getElementById('serverEditor');
+      var serverInput = document.getElementById('server');
+      var serverHost = document.getElementById('serverHost');
+      var changeServer = document.getElementById('changeServer');
+      var saveServer = document.getElementById('saveServer');
+      var cancelServer = document.getElementById('cancelServer');
+      var connecting = document.getElementById('connecting');
+      var connectingHost = document.getElementById('connectingHost');
+      var cancelConnect = document.getElementById('cancelConnect');
+      var email = document.getElementById('email');
+      var password = document.getElementById('password');
+      var message = document.getElementById('message');
+      var login = document.getElementById('login');
+      var credentials = document.getElementById('credentials');
+      var google = document.getElementById('google');
+      var register = document.getElementById('register');
+      var loginPost = document.getElementById('loginPost');
+      var settingsRow = document.getElementById('settingsRow');
+      var openSettings = document.getElementById('openSettings');
+
+      function storageGet(key) {
+        try { return localStorage.getItem(key) || ''; } catch (_) { return ''; }
+      }
+      function storageSet(key, value) {
+        try { localStorage.setItem(key, value); } catch (_) {}
+      }
+      function storageRemove(key) {
+        try { localStorage.removeItem(key); } catch (_) {}
+      }
+
+      // Loopback/LAN servers are reached over plain http; anything public
+      // defaults to https so a typed bare host never lands on the http->https
+      // redirect (which turns a login POST into a GET and drops the form).
+      function isLocalHost(value) {
+        var host = String(value || '').split('/')[0].split(':')[0].toLowerCase();
+        if (!host) return false;
+        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') return true;
+        if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true;
+        if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)) return true;
+        if (/\.local$/.test(host) || /\.lan$/.test(host)) return true;
+        return false;
+      }
+
+      // Keep the existing normalization: only http(s), no credentials, no
+      // query/fragment, trailing slashes trimmed.
+      function normalize(raw) {
+        var value = (raw || '').trim();
+        if (!value) return '';
+        if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+          value = (isLocalHost(value) ? 'http://' : 'https://') + value;
+        }
+        var url;
+        try { url = new URL(value); } catch (_) { return ''; }
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+        if (!url.hostname) return '';
+        if (url.username || url.password) return '';
+        url.hash = ''; url.search = '';
+        var path = url.pathname.replace(/\/+$/, '');
+        return url.origin + path;
+      }
+
+      function platformDefault() {
+        // There is no hosted default: every deployment is self-hosted, so the
+        // shells start on the Connect screen and ask for the server URL.
+        var agent = navigator.userAgent || '';
+        if (/Android/i.test(agent) || window.__TAURI_INTERNALS__) return '';
+        return LOCAL_DEFAULT;
+      }
+      function displayHost(value) {
+        try { return new URL(value).host || value; } catch (_) { return value; }
+      }
+      function inAppWebView() {
+        // The app is a Tauri WebView: it exposes its IPC internals, and an
+        // Android WebView UA carries the "; wv" marker. Plain Chrome on
+        // Android has neither, so a browser user still gets the Google flow.
+        var agent = navigator.userAgent || '';
+        return !!window.__TAURI_INTERNALS__ || (/Android/i.test(agent) && /;\s*wv\)/i.test(agent));
+      }
+
+      // Native Google sign-in (Android Credential Manager / desktop loopback).
+      // Android passes the Web client ID as Credential Manager's
+      // serverClientId (the ID token audience); the Android OAuth client in
+      // Google Cloud (package + SHA-1) only proves the app identity.
+      // The desktop client secret belongs to an installed-app client and is
+      // not confidential.
+      // Build-time OAuth client identifiers (client-config.js). Empty values
+      // make the shells fall back to the server's browser Google flow, so a
+      // fork never tries to use another deployment's OAuth project.
+      var GOOGLE_ANDROID_CLIENT_ID = CLIENT_CONFIG.googleAndroidClientId || '';
+      var GOOGLE_DESKTOP_CLIENT_ID = CLIENT_CONFIG.googleDesktopClientId || '';
+      var GOOGLE_DESKTOP_CLIENT_SECRET = CLIENT_CONFIG.googleDesktopClientSecret || '';
+
+      function hostInvokeAvailable() {
+        return !!(window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function');
+      }
+
+      function hostInvoke(command, args) {
+        return window.__TAURI_INTERNALS__.invoke(command, args || {});
+      }
+
+      function shellPlatform() {
+        return /Android/i.test(navigator.userAgent || '') ? 'android' : 'desktop';
+      }
+
+      function googleErrorText(body) {
+        var error = body && body.error ? body.error : {};
+        switch (error.code) {
+          case 'registration_invite_required': return '服务器为邀请制，请用注册码注册，或改用已有账号登录。';
+          case 'registration_closed': return '服务器注册人数已达上限。';
+          case 'google_native_not_configured': return '服务器还没有开启 App 原生 Google 登录。';
+          case 'oauth_id_token_invalid': return 'Google 返回的凭据无效，请重试。';
+          case 'google_email_unverified': return '这个 Google 邮箱还没有验证。';
+          case 'oauth_provider_unavailable': return 'Google 暂时不可用，请稍后重试。';
+        }
+        return (error.message || '服务器没有接受这次 Google 登录') + '（可改用浏览器登录）';
+      }
+
+      function showGoogleFallback(platform) {
+        var fallback = document.getElementById('googleFallback');
+        if (fallback) {
+          fallback.hidden = false;
+          fallback.dataset.platform = platform;
+        }
+        var browser = document.getElementById('googleBrowser');
+        if (browser) browser.dataset.platform = platform;
+      }
+
+      function openGoogleBrowser() {
+        var fallback = document.getElementById('googleFallback');
+        var platform = (fallback && fallback.dataset && fallback.dataset.platform) || shellPlatform();
+        var target = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
+        hostInvoke('open_external', { url: target }).catch(function () {
+          window.location.href = target;
+        });
+        showMessage('已打开浏览器，完成 Google 授权后把页面上的 8 位登录码填到下面。', true);
+      }
+
+      function submitGoogleCode() {
+        var input = document.getElementById('googleCode');
+        var code = (input && input.value ? input.value : '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+        if (code.length < 8) {
+          showMessage('请输入浏览器页面上的 8 位登录码。');
+          return;
+        }
+        window.location.href = server.replace(/\/+$/, '') + '/auth/app/boot?code=' + encodeURIComponent(code);
+      }
+
+      var googleBusy = false;
+
+      async function signInWithGoogle(platform) {
+        var nativeClientId = platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID;
+        if (!hostInvokeAvailable() || nativeClientId === '') {
+          window.location.href = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
+          return;
+        }
+        if (googleBusy) return;
+        googleBusy = true;
+        showMessage('正在打开 Google 登录…', true);
+        var payload = {
+          clientId: platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID,
+          scopes: ['openid', 'email', 'profile'],
+          flowType: 'native'
+        };
+        if (platform === 'desktop') payload.clientSecret = GOOGLE_DESKTOP_CLIENT_SECRET;
+        try {
+          var tokens = await hostInvoke('plugin:google-auth|sign_in', { payload: payload });
+          var idToken = tokens && tokens.idToken;
+          if (!idToken) throw new Error('Google 没有返回 ID token');
+          var response = await fetch(server.replace(/\/+$/, '') + '/api/v1/auth/google/native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ idToken: idToken, platform: platform })
+          });
+          var body = await response.json().catch(function () { return {}; });
+          if (!response.ok) throw new Error(googleErrorText(body));
+          if (!body.next) throw new Error('服务器没有返回登录地址');
+          window.location.href = body.next;
+        } catch (error) {
+          console.error('Google sign-in failed', error);
+          googleBusy = false;
+          var reason = error && error.message ? error.message : String(error);
+          // A device whose Google Play services cannot run the native
+          // Credential Manager API (old GMS / restricted ROM) reports
+          // SERVICE_INVALID ("API ... is not available on this device"). Send
+          // that case straight to the browser flow instead of making the user
+          // read a stack-shaped error.
+          var gmsUnavailable = /not available on this device|SERVICE_INVALID|Authorization failed/i.test(reason);
+          showMessage(
+            gmsUnavailable
+              ? '这台设备的 Google Play 服务不支持 App 内登录，已为你打开浏览器登录；授权完把页面上的 8 位登录码填回来即可。'
+              : 'Google 登录未完成：' + reason
+          );
+          showGoogleFallback(platform);
+          if (gmsUnavailable) openGoogleBrowser();
+        }
+      }
+      // The remembered account only applies to the server it was used with.
+      function savedAccount() {
+        var storedServer = normalize(storageGet(EMAIL_SERVER_KEY));
+        if (storedServer !== '' && storedServer !== server) return '';
+        return (storageGet(EMAIL_KEY) || '').trim();
+      }
+      function rememberAccount(emailValue, serverValue) {
+        storageSet(EMAIL_KEY, emailValue);
+        storageSet(EMAIL_SERVER_KEY, normalize(serverValue) || serverValue);
+      }
+      function forgetAccount() {
+        storageRemove(EMAIL_KEY);
+        storageRemove(EMAIL_SERVER_KEY);
+      }
+      function showMessage(text, notice) {
+        message.textContent = text || '';
+        message.className = notice ? 'error notice' : 'error';
+      }
+      function clearMessage() { showMessage(''); }
+
+      var saved = normalize(storageGet(SERVER_KEY));
+      var preset = '';
+      try { preset = normalize(new URLSearchParams(location.search).get('server') || ''); } catch (_) {}
+      // A locally recorded address always wins over the preset/default.
+      var server = saved || preset || platformDefault();
+      var autoContinueTimer = 0;
+      var autoLoginWatchdog = 0;
+      // With a recorded session the screen opens straight into the auto-login
+      // state: empty email/password fields look broken while the app resumes.
+      var appSession = storageGet(SESSION_KEY) === '1';
+
+      function renderServer() {
+        var host = displayHost(server);
+        serverHost.textContent = host;
+        connectingHost.textContent = host;
+        if (server) {
+          register.href = server.replace(/\/+$/, '') + '/register';
+        } else {
+          register.removeAttribute('href');
+        }
+      }
+
+      function collapseEditor() {
+        serverEditor.hidden = true;
+        serverSummary.hidden = false;
+      }
+
+      // Show the editor without touching its value, so an invalid typed value
+      // stays visible while the error message is displayed.
+      function revealEditor() {
+        serverSummary.hidden = true;
+        serverEditor.hidden = false;
+        serverInput.focus();
+      }
+
+      function openEditor() {
+        cancelAutoContinue();
+        serverInput.value = server;
+        revealEditor();
+        serverInput.select();
+      }
+
+      function showCredentials() {
+        credentials.hidden = false;
+        var account = savedAccount();
+        if (account && (email.value || '').trim() === '') email.value = account;
+      }
+
+      function showAutoLogin() {
+        credentials.hidden = true;
+        connecting.hidden = false;
+        var account = savedAccount();
+        // The server row above already names the host, so the loading line
+        // focuses on whose session is being resumed.
+        connectingHost.textContent = account || displayHost(server);
+      }
+
+      function clearWatchdog() {
+        if (autoLoginWatchdog) { clearTimeout(autoLoginWatchdog); autoLoginWatchdog = 0; }
+      }
+
+      function cancelAutoContinue() {
+        if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
+        clearWatchdog();
+        connecting.hidden = true;
+        showCredentials();
+        // An explicit cancel means the user does not want the saved session
+        // resumed on the next launch either.
+        if (appSession) { storageRemove(SESSION_KEY); appSession = false; }
+      }
+
+      function startAutoContinue() {
+        if (!appSession) { showCredentials(); return; }
+        showAutoLogin();
+        autoContinueTimer = setTimeout(function () {
+          autoContinueTimer = 0;
+          window.location.href = server.replace(/\/+$/, '') + '/';
+        }, AUTO_CONTINUE_DELAY_MS);
+        // The navigation replaces this document; if we are still here after the
+        // grace period the resume did not happen (offline or a script problem),
+        // so fall back to the password form instead of spinning forever.
+        clearWatchdog();
+        autoLoginWatchdog = setTimeout(function () {
+          autoLoginWatchdog = 0;
+          if (!autoContinueTimer) return;
+          autoContinueTimer = 0;
+          connecting.hidden = true;
+          showCredentials();
+          showMessage('自动登录没有完成，请重新输入邮箱和密码。', true);
+        }, 12000);
+      }
+
+      function saveAddress() {
+        var raw = (serverInput.value || '').trim();
+        var normalized = normalize(raw);
+        if (raw && !normalized) {
+          showMessage('请输入有效的 http(s) 服务器地址。');
+          revealEditor();
+          return;
+        }
+        if (!normalized) {
+          // Empty input clears the recorded address and falls back to the
+          // platform default.
+          storageRemove(SERVER_KEY);
+          storageRemove(SESSION_KEY);
+          forgetAccount();
+          appSession = false;
+          server = platformDefault();
+          showMessage('已恢复默认服务器地址。', true);
+        } else {
+          if (normalized !== server) forgetAccount();
+          server = normalized;
+          storageSet(SERVER_KEY, normalized);
+          storageRemove(SESSION_KEY);
+          appSession = false;
+          clearMessage();
+        }
+        renderServer();
+        collapseEditor();
+      }
+
+      function submitLogin() {
+        cancelAutoContinue();
+        var normalized = normalize(serverEditor.hidden ? server : serverInput.value);
+        if (!normalized) {
+          showMessage('请输入有效的 http(s) 服务器地址。');
+          revealEditor();
+          return;
+        }
+        var emailValue = (email.value || '').trim();
+        var passwordValue = password.value || '';
+        if (!emailValue || !passwordValue) {
+          showMessage('请输入邮箱和密码。');
+          (emailValue ? password : email).focus();
+          return;
+        }
+        server = normalized;
+        storageSet(SERVER_KEY, normalized);
+        renderServer();
+        collapseEditor();
+        loginPost.action = normalized.replace(/\/+$/, '') + '/portal/login';
+        loginPost.elements.email.value = emailValue;
+        loginPost.elements.password.value = passwordValue;
+        loginPost.elements.next.value = '/';
+        // Optimistic: the form navigation replaces this document, so this is
+        // the only point where the next launch can learn to resume the session
+        // (and which account it belongs to).
+        rememberAccount(emailValue, normalized);
+        storageSet(SESSION_KEY, '1');
+        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+          try {
+            window.__TAURI_INTERNALS__.invoke('remember_server', { serverUrl: normalized }).catch(function () {});
+          } catch (_) {}
+        }
+        clearMessage();
+        loginPost.submit();
+      }
+
+      changeServer.addEventListener('click', openEditor);
+      saveServer.addEventListener('click', saveAddress);
+      cancelServer.addEventListener('click', function () {
+        serverInput.value = server;
+        clearMessage();
+        collapseEditor();
+      });
+      serverInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); saveAddress(); }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          serverInput.value = server;
+          clearMessage();
+          collapseEditor();
+        }
+      });
+      cancelConnect.addEventListener('click', cancelAutoContinue);
+      login.addEventListener('click', submitLogin);
+      var googleBrowser = document.getElementById('googleBrowser');
+      if (googleBrowser) googleBrowser.addEventListener('click', openGoogleBrowser);
+      var googleCodeSubmit = document.getElementById('googleCodeSubmit');
+      if (googleCodeSubmit) googleCodeSubmit.addEventListener('click', submitGoogleCode);
+      var googleCodeInput = document.getElementById('googleCode');
+      if (googleCodeInput) {
+        googleCodeInput.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') { event.preventDefault(); submitGoogleCode(); }
+        });
+      }
+      google.addEventListener('click', function () {
+        cancelAutoContinue();
+        var normalized = normalize(serverEditor.hidden ? server : serverInput.value);
+        if (!normalized) {
+          showMessage('请输入有效的 http(s) 服务器地址。');
+          revealEditor();
+          return;
+        }
+        server = normalized;
+        storageSet(SERVER_KEY, normalized);
+        renderServer();
+        collapseEditor();
+        signInWithGoogle(shellPlatform());
+      });
+
+      function onEnter(event) {
+        if (event.key === 'Enter') { event.preventDefault(); submitLogin(); }
+      }
+      email.addEventListener('keydown', onEnter);
+      password.addEventListener('keydown', onEnter);
+
+      if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function' &&
+          !/Android/i.test(navigator.userAgent)) {
+        settingsRow.hidden = false;
+        openSettings.addEventListener('click', function () {
+          window.__TAURI_INTERNALS__.invoke('open_settings').catch(function () {});
+        });
+      }
+
+      // Any deliberate interaction cancels a pending auto-continue.
+      card.addEventListener('pointerdown', function () {
+        if (autoContinueTimer) cancelAutoContinue();
+      }, true);
+      email.addEventListener('focus', function () {
+        if (autoContinueTimer) cancelAutoContinue();
+      });
+      password.addEventListener('focus', function () {
+        if (autoContinueTimer) cancelAutoContinue();
+      });
+
+      renderServer();
+      if (!server) { revealEditor(); } else { collapseEditor(); }
+      if (!appSession) showCredentials();
+      startAutoContinue();
+    })();
+  </script>
+</body>
+</html>

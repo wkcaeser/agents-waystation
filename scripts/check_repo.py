@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Repository self-check; no third-party dependencies.
+
+Checks:
+1. required files exist and are non-empty;
+2. retired internal documentation trees are gone;
+3. relative Markdown links resolve;
+4. obvious token/private-key patterns are absent.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+REQUIRED = [
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "MAINTAINERS.md",
+    "THIRD_PARTY_NOTICES.md",
+    "Makefile",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".env.example",
+    "go.work",
+    "package.json",
+    ".tool-versions",
+    ".node-version",
+    "pnpm-lock.yaml",
+    "docs/README.md",
+    "docs/getting-started.md",
+    "docs/configuration.md",
+    "docs/architecture.md",
+    "docs/api.md",
+    "docs/development.md",
+    "docs/operations.md",
+    "docs/security.md",
+    "docs/monitoring.md",
+    "docs/files.md",
+    "docs/queue.md",
+    "docs/desktop.md",
+    "docs/android.md",
+    "docs/releases/v0.1.1.md",
+    "src/README.md",
+    "scripts/check_repo.py",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/codeql.yml",
+    ".github/dependabot.yml",
+    ".github/pull_request_template.md",
+    ".github/ISSUE_TEMPLATE/feature.yml",
+    ".github/ISSUE_TEMPLATE/bug.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    "src/services/server/cmd/waystation-server/main.go",
+    "src/services/connector/cmd/waystation-connector/main.go",
+    "src/apps/client/index.html",
+    "src/apps/client/connect.html",
+    "src/apps/client/sw.js",
+    "src/apps/shell-desktop/src-tauri/tauri.conf.json",
+    "src/apps/shell-desktop/src-tauri/Cargo.lock",
+    "deploy/Dockerfile",
+    "deploy/compose.yml",
+    "deploy/quickstart.sh",
+    "deploy/install-connector.sh",
+    "deploy/install-connector.ps1",
+]
+
+SECRET_PATTERNS = [
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"-----BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY-----"),
+    re.compile(r"GOCSPX-[A-Za-z0-9_-]{10,}"),
+]
+
+FENCE = re.compile(r"^\s*(```|~~~)")
+LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+
+errors: list[str] = []
+warnings: list[str] = []
+
+
+def err(message: str) -> None:
+    errors.append(message)
+
+
+def warn(message: str) -> None:
+    warnings.append(message)
+
+
+def check_required() -> None:
+    for rel in REQUIRED:
+        path = ROOT / rel
+        if not path.is_file():
+            err(f"missing required file: {rel}")
+        elif path.stat().st_size == 0:
+            err(f"required file is empty: {rel}")
+
+
+def check_links() -> None:
+    skip_dirs = {".git", "node_modules", ".venv", ".local-dev", "dist", "build", "target", "vendor"}
+    for path in sorted(ROOT.rglob("*.md")):
+        if skip_dirs.intersection(path.parts):
+            continue
+        if "reference" in path.parts:
+            # Dated upstream reports keep paths from their research context.
+            continue
+        rel = path.relative_to(ROOT)
+        in_fence = False
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if FENCE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for target in LINK.findall(line):
+                target = target.strip()
+                if target.startswith(("http://", "https://", "mailto:", "#", "/")):
+                    continue
+                if any(token in target for token in ("...", "{", "}", "$", "<", ">")):
+                    continue
+                local = target.split("#", 1)[0].split("?", 1)[0]
+                if not local:
+                    continue
+                resolved = (path.parent / local).resolve()
+                if not resolved.exists():
+                    err(f"{rel}:{lineno}: link target does not exist: {target}")
+
+
+def check_secrets() -> None:
+    skip_dirs = {".git", "node_modules", ".venv", ".local-dev", "dist", "build", "vendor"}
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file() or skip_dirs.intersection(path.parts):
+            continue
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".zip"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for pattern in SECRET_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                err(f"{path.relative_to(ROOT)}: suspected secret: {match.group(0)[:12]}...")
+
+
+def check_legacy_docs() -> None:
+    """Reject stale private documentation trees."""
+    forbidden = [
+        "docs/specs",
+        "docs/plans",
+        "docs/handoffs",
+        "docs/decisions",
+        "docs/design",
+        "docs/ai",
+        "docs/architecture",
+        "docs/reference",
+        "docs/conversation-storage-refactor.md",
+        "docs/windowed-log-native-history.md",
+        "docs/session-event-lifecycle.md",
+        "docs/google-login-readiness.md",
+        "docs/host-queue.md",
+        "docs/status.md",
+        "docs/roadmap.md",
+        "docs/vision.md",
+    ]
+    for rel in forbidden:
+        if (ROOT / rel).exists():
+            err(f"retired internal documentation is still present: {rel}")
+
+
+def main() -> int:
+    check_required()
+    check_legacy_docs()
+    check_links()
+    check_secrets()
+
+    for message in warnings:
+        print(f"WARN: {message}")
+    for message in errors:
+        print(f"ERROR: {message}")
+
+    if errors:
+        print(f"\n{len(errors)} error(s)")
+        return 1
+
+    print("OK: required files, docs links and secret scan passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

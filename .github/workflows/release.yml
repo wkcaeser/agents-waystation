@@ -1,0 +1,165 @@
+name: release-draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.1"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark this release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  validate:
+    name: validate release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: waystation_test
+          POSTGRES_USER: waystation
+          POSTGRES_PASSWORD: waystation_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U waystation -d waystation_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/server/go.sum
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.15.0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install buf
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.50.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Install protobuf generators
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+      - name: Version must match the tag
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          version = json.load(open("version.json"))["version"]
+          tag = os.environ["TAG"].lstrip("v")
+          if version != tag:
+              raise SystemExit(f"version.json {version!r} != tag {tag!r}")
+          print("version OK:", version)
+          PY
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+      - name: Check
+        env:
+          WAYSTATION_TEST_DB_URL: postgresql://waystation:waystation_test_password@127.0.0.1:5432/waystation_test?sslmode=disable
+        run: make check
+
+  go-binaries:
+    name: go ${{ matrix.os }}/${{ matrix.arch }}
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: amd64 }
+          - { os: linux, arch: arm64 }
+          - { os: darwin, arch: amd64 }
+          - { os: darwin, arch: arm64 }
+          - { os: windows, arch: amd64 }
+          - { os: windows, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          prefix="${{ matrix.os }}-${{ matrix.arch }}"
+          ext=""
+          if [ "${{ matrix.os }}" = "windows" ]; then ext=".exe"; fi
+          CGO_ENABLED=0 GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
+            go build -trimpath -o "dist/${prefix}_waystation-server${ext}" ./src/services/server/cmd/waystation-server
+          CGO_ENABLED=0 GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
+            go build -trimpath -o "dist/${prefix}_waystation-connector${ext}" ./src/services/connector/cmd/waystation-connector
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waystation-go-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/${{ matrix.os }}-${{ matrix.arch }}_*
+
+  draft:
+    name: draft GitHub release
+    needs: [validate, go-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Go binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: waystation-go-*
+          path: release
+          merge-multiple: true
+      - name: Verify asset names match the installers
+        run: |
+          set -euo pipefail
+          ls -l release
+          for asset in linux-amd64_waystation-connector darwin-arm64_waystation-connector \
+                       windows-amd64_waystation-connector.exe; do
+            test -f "release/${asset}" || { echo "missing asset ${asset}" >&2; exit 1; }
+          done
+      - name: Build manifest and checksums
+        run: |
+          python3 scripts/artifact_manifest.py \
+            --version "$(python3 -c 'import json;print(json.load(open("version.json"))["version"])')" \
+            --component bundle --os multi --arch multi \
+            --git-sha "$GITHUB_SHA" --out-dir release release
+          ( cd release && sha256sum -c SHA256SUMS )
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          test -f "docs/releases/${TAG}.md" || { echo "release notes docs/releases/${TAG}.md are missing" >&2; exit 1; }
+          extra=()
+          if [ "$PRERELEASE" = "true" ]; then extra+=(--prerelease); fi
+          gh release create "$TAG" \
+            --draft "${extra[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "Agents Waystation $TAG" \
+            --notes-file "docs/releases/${TAG}.md" \
+            release/*
+          gh release view "$TAG" --json url --jq '.url'

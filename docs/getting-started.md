@@ -1,0 +1,252 @@
+# Getting started
+
+This guide takes a clean machine to a first agent session visible in the web
+client. The recommended path is Docker Compose; a source checkout is described
+at the end.
+
+Agents Waystation is at **0.1.1 preview**. Desktop installers are unsigned, the
+CI Android APK is debug-signed, and the web client is Chinese-first (English
+strings are included).
+
+## Before you start
+
+| Requirement | Notes |
+| --- | --- |
+| Docker Engine with Compose v2 | For the quick start; `docker compose version` must work |
+| A free port | `8080` by default; override with `WAYSTATION_PORT` |
+| A machine to control | It needs the agent CLI you want to use (Codex, Claude Code, DSH or an ACP agent) |
+| Linux or macOS for the Connector | The shell installer targets Linux/macOS; Windows uses the PowerShell installer. The server runs anywhere Docker runs |
+
+## 1. Start the server
+
+```bash
+git clone https://github.com/wkcaeser/agents-waystation.git
+cd agents-waystation
+./deploy/quickstart.sh
+```
+
+`./deploy/quickstart.sh`:
+
+1. creates `.env` with mode `600` and writes a random `WAYSTATION_SECRET` when
+   one is missing (or is still the example value);
+2. writes `WAYSTATION_ENV=production`, a matching `WAYSTATION_PUBLIC_URL` and
+   `WAYSTATION_REQUIRE_EMAIL_VERIFICATION=false` when those keys are absent;
+3. builds the server image and starts PostgreSQL, Redis and the server with
+   `deploy/compose.yml`;
+4. polls `http://127.0.0.1:8080/readyz` until the server answers (about two
+   minutes worst case);
+5. trims Docker build cache afterwards (skip with `PRUNE_AFTER_BUILD=0`).
+
+To use another host port, run `WAYSTATION_PORT=9000 ./deploy/quickstart.sh`;
+the script writes the matching public URL.
+
+Open the instance:
+
+```text
+http://127.0.0.1:8080/
+```
+
+Useful commands:
+
+```bash
+make docker-logs     # follow server logs
+make docker-down     # stop the stack
+./deploy/prune-storage.sh   # reclaim build cache / dangling images
+```
+
+The quick start explicitly disables email verification. If you later configure
+SMTP on a publicly reachable instance, set
+`WAYSTATION_REQUIRE_EMAIL_VERIFICATION=true` and follow
+[Configuration](configuration.md#email) and [Operations](operations.md).
+
+## 2. Create the first account
+
+Open `http://127.0.0.1:8080/` and register an email/password account (or sign in
+with Google if the operator configured it).
+
+- With no SMTP configured, the server auto-verifies new accounts so the first
+  user can pair a machine immediately.
+- With SMTP and verification enabled, the server emails a link that is valid for
+  24 hours; the resend endpoint has a 60-second cooldown. An unverified account
+  is rejected when it tries to create a Host (`email_verification_required`).
+- Registration can be limited by `WAYSTATION_REGISTRATION_MODE=invite` and
+  `WAYSTATION_MAX_USERS`; operators mint invite codes on the server CLI. See
+  [Configuration](configuration.md#registration-policy).
+
+## 3. Connect the machine that has your agents
+
+In the web client, open the **Hosts** panel and click **+ Connect**. The dialog
+mints a one-time pairing code:
+
+- 8 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0/O`, `1/I/L`);
+- valid for 10 minutes and single use;
+- only issued to a verified account;
+- exchanged by the Connector at the server URL you give it.
+
+![Hosts panel with a connected host](images/web-overview.png)
+
+Run the installer on the machine that should host the agents. Linux/macOS:
+
+```bash
+git clone https://github.com/wkcaeser/agents-waystation.git
+cd agents-waystation
+./deploy/install-connector.sh \
+  --server http://127.0.0.1:8080 \
+  --pair-code ABCDEFGH
+```
+
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/wkcaeser/agents-waystation.git
+cd agents-waystation
+.\deploy\install-connector.ps1 -Server http://127.0.0.1:8080 -PairCode ABCDEFGH
+```
+
+Use the address the machine can reach: `http://127.0.0.1:8080` only works for a
+Connector on the same host; otherwise use the LAN address or an HTTPS domain.
+`http://` upgrades to `ws://`, `https://` to `wss://`.
+
+The installer:
+
+- uses `--binary`/`-Binary`, an existing `bin/waystation-connector[.exe]`, a
+  local Go build, or downloads the matching release asset (`--download` forces
+  the download, `--version`/`-Version` pins a release);
+- installs `waystation-connector` into `~/.local/bin` (or `/usr/local/bin` when
+  run as root), and on Windows into `%LOCALAPPDATA%\AgentsWaystation`;
+- pairs the machine and persists the server URL and token in the Connector state
+  directory;
+- starts the Connector through the platform service mechanism.
+
+| Platform | State directory | Service |
+| --- | --- | --- |
+| Linux | `~/.waystation/connector` | systemd user unit (`--system` installs a root system unit and uses `/var/lib/waystation-connector`) |
+| macOS | `~/.waystation/connector` | user LaunchAgent |
+| Windows | `%USERPROFILE%\.waystation\connector` | hidden per-user startup entry; there is **no Windows service** yet |
+
+Skip service installation for containers or custom supervision with
+`--no-service`/`-NoService`; skip pairing with `--no-pair`/`-NoPair` and pair
+later. To pair without an installer:
+
+```bash
+waystation-connector pair --server https://your-server.example --pair-code ABCDEFGH
+waystation-connector run --state-dir ~/.waystation/connector
+```
+
+Verify the pairing from either side:
+
+```bash
+waystation-connector status --online
+waystation-connector doctor
+```
+
+`status --online` performs a read-only health check against the server;
+`doctor` checks the state directory, credentials, server reachability and the
+local harnesses.
+
+## 4. Check what the Connector found
+
+The Connector scans the standard agent homes; `--workspace-root` (repeatable,
+default: the user's home) bounds which working directories and files it may
+touch.
+
+| Harness | Sessions discovered from | Required to start a turn |
+| --- | --- | --- |
+| Codex | `$CODEX_HOME` / `~/.codex` (JSONL rollouts and SQLite thread stores) | `codex` on `PATH`; read-only browsing works without it |
+| Claude Code | `$CLAUDE_CONFIG_DIR` / `~/.claude` | a logged-in Claude Code CLI, or `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY` |
+| DeepSeek Harness (DSH) | `$DSH_HOME` / `~/.dsh` (headless CLI or DSH Web) | `dsh` on `PATH` and `DEEPSEEK_API_KEY`, `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY`; without a key, sessions stay read-only |
+| ACP agents | the JSON file passed with `--acp-config` | the agent command listed in that JSON |
+
+`harness list` prints the detected harnesses and their capabilities. A host can
+be connected but show a harness as read-only; that is the normal result when a
+credential or CLI is missing. See [Configuration](configuration.md#connector)
+for every flag and the ACP JSON shape.
+
+## 5. Open a session
+
+Sessions appear in the sidebar under their workspace. Everything is the same
+responsive client in a browser, the desktop app and the Android app: send a
+prompt, answer approvals, stop a run, queue or steer a follow-up, and switch
+model or permission where the harness exposes them. Older history loads on
+demand.
+
+![Conversation with tool calls and completed turns](images/web-session.png)
+
+Older history is not stored on the server indefinitely: PostgreSQL keeps the
+newest complete turns plus the open turn, and the Connector relays older pages
+from the native agent session when you scroll back. A session idle for 72 hours
+is dropped from the server and re-materialized the next time you open it, so
+plan for the agent's own session files to be the system of record.
+
+![A DeepSeek Harness session with the model and effort picker in the composer](images/web-session-dsh.png)
+
+Host detail tabs show CPU, memory, disks, processes, accelerators and Docker
+containers; see [Host monitoring](monitoring.md).
+
+![Host detail dialog on the Processes tab](images/web-host-processes.png)
+
+## 6. Desktop and Android apps
+
+Both shells ask for the server URL on a local **Connect** screen and then load
+that server's web client. The URL is stored locally; changing servers does not
+copy accounts or history.
+
+![Desktop Connect screen](images/connect-desktop.png)
+
+- **Desktop** (Windows, macOS): a Tauri app that bundles a Connector sidecar, so
+  the machine it runs on can host sessions without a separate installer. It
+  reuses the signed-in server session to pair the local Connector.
+- **Android**: a viewer/controller shell. It does **not** run a Connector or scan
+  files on the phone. Use the server machine's LAN address or an HTTPS domain —
+  `127.0.0.1` on a phone means the phone itself.
+
+![Android Connect screen](images/connect-mobile.png)
+
+![Session on a phone](images/web-mobile-session.png)
+
+Desktop installers are unsigned (expect operating-system warnings) and the APK
+from CI is debug-signed, so it is installable but not for distribution. There is
+no iOS build. Details: [Desktop app](desktop.md) and [Android app](android.md).
+
+## Run from source
+
+Requirements: Go `1.27.3`, Node `22+` with pnpm `10.15.0`, and Docker for the
+development databases.
+
+```bash
+cp .env.example .env          # then set WAYSTATION_SECRET (>= 32 chars)
+make db-up                    # PostgreSQL on 127.0.0.1:55432, Redis on :56379
+make build-client             # static client bundle in src/apps/client/dist
+make dev-server               # Go server using .env values
+make dev-connector            # Connector against http://127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080/`. The development databases use user `waystation`,
+password `waystation_dev_password`, database `waystation`.
+
+There is no separate client dev server: the client is a static esbuild bundle
+and the Go server serves it. After changing client code, rerun
+`make build-client` and refresh the page.
+
+Other useful targets:
+
+| Command | What it does |
+| --- | --- |
+| `make build` | Builds server, connector and client bundle |
+| `make check` | Repository checks, version/protocol checks, Go tests and vet, TypeScript checks and client tests |
+| `make test` | Go tests/vet plus TypeScript type checks and client tests |
+| `make protocol` | Regenerates protobuf bindings after a `.proto` change |
+
+`make check` needs `pnpm install` and, for the protocol step, `buf` and
+`protoc-gen-go`. Database-backed Go tests are skipped unless
+`WAYSTATION_TEST_DB_URL` points at a disposable PostgreSQL database. Database
+migrations are embedded in the server and run automatically at startup.
+
+## Next steps
+
+- [Configuration](configuration.md) — every server variable and Connector flag.
+- [Operations](operations.md) — production deployment, upgrades, backups,
+  reverse proxy.
+- [Security](security.md) — trust model and hardening checklist.
+- [Architecture](architecture.md) — how the server, Connector and protocol fit
+  together.
