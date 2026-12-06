@@ -17,6 +17,7 @@
       .btn-ghost { border-color: #3a3e48 !important; }
       .divider::before, .divider::after { background: #2d3038 !important; }
       .connecting { background: #17233d !important; color: #a8c3f0 !important; }
+      .change-notice { background: #14161a !important; border-color: #2d3038 !important; }
     }
     [hidden] { display: none !important; }
     .card { width: min(560px, calc(100vw - 32px)); box-sizing: border-box; background: #fff; border: 1px solid #e3e5e8; border-radius: 16px; padding: 24px; box-shadow: 0 18px 60px rgba(0,0,0,.10); }
@@ -30,6 +31,8 @@
     .btn-small { height: 34px; padding: 0 14px; font-size: 13px; }
     .link { border: 0; background: transparent; color: #2f6fed; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
     .server { margin-top: 14px; border: 1px solid #e3e5e8; border-radius: 12px; background: #fafbfc; padding: 12px 14px; }
+    .change-notice { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 12px; border: 1px solid #e3e5e8; border-radius: 12px; background: #fafbfc; font-size: 12px; line-height: 18px; color: #6b7078; }
+    .change-notice .btn { flex: none; }
     .server-head { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; }
     .server-label { color: #6b7078; flex: none; }
     .server-host { font-weight: 600; overflow-wrap: anywhere; flex: 1; }
@@ -63,6 +66,11 @@
   <main class="card" id="card">
     <h1>Agents Waystation</h1>
     <p class="sub">登录你的 Waystation 账号，进入服务器上的 Web 工作台。</p>
+
+    <div class="change-notice" id="changeNotice" hidden>
+      <button id="cancelServerChange" class="btn btn-ghost btn-small" type="button">← 返回工作台</button>
+      <span>正在更改服务器。点“返回工作台”可继续使用原来的服务器和会话。</span>
+    </div>
 
     <section class="server" aria-label="服务器地址">
       <div class="server-head" id="serverSummary">
@@ -711,6 +719,7 @@
       }
       var resumeFailed = queryFlag('resume', 'failed');
       var resumeBlocked = queryFlag('pick', '1') || resumeFailed;
+      var changeServerMode = queryFlag('change', '1');
 
       function renderServer() {
         var host = displayHost(server);
@@ -985,6 +994,15 @@
       renderServer();
       if (!server) { revealEditor(); } else { collapseEditor(); }
       if (resumeFailed) showMessage('自动登录没有完成，请重新登录。', true);
+      var changeNotice = document.getElementById('changeNotice');
+      if (changeServerMode && changeNotice) {
+        changeNotice.hidden = false;
+        document.getElementById('cancelServerChange').addEventListener('click', function () {
+          hostInvoke('cancel_server_change').catch(function (error) {
+            showMessage(error && error.message ? error.message : '没有可以返回的服务器。');
+          });
+        });
+      }
       var storedOAuthCallback = storageGet(OAUTH_CALLBACK_KEY);
       if (storedOAuthCallback) {
         storageRemove(OAUTH_CALLBACK_KEY);

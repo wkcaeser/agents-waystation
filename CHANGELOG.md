@@ -42,6 +42,9 @@ First public preview release.
 - **The title-bar app menu is a native popup** instead of an HTML dropdown that
   the content WebView covered, so it is no longer clipped, and the redundant
   "Agents Waystation" text next to the logo is gone.
+- **Changing servers is reversible.** "更改服务器…" remembers the workspace you
+  came from, and the Connect screen now offers **返回工作台**, returning to that
+  workspace with the existing session instead of requiring another sign-in.
 - The composer's model / reasoning-effort pill refreshes immediately after
   "Apply" instead of keeping the previous selection until the next launch.
 

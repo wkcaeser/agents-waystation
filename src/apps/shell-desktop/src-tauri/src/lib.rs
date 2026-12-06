@@ -109,6 +109,11 @@ impl Default for Settings {
 #[derive(Default)]
 struct SettingsState(Mutex<Settings>);
 
+/// The workspace URL the user was on before "Change server", so an accidental
+/// switch can be undone without signing in again.
+#[derive(Default)]
+struct PreviousServerState(Mutex<Option<String>>);
+
 /// Set once the user asked to quit for real; window close requests are then
 /// allowed through instead of being turned into a hide-to-tray.
 #[derive(Default)]
@@ -436,10 +441,25 @@ async fn open_connect(app: AppHandle) -> Result<(), String> {
             .ok_or_else(|| "main window unavailable".to_string())?;
         let content =
             content_webview(&app).ok_or_else(|| "content webview unavailable".to_string())?;
+        // Remember the workspace so the Connect screen can offer a way back.
+        if let Ok(url) = content.url() {
+            if matches!(url.scheme(), "http" | "https")
+                && url.host_str() != Some("tauri.localhost")
+            {
+                if let Ok(mut previous) = app.state::<PreviousServerState>().0.lock() {
+                    *previous = Some(url.to_string());
+                }
+            } else if let Ok(mut previous) = app.state::<PreviousServerState>().0.lock() {
+                // Already on the local Connect page: there is no workspace to
+                // return to, so a stale entry must not offer one.
+                *previous = None;
+            }
+        }
         // `pick=1` stops the Connect screen from automatically resuming the
-        // saved server, so the picker stays on screen.
+        // saved server, so the picker stays on screen; `change=1` makes the
+        // screen offer a return to the previous workspace.
         let mut target = connect_page_url()?;
-        target.set_query(Some("pick=1"));
+        target.set_query(Some("pick=1&change=1"));
         content
             .navigate(target)
             .map_err(|error| format!("navigate to connect page: {error}"))?;
@@ -1002,6 +1022,42 @@ fn quit_app(app: AppHandle) {
     request_exit(&app);
 }
 
+/// Return from the Connect screen to the workspace shown before "Change server".
+#[tauri::command]
+async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        return Err("server switching is only available in the desktop app".to_string());
+    }
+    #[cfg(desktop)]
+    {
+        let previous = {
+            let state = app.state::<PreviousServerState>();
+            let guard = state.0.lock().map_err(|_| "server state poisoned".to_string())?;
+            guard.clone()
+        };
+        let target = previous.ok_or_else(|| "没有可以返回的服务器".to_string())?;
+        let url = target
+            .parse::<tauri::Url>()
+            .map_err(|error| format!("invalid workspace URL: {error}"))?;
+        let content =
+            content_webview(&app).ok_or_else(|| "content webview unavailable".to_string())?;
+        content
+            .navigate(url)
+            .map_err(|error| format!("navigate back to the workspace: {error}"))?;
+        if let Some(window) = app.get_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let state = app.state::<PreviousServerState>();
+        if let Ok(mut guard) = state.0.lock() {
+            *guard = None;
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn remember_server(
     app: AppHandle,
@@ -1142,6 +1198,7 @@ pub fn run() {
         .manage(ConnectorState::default())
         .manage(SettingsState::default())
         .manage(ExitState::default())
+        .manage(PreviousServerState::default())
         .invoke_handler(tauri::generate_handler![
             start_connector,
             connector_paired,
@@ -1165,7 +1222,8 @@ pub fn run() {
             window_state,
             window_is_maximized,
             quit_app,
-            show_app_menu
+            show_app_menu,
+            cancel_server_change
         ])
         .setup(|app| {
             #[cfg(desktop)]
