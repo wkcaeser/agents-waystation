@@ -6,7 +6,7 @@ process on each machine you own runs Codex CLI, Claude Code, DeepSeek Harness
 (DSH) or ACP agents; the web client is served by the server at its origin root,
 with optional desktop and Android shells.
 
-**Status: 0.1.2 preview.** Interfaces and deployment details can still change,
+**Status: 0.1.1 preview.** Interfaces and deployment details can still change,
 and the source tree is the authoritative reference when a document drifts.
 
 ## Find the document for your goal
@@ -27,7 +27,7 @@ and the source tree is the authoritative reference when a document drifts.
 | Build or use the desktop app | [Desktop app](desktop.md) |
 | Build or use the Android app | [Android app](android.md) |
 | Build from source, run tests, contribute | [Development](development.md) |
-| See what changed in this release | [0.1.2 release notes](releases/v0.1.2.md) · [Changelog](../CHANGELOG.md) |
+| See what changed in this release | [0.1.1 release notes](releases/v0.1.1.md) · [Changelog](../CHANGELOG.md) |
 
 ## Deployment shapes
 

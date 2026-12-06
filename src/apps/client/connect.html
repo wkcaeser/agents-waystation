@@ -84,7 +84,7 @@
       <span class="connecting-main">
         <span class="spinner" aria-hidden="true"></span>
         <span class="connecting-text">
-          <span class="connecting-label">正在自动登录…</span>
+          <span class="connecting-label" id="connectingLabel">正在自动登录…</span>
           <span class="connecting-account" id="connectingHost"></span>
         </span>
       </span>
@@ -106,12 +106,12 @@
         使用 Google 账号登录
       </button>
       <div class="google-fallback" id="googleFallback" hidden>
-        <button id="googleBrowser" class="btn btn-ghost btn-small" type="button">在浏览器中继续 Google 登录</button>
+        <button id="googleBrowser" class="btn btn-ghost btn-small" type="button">改用 8 位登录码</button>
         <div class="code-row">
           <input id="googleCode" type="text" inputmode="text" autocomplete="one-time-code" spellcheck="false" placeholder="浏览器页面上的 8 位登录码" />
           <button id="googleCodeSubmit" class="btn btn-primary btn-small" type="button">完成登录</button>
         </div>
-        <div class="hint">授权完成后浏览器会显示一个 8 位登录码；输入后即可进入工作台。</div>
+        <div class="hint">浏览器没有自动回到 App 时，完成授权后把页面上的 8 位登录码填到下面即可（适用于旧版服务器）。</div>
       </div>
       <div class="hint">还没有账号？<a id="register" href="#">用邮箱注册</a></div>
       <div class="hint">登录后会在当前窗口打开服务器的 Web 工作台；账号、会话与 Connector 配对都保存在该服务器上。</div>
@@ -136,7 +136,6 @@
       'use strict';
 
       var SERVER_KEY = 'waystation.serverUrl';
-      var SESSION_KEY = 'waystation.appSession';
       var EMAIL_KEY = 'waystation.loginEmail';
       var EMAIL_SERVER_KEY = 'waystation.loginEmailServer';
       var CLIENT_CONFIG = window.__WAYSTATION_CLIENT_CONFIG__ || {};
@@ -157,6 +156,7 @@
       var cancelServer = document.getElementById('cancelServer');
       var connecting = document.getElementById('connecting');
       var connectingHost = document.getElementById('connectingHost');
+      var connectingLabel = document.getElementById('connectingLabel');
       var cancelConnect = document.getElementById('cancelConnect');
       var email = document.getElementById('email');
       var password = document.getElementById('password');
@@ -178,6 +178,289 @@
       function storageRemove(key) {
         try { localStorage.removeItem(key); } catch (_) {}
       }
+
+      // ---- Mobile Google sign-in (system browser + PKCE deep link) --------
+      //
+      // Android carries no Google SDK: the system browser performs the
+      // server-owned Google OAuth, then redirects to
+      // waystation://oauth/callback with a one-time code bound to this page's
+      // PKCE verifier. The verifier never leaves the page, so another app that
+      // receives the custom-scheme URL cannot redeem the code.
+      var OAUTH_CALLBACK_URI = 'waystation://oauth/callback';
+      var OAUTH_CLIENT_ID = 'waystation-android';
+      var OAUTH_PKCE_KEY = 'waystation.oauthPkce';
+      var OAUTH_CALLBACK_KEY = 'waystation.oauthCallback';
+      var OAUTH_PENDING_TTL_MS = 10 * 60 * 1000;
+      var oauthExchangeSeq = 0;
+
+      function base64UrlFromBytes(bytes) {
+        var binary = '';
+        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+
+      function randomUrlSafe(byteCount) {
+        var bytes = new Uint8Array(byteCount);
+        if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+          window.crypto.getRandomValues(bytes);
+        } else {
+          for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+        }
+        return base64UrlFromBytes(bytes);
+      }
+
+      function utf8Bytes(value) {
+        if (typeof TextEncoder === 'function') return new TextEncoder().encode(value);
+        var bytes = [];
+        for (var i = 0; i < value.length; i++) {
+          var code = value.charCodeAt(i);
+          if (code < 0x80) {
+            bytes.push(code);
+          } else if (code < 0x800) {
+            bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
+          } else if (code < 0xd800 || code >= 0xe000) {
+            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+          } else {
+            i += 1;
+            var next = value.charCodeAt(i);
+            var cp = 0x10000 + ((code & 0x3ff) << 10) + (next & 0x3ff);
+            bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+          }
+        }
+        return new Uint8Array(bytes);
+      }
+
+      function rotr(value, bits) { return (value >>> bits) | (value << (32 - bits)); }
+
+      // WebCrypto's subtle.digest needs a secure context; tauri.localhost is
+      // one, but a plain-HTTP LAN preview is not, so keep a self-contained
+      // SHA-256 so PKCE never silently degrades to a weaker challenge.
+      function sha256Fallback(bytes) {
+        var K = [
+          0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+          0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+          0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+          0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+          0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+          0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+          0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+          0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ];
+        var h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        var length = bytes.length;
+        var total = ((length + 9 + 63) >>> 6) << 6;
+        var data = new Uint8Array(total);
+        data.set(bytes);
+        data[length] = 0x80;
+        var view = new DataView(data.buffer);
+        view.setUint32(total - 8, Math.floor(length / 0x20000000));
+        view.setUint32(total - 4, (length << 3) >>> 0);
+        var w = new Uint32Array(64);
+        for (var offset = 0; offset < total; offset += 64) {
+          for (var i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
+          for (var i = 16; i < 64; i++) {
+            var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+            var s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+          var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+          for (var i = 0; i < 64; i++) {
+            var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            var ch = (e & f) ^ (~e & g);
+            var t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
+            var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            var maj = (a & b) ^ (a & c) ^ (b & c);
+            var t2 = (S0 + maj) >>> 0;
+            hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+          }
+          h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+          h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+        }
+        var out = new Uint8Array(32);
+        var outView = new DataView(out.buffer);
+        for (var i = 0; i < 8; i++) outView.setUint32(i * 4, h[i]);
+        return out;
+      }
+
+      function sha256Bytes(bytes) {
+        if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function') {
+          return window.crypto.subtle.digest('SHA-256', bytes).then(function (buffer) {
+            return new Uint8Array(buffer);
+          }).catch(function () {
+            return sha256Fallback(bytes);
+          });
+        }
+        return Promise.resolve(sha256Fallback(bytes));
+      }
+
+      function pkceChallenge(verifier) {
+        return sha256Bytes(utf8Bytes(verifier)).then(function (digest) {
+          return base64UrlFromBytes(digest);
+        });
+      }
+
+      function readPendingPkce() {
+        var raw = storageGet(OAUTH_PKCE_KEY);
+        if (!raw) return null;
+        try {
+          var parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== 'object') return null;
+          return parsed;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function openExternalUrl(target) {
+        if (hostInvokeAvailable()) {
+          hostInvoke('open_external', { url: target }).catch(function () {
+            window.location.href = target;
+          });
+          return;
+        }
+        window.location.href = target;
+      }
+
+      async function startBrowserGoogleSignIn(platform) {
+        var origin = server.replace(/\/+$/, '');
+        if (!origin) {
+          showMessage('请先填写服务器地址。');
+          return;
+        }
+        var verifier = randomUrlSafe(32);
+        var state = randomUrlSafe(24);
+        var challenge;
+        try {
+          challenge = await pkceChallenge(verifier);
+        } catch (_) {
+          showMessage('无法初始化 Google 登录，请重试。');
+          return;
+        }
+        storageSet(OAUTH_PKCE_KEY, JSON.stringify({
+          v: 1, verifier: verifier, state: state, server: origin, at: Date.now()
+        }));
+        showGoogleFallback(platform);
+        var target = origin + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform) +
+          '&redirect_uri=' + encodeURIComponent(OAUTH_CALLBACK_URI) +
+          '&code_challenge=' + encodeURIComponent(challenge) +
+          '&code_challenge_method=S256' +
+          '&state=' + encodeURIComponent(state);
+        showMessage('已打开浏览器，完成 Google 登录后会自动回到 App。', true);
+        openExternalUrl(target);
+      }
+
+      // The Android shell accepts only this exact scheme/host/path; the
+      // server also allow-lists it, but the page validates defensively.
+      function parseOAuthCallbackUrl(raw) {
+        var match = /^waystation:\/\/oauth\/callback(?:\?([^#]*))?$/i.exec(String(raw || ''));
+        if (!match) return null;
+        var params;
+        try { params = new URLSearchParams(match[1] || ''); } catch (_) { return null; }
+        var error = params.get('error') || '';
+        if (error) {
+          return { error: error, description: params.get('error_description') || '' };
+        }
+        var code = params.get('code') || '';
+        var state = params.get('state') || '';
+        if (!code || !state) return null;
+        return { code: code, state: state };
+      }
+
+      function tokenErrorText(body, status) {
+        var error = body && body.error ? body.error : {};
+        switch (error.code) {
+          case 'invalid_grant': return '登录码已过期或已被使用，请重新登录。';
+          case 'invalid_client':
+          case 'invalid_redirect': return '服务器拒绝了这次登录，请确认服务器版本后重试。';
+          case 'invalid_request':
+          case 'unsupported_grant_type': return '登录请求不完整，请重试。';
+          case 'rate_limited': return '登录太频繁，请稍后再试。';
+        }
+        if (status === 404 || status === 405) return '服务器还没有启用自动返回登录，请点“改用 8 位登录码”。';
+        return error.message || '服务器没有接受这次登录';
+      }
+
+      async function onOAuthCallback(rawUrl) {
+        var payload = parseOAuthCallbackUrl(rawUrl);
+        if (!payload) {
+          showCredentials();
+          showMessage('登录回调无效，请重新登录。');
+          return;
+        }
+        if (payload.error) {
+          showCredentials();
+          showMessage(payload.error === 'access_denied'
+            ? '已取消 Google 登录。'
+            : ('Google 登录失败：' + (payload.description || payload.error)));
+          return;
+        }
+        cancelAutoContinue();
+        var seq = ++oauthExchangeSeq;
+        var pending = readPendingPkce();
+        if (!pending) {
+          showCredentials();
+          showMessage('登录会话已过期，请重新点一次 Google 登录。', true);
+          showGoogleFallback(shellPlatform());
+          return;
+        }
+        if (pending.state !== payload.state) {
+          storageRemove(OAUTH_PKCE_KEY);
+          showCredentials();
+          showMessage('登录回调与本次登录不匹配，请重新登录。');
+          return;
+        }
+        if (!pending.at || Date.now() - pending.at > OAUTH_PENDING_TTL_MS) {
+          storageRemove(OAUTH_PKCE_KEY);
+          showCredentials();
+          showMessage('登录会话已过期，请重新登录。', true);
+          showGoogleFallback(shellPlatform());
+          return;
+        }
+        var pendingServer = normalize(pending.server || '');
+        if (!pendingServer) {
+          storageRemove(OAUTH_PKCE_KEY);
+          showCredentials();
+          showMessage('服务器地址无效，请重新登录。');
+          return;
+        }
+        storageRemove(OAUTH_PKCE_KEY);
+        credentials.hidden = true;
+        connecting.hidden = false;
+        if (connectingLabel) connectingLabel.textContent = '正在完成登录…';
+        connectingHost.textContent = displayHost(pendingServer);
+        clearMessage();
+        try {
+          var response = await fetch(pendingServer + '/api/v1/auth/app/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({
+              grant_type: 'authorization_code',
+              client_id: OAUTH_CLIENT_ID,
+              redirect_uri: OAUTH_CALLBACK_URI,
+              code: payload.code,
+              code_verifier: pending.verifier
+            })
+          });
+          var body = await response.json().catch(function () { return {}; });
+          if (seq !== oauthExchangeSeq) return;
+          if (!response.ok) throw new Error(tokenErrorText(body, response.status));
+          if (!body.next) throw new Error('服务器没有返回登录地址');
+          storageSet(SERVER_KEY, pendingServer);
+          rememberServerOnHost(pendingServer);
+          window.location.href = pendingServer + body.next;
+        } catch (error) {
+          if (seq !== oauthExchangeSeq) return;
+          showCredentials();
+          showGoogleFallback(shellPlatform());
+          showMessage('Google 登录未完成：' + (error && error.message ? error.message : String(error)));
+        }
+      }
+
+      // The Android shell calls this when the custom-scheme intent arrives.
+      window.__AW_OAUTH_CALLBACK__ = function (rawUrl) {
+        void onOAuthCallback(rawUrl);
+        return true;
+      };
 
       // Loopback/LAN servers are reached over plain http; anything public
       // defaults to https so a typed bare host never lands on the http->https
@@ -293,6 +576,8 @@
           showMessage('请输入浏览器页面上的 8 位登录码。');
           return;
         }
+        storageSet(SERVER_KEY, server);
+        rememberServerOnHost(server);
         window.location.href = server.replace(/\/+$/, '') + '/auth/app/boot?code=' + encodeURIComponent(code);
       }
 
@@ -300,7 +585,18 @@
 
       async function signInWithGoogle(platform) {
         var nativeClientId = platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID;
-        if (!hostInvokeAvailable() || nativeClientId === '') {
+        // The desktop plugin's token exchange needs the installed-app client
+        // secret; without both identifiers the browser hand-off is the only
+        // usable path, so do not start a native attempt that must fail.
+        var nativeConfigured = nativeClientId !== '' &&
+          (platform !== 'desktop' || GOOGLE_DESKTOP_CLIENT_SECRET !== '');
+        if (!hostInvokeAvailable() || !nativeConfigured) {
+          // Inside the Android shell the browser hand-off returns through the
+          // waystation:// deep link; anywhere else it stays the legacy code page.
+          if (platform === 'android' && hostInvokeAvailable()) {
+            await startBrowserGoogleSignIn(platform);
+            return;
+          }
           window.location.href = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
           return;
         }
@@ -314,7 +610,17 @@
         };
         if (platform === 'desktop') payload.clientSecret = GOOGLE_DESKTOP_CLIENT_SECRET;
         try {
-          var tokens = await hostInvoke('plugin:google-auth|sign_in', { payload: payload });
+          var tokens = null;
+          try {
+            tokens = await hostInvoke('plugin:google-auth|sign_in', { payload: payload });
+          } catch (nativeError) {
+            // Tag native failures: the plugin already tried Credential Manager
+            // and the legacy Play services intent, so the shell's browser
+            // hand-off is the remaining path. Server-side failures below must
+            // not silently open a browser.
+            var nativeMessage = nativeError && nativeError.message ? nativeError.message : String(nativeError);
+            throw new Error('NATIVE ' + nativeMessage);
+          }
           var idToken = tokens && tokens.idToken;
           if (!idToken) throw new Error('Google 没有返回 ID token');
           var response = await fetch(server.replace(/\/+$/, '') + '/api/v1/auth/google/native', {
@@ -325,24 +631,33 @@
           var body = await response.json().catch(function () { return {}; });
           if (!response.ok) throw new Error(googleErrorText(body));
           if (!body.next) throw new Error('服务器没有返回登录地址');
+          storageSet(SERVER_KEY, server);
+          rememberServerOnHost(server);
           window.location.href = body.next;
         } catch (error) {
           console.error('Google sign-in failed', error);
           googleBusy = false;
           var reason = error && error.message ? error.message : String(error);
-          // A device whose Google Play services cannot run the native
-          // Credential Manager API (old GMS / restricted ROM) reports
-          // SERVICE_INVALID ("API ... is not available on this device"). Send
-          // that case straight to the browser flow instead of making the user
-          // read a stack-shaped error.
-          var gmsUnavailable = /not available on this device|SERVICE_INVALID|Authorization failed/i.test(reason);
-          showMessage(
-            gmsUnavailable
-              ? '这台设备的 Google Play 服务不支持 App 内登录，已为你打开浏览器登录；授权完把页面上的 8 位登录码填回来即可。'
-              : 'Google 登录未完成：' + reason
-          );
           showGoogleFallback(platform);
-          if (gmsUnavailable) openGoogleBrowser();
+          if (/^NATIVE /.test(reason)) {
+            var nativeReason = reason.slice('NATIVE '.length);
+            if (/cancell?ed/i.test(nativeReason)) {
+              showMessage('已取消 Google 登录。', true);
+              return;
+            }
+            // Both native tiers failed (old Google Play services, restricted
+            // ROM, missing OAuth client). On Android the browser hand-off now
+            // returns by itself through the PKCE deep link.
+            if (platform === 'android') {
+              googleBusy = false;
+              await startBrowserGoogleSignIn(platform);
+              return;
+            }
+            showMessage('App 内 Google 登录不可用，已为你打开浏览器登录；授权完把页面上的 8 位登录码填回来即可。', true);
+            openGoogleBrowser();
+            return;
+          }
+          showMessage('Google 登录未完成：' + reason);
         }
       }
       // The remembered account only applies to the server it was used with.
@@ -359,6 +674,16 @@
         storageRemove(EMAIL_KEY);
         storageRemove(EMAIL_SERVER_KEY);
       }
+      // The desktop shell keeps the last server in its settings so a later
+      // launch reopens it directly even after a crash; Android reuses the
+      // localStorage address below.
+      function rememberServerOnHost(serverUrl) {
+        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+          try {
+            window.__TAURI_INTERNALS__.invoke('remember_server', { serverUrl: serverUrl }).catch(function () {});
+          } catch (_) {}
+        }
+      }
       function showMessage(text, notice) {
         message.textContent = text || '';
         message.className = notice ? 'error notice' : 'error';
@@ -366,15 +691,26 @@
       function clearMessage() { showMessage(''); }
 
       var saved = normalize(storageGet(SERVER_KEY));
-      var preset = '';
-      try { preset = normalize(new URLSearchParams(location.search).get('server') || ''); } catch (_) {}
+      var query = null;
+      try { query = new URLSearchParams(location.search); } catch (_) {}
+      var preset = normalize((query && query.get('server')) || '');
       // A locally recorded address always wins over the preset/default.
       var server = saved || preset || platformDefault();
       var autoContinueTimer = 0;
       var autoLoginWatchdog = 0;
-      // With a recorded session the screen opens straight into the auto-login
-      // state: empty email/password fields look broken while the app resumes.
-      var appSession = storageGet(SESSION_KEY) === '1';
+      var autoContinueSeq = 0;
+      // The screen resumes whenever a real address was recorded: the server
+      // cookie is the only source of truth for "signed in", so password,
+      // native Google and the one-time code are all remembered without this
+      // page tracking which method was used. `pick` (the tray's Change server
+      // action) and `resume=failed` (the server handed an unauthenticated app
+      // window back) keep this screen instead of bouncing to the server again.
+      var hasServer = saved !== '' || preset !== '';
+      function queryFlag(name, value) {
+        return !!query && query.get(name) === value;
+      }
+      var resumeFailed = queryFlag('resume', 'failed');
+      var resumeBlocked = queryFlag('pick', '1') || resumeFailed;
 
       function renderServer() {
         var host = displayHost(server);
@@ -416,6 +752,7 @@
       function showAutoLogin() {
         credentials.hidden = true;
         connecting.hidden = false;
+        if (connectingLabel) connectingLabel.textContent = '正在自动登录…';
         var account = savedAccount();
         // The server row above already names the host, so the loading line
         // focuses on whose session is being resumed.
@@ -427,21 +764,75 @@
       }
 
       function cancelAutoContinue() {
+        // Invalidate a probe that is still in flight.
+        autoContinueSeq += 1;
+        oauthExchangeSeq += 1;
         if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
         clearWatchdog();
         connecting.hidden = true;
         showCredentials();
-        // An explicit cancel means the user does not want the saved session
-        // resumed on the next launch either.
-        if (appSession) { storageRemove(SESSION_KEY); appSession = false; }
+      }
+
+      // `location.origin` is "null" for the custom tauri:// scheme on WebKit,
+      // so build the origin from the parts every WebView exposes.
+      function selfOrigin() {
+        return location.protocol + '//' + location.host;
+      }
+
+      // A resumed navigation that fails replaces this screen with the WebView's
+      // own error page, which the app cannot navigate out of. Try the host
+      // first; only an answered probe hands the window to the server. A mixed
+      // content request (secure tauri:// page, plain http server) cannot be
+      // probed and keeps the old direct navigation.
+      function resumeReachable(done) {
+        var insecureTarget = /^http:\/\//i.test(server);
+        if (typeof fetch !== 'function' || (insecureTarget && location.protocol !== 'http:')) {
+          done(true);
+          return;
+        }
+        var settled = false;
+        function finish(reachable) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          done(reachable);
+        }
+        // A slow link still gets the navigation; only a prompt rejection is
+        // treated as "unreachable".
+        var timer = setTimeout(function () { finish(true); }, 4000);
+        try {
+          fetch(server.replace(/\/+$/, '') + '/healthz', {
+            mode: 'no-cors', cache: 'no-store', credentials: 'omit'
+          }).then(function () { finish(true); }).catch(function () { finish(false); });
+        } catch (_) {
+          finish(true);
+        }
       }
 
       function startAutoContinue() {
-        if (!appSession) { showCredentials(); return; }
+        if (!server || !hasServer || resumeBlocked) { showCredentials(); return; }
         showAutoLogin();
+        var seq = ++autoContinueSeq;
         autoContinueTimer = setTimeout(function () {
           autoContinueTimer = 0;
-          window.location.href = server.replace(/\/+$/, '') + '/';
+          resumeReachable(function (reachable) {
+            if (seq !== autoContinueSeq) return;
+            if (!reachable) {
+              clearWatchdog();
+              connecting.hidden = true;
+              showCredentials();
+              showMessage('暂时连不上服务器，请检查网络或服务器地址。', true);
+              return;
+            }
+            // Ask the server instead of trusting a local flag: /login rotates
+            // the session when the refresh cookie is still valid and forwards
+            // into the workspace, while an unauthenticated app window is handed
+            // back here with ?resume=failed. `replace` keeps this screen out of
+            // the WebView history: a back gesture from the workspace should
+            // leave the app, not replay the resume.
+            window.location.replace(server.replace(/\/+$/, '') +
+              '/login?next=%2F&origin=' + encodeURIComponent(selfOrigin()));
+          });
         }, AUTO_CONTINUE_DELAY_MS);
         // The navigation replaces this document; if we are still here after the
         // grace period the resume did not happen (offline or a script problem),
@@ -453,7 +844,7 @@
           autoContinueTimer = 0;
           connecting.hidden = true;
           showCredentials();
-          showMessage('自动登录没有完成，请重新输入邮箱和密码。', true);
+          showMessage('自动登录没有完成，请重新登录。', true);
         }, 12000);
       }
 
@@ -469,17 +860,15 @@
           // Empty input clears the recorded address and falls back to the
           // platform default.
           storageRemove(SERVER_KEY);
-          storageRemove(SESSION_KEY);
           forgetAccount();
-          appSession = false;
           server = platformDefault();
+          hasServer = false;
           showMessage('已恢复默认服务器地址。', true);
         } else {
           if (normalized !== server) forgetAccount();
           server = normalized;
+          hasServer = true;
           storageSet(SERVER_KEY, normalized);
-          storageRemove(SESSION_KEY);
-          appSession = false;
           clearMessage();
         }
         renderServer();
@@ -509,16 +898,11 @@
         loginPost.elements.email.value = emailValue;
         loginPost.elements.password.value = passwordValue;
         loginPost.elements.next.value = '/';
-        // Optimistic: the form navigation replaces this document, so this is
-        // the only point where the next launch can learn to resume the session
-        // (and which account it belongs to).
+        // The form navigation replaces this document; the server owns the
+        // session, so the next launch resumes through /login. Remembering the
+        // account only pre-fills the address for the same server.
         rememberAccount(emailValue, normalized);
-        storageSet(SESSION_KEY, '1');
-        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
-          try {
-            window.__TAURI_INTERNALS__.invoke('remember_server', { serverUrl: normalized }).catch(function () {});
-          } catch (_) {}
-        }
+        rememberServerOnHost(normalized);
         clearMessage();
         loginPost.submit();
       }
@@ -591,10 +975,23 @@
         if (autoContinueTimer) cancelAutoContinue();
       });
 
+      // If the WebView restores this document from its back/forward cache, the
+      // resume already happened: stay on the form instead of navigating away
+      // again.
+      window.addEventListener('pageshow', function (event) {
+        if (event.persisted) cancelAutoContinue();
+      });
+
       renderServer();
       if (!server) { revealEditor(); } else { collapseEditor(); }
-      if (!appSession) showCredentials();
-      startAutoContinue();
+      if (resumeFailed) showMessage('自动登录没有完成，请重新登录。', true);
+      var storedOAuthCallback = storageGet(OAUTH_CALLBACK_KEY);
+      if (storedOAuthCallback) {
+        storageRemove(OAUTH_CALLBACK_KEY);
+        onOAuthCallback(storedOAuthCallback);
+      } else {
+        startAutoContinue();
+      }
     })();
   </script>
 </body>

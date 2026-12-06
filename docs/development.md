@@ -160,7 +160,7 @@ needs tests.
 `version.json` is the single release source:
 
 ```json
-{ "version": "0.1.2", "channel": "preview", "protocol": "2" }
+{ "version": "0.1.1", "channel": "preview", "protocol": "2" }
 ```
 
 `python3 scripts/version.py --check` (also part of `make check`) requires these
@@ -172,7 +172,7 @@ literals to match it:
 - `src/apps/client/src/aw-services.client.ts` (`BRAND_VERSION`)
 
 The Android `versionCode` is derived in CI as
-`major * 1_000_000 + minor * 1_000 + patch`, which is `1002` for `0.1.2`. It
+`major * 1_000_000 + minor * 1_000 + patch`, which is `1001` for `0.1.1`. It
 must never decrease: Android rejects an upgrade whose `versionCode` is lower
 than the installed APK's.
 

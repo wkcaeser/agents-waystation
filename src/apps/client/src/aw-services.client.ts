@@ -825,7 +825,7 @@ function createRowBadges() {
   }
 }
 
-const BRAND_VERSION = '0.1.2'
+const BRAND_VERSION = '0.1.1'
 const OPTION_STYLE = { background: '#1f1f23', color: '#f2f2f4' } as const
 
 /** Create-capable Host/Harness targets offered by the stock hero composer. */
@@ -1276,16 +1276,25 @@ function createHarnessPicker(
     // The remembered model configuration of this Harness target seeds a fresh
     // draft, so a new session starts with the same model/effort/permissions.
     const rememberedSelection = isDraft ? savedNewSessionSelection(state.selected) : {}
+    // A successful selection.update commits to the session face before the row
+    // projection catches up (the REST row only refreshes on the next catalog
+    // poll), so the face is the fresher value for an open session. Keep the
+    // projected row as the fallback for a session the client has not opened.
+    const projectedModel = isExistingSession && typeof projection.model === 'string' ? projection.model : ''
+    const projectedEffort =
+      isExistingSession && typeof projection.reasoningEffort === 'string' ? projection.reasoningEffort : ''
+    const projectedPermission =
+      isExistingSession && typeof projection.permissionMode === 'string' ? projection.permissionMode : ''
     const currentModel =
-      (isExistingSession ? (typeof projection.model === 'string' ? projection.model : '') : '') ||
       faceSelection?.model ||
+      projectedModel ||
       rememberedSelection.model ||
       (typeof defaults.model === 'string' ? defaults.model : '') ||
       modelOptions[0]?.value ||
       ''
     const currentEffort =
-      (isExistingSession ? (typeof projection.reasoningEffort === 'string' ? projection.reasoningEffort : '') : '') ||
       faceSelection?.reasoningEffort ||
+      projectedEffort ||
       rememberedSelection.reasoningEffort ||
       (typeof defaults.reasoningEffort === 'string' ? defaults.reasoningEffort : '')
     const selectedModelOption = modelOptions.find((option) => option.value === currentModel)
@@ -1297,8 +1306,8 @@ function createHarnessPicker(
       effortField?.options ??
       []
     const currentPermission =
-      (isExistingSession ? (typeof projection.permissionMode === 'string' ? projection.permissionMode : '') : '') ||
       faceSelection?.permissionMode ||
+      projectedPermission ||
       rememberedSelection.permissionMode ||
       (typeof defaults.permissionMode === 'string' ? defaults.permissionMode : '') ||
       permissionOptions[0]?.value ||

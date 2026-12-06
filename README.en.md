@@ -3,14 +3,13 @@
 **Run coding agents on the machines that own your code — and review, approve, and steer them from anywhere.**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
+[![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
-**Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
-[macOS (Apple silicon)](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-macos.dmg) ·
-[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
+**Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-x64-windows-setup.exe) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-arm64-android.apk) ·
 [all releases](https://github.com/wkcaeser/agents-waystation/releases). Packages default to the hosted instance.
 
 ![Agents Waystation conversation view](docs/images/web-session.png)
@@ -187,7 +186,6 @@ carries session events, commands, queue state, and host metrics over one WebSock
 | Client core | `src/packages/client-core` | Transport and event-fold logic without React |
 | Protocol | `src/packages/protocol` | Protobuf definitions and generated Go/TypeScript bindings |
 | Desktop shell | `src/apps/shell-desktop` | Tauri 2 desktop app for Windows/macOS with a Connector sidecar |
-| Android shell | `src/apps/shell-android` | Android build notes and manifest patches; viewer/controller |
 | Deployment | `deploy/` | Dockerfiles, Compose files, quickstart, and Connector installers |
 | Documentation | `docs/` | Self-hosting, operations, API, security, and development guides |
 
@@ -207,7 +205,7 @@ Connector flag. The settings most deployments touch first:
 
 ## Requirements and status
 
-**Agents Waystation 0.1.2 is a preview.** Interfaces and schemas may change. The
+**Agents Waystation 0.1.1 is a preview.** Interfaces and schemas may change. The
 server, web client, and Linux/macOS Connector are the supported path.
 
 | Area | Status |
@@ -236,7 +234,7 @@ server, web client, and Linux/macOS Connector are the supported path.
 - [Desktop](docs/desktop.md) — Windows/macOS app, sidecar, and signing status.
 - [Android](docs/android.md) — APK build, Connect screen, and limitations.
 - [Development](docs/development.md) — build, tests, and repository layout.
-- [0.1.2 release notes](docs/releases/v0.1.2.md) — what changed in this release.
+- [0.1.1 release notes](docs/releases/v0.1.1.md) — what changed in this release.
 - [Changelog](CHANGELOG.md) — what changed in each release.
 
 ## Contributing

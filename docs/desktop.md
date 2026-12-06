@@ -10,7 +10,7 @@ and it bundles a Go Connector so the machine it runs on can host agent sessions.
 ## How it starts
 
 The app product name is **Agents Waystation** and its bundle identifier is
-`com.wkcaeser.waystation`. The current preview is version `0.1.2` from
+`com.wkcaeser.waystation`. The current preview is version `0.1.1` from
 `version.json`.
 
 1. The frameless main window loads the bundled `shell.html`: title bar, window
@@ -21,13 +21,20 @@ The app product name is **Agents Waystation** and its bundle identifier is
    (`https://aw.wkcaeser.top`); **Change server** points the app at your own
    deployment.
 3. After login, the content webview stays on the server's web client. Closing
-   the window hides the app to the tray; **Quit** in the menu really exits it.
+   the window hides the app to the tray; clicking the tray icon (or **Show** in
+   its menu) restores and focuses the window, and **Quit** really exits it. The
+   Windows installer stops the app and the Connector before extracting, so
+   upgrading while either is running no longer fails on locked executables.
 
 The Connect screen stores the server URL in the shell's local storage, so the
-next launch reconnects to the same server. **App → Change server** returns to
-the Connect screen at any time. Loopback and LAN URLs such as
-`http://127.0.0.1:8080` or `http://192.168.1.20:8080` are accepted; use HTTPS for
-anything reachable beyond your own network.
+next launch reconnects to the same server. The resume goes through the server's
+`/login` route rather than a local "signed in" flag, so every sign-in method
+(password, Google, one-time code) is remembered the same way: a still-valid
+session opens the workspace directly, and an expired one returns to the Connect
+screen instead of showing the server's login form inside the WebView. **App →
+Change server** returns to the Connect screen at any time. Loopback and LAN URLs
+such as `http://127.0.0.1:8080` or `http://192.168.1.20:8080` are accepted; use
+HTTPS for anything reachable beyond your own network.
 
 ![Session view](images/web-session.png)
 

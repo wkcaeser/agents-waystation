@@ -39,6 +39,7 @@ type Server struct {
 	nativeVerifierMu      sync.Mutex
 	nativeVerifiers       map[string]googleTokenVerifier
 	appCodes              *appCodeStore
+	appOAuthCodes         *appOAuthCodeStore
 	refreshCleanupMu      sync.Mutex
 	lastRefreshCleanup    time.Time
 	commandCleanupMu      sync.Mutex
@@ -98,6 +99,7 @@ func NewServer(cfg Config, store *Store, cache *Cache, logger *slog.Logger) *Ser
 		googleVerifierFactory: newGoogleOIDCTokenVerifier,
 		nativeVerifiers:       map[string]googleTokenVerifier{},
 		appCodes:              newAppCodeStore(),
+		appOAuthCodes:         newAppOAuthCodeStore(),
 		metrics:               NewMetrics(),
 		rateLimiter:           newRateLimiter(cache, !cfg.RateLimitDisabled),
 		rateLimits:            defaultRateLimitRules(),
@@ -180,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/email/resend", s.requireUser(s.limitUser(rateLimitScopeEmailResend, s.rateLimits.EmailResend)(s.handleResendEmailVerification)))
 	mux.HandleFunc("GET /api/v1/auth/google/start", s.handleGoogleStart)
 	mux.HandleFunc("GET /api/v1/auth/google/callback", s.handleGoogleCallback)
+	mux.HandleFunc("POST /api/v1/auth/app/token", s.limitIP(rateLimitScopeAppOAuthToken, s.rateLimits.AppOAuthToken)(s.handleAppOAuthToken))
 	mux.HandleFunc("POST /api/v1/auth/google/link", s.requireUser(s.handleGoogleLink))
 	mux.HandleFunc("POST /api/v1/auth/google/native", s.limitIP(rateLimitScopeLogin, s.rateLimits.Login)(s.handleGoogleNative))
 	mux.HandleFunc("GET /auth/google/native-link", s.handleNativeLinkPage)
@@ -966,6 +969,13 @@ func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "google_not_configured", "Google OAuth is not configured", false, "")
 		return
 	}
+	// The PKCE parameters are optional: without them this is the original
+	// browser flow that ends on the 8-character code page.
+	mobileRequest, mobile, err := appOAuthStartRequest(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_app_oauth_request", err.Error(), false, "")
+		return
+	}
 	state, err := RandomToken(24)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not start OAuth", false, "")
@@ -996,6 +1006,11 @@ func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
 		s.setOAuthAppCookie(w, platform)
 	} else {
 		s.clearOAuthAppCookie(w)
+	}
+	if mobile {
+		s.setAppOAuthRequestCookie(w, mobileRequest)
+	} else {
+		s.clearAppOAuthRequestCookie(w)
 	}
 	authURL := s.oauth.AuthCodeURL(state, oauth2.AccessTypeOnline, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", nonce))
 	http.Redirect(w, r, authURL, http.StatusFound)
@@ -1101,12 +1116,24 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	user := login.User
 	if appPlatform != "" {
+		// A PKCE hand-off takes precedence: the browser is redirected straight
+		// back to the app instead of showing the 8-character code page.
+		if target, ok := s.appOAuthDeepLink(w, r, user.ID); ok {
+			s.requestLogger(r.Context()).Info("google mobile hand-off", "user_id", user.ID)
+			// The target carries a one-time code; keep it out of caches and the
+			// referrer header of whatever page the browser loads next.
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
 		code, err := s.appCodes.issueCode(user.ID, appPlatform, appHandoffCodeTTL)
 		if err != nil {
 			s.requestLogger(r.Context()).Error("google app handoff", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal", "could not complete sign in", true, "")
 			return
 		}
+		s.clearAppOAuthRequestCookie(w)
 		s.clearOAuthAppCookie(w)
 		s.clearOAuthLinkCookie(w)
 		http.Redirect(w, r, strings.TrimRight(s.cfg.PublicURL, "/")+appCompletePath+"?code="+url.QueryEscape(code), http.StatusFound)

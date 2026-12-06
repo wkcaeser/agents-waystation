@@ -1,3 +1,3 @@
 package internal
 
-const ConnectorVersion = "0.1.2"
+const ConnectorVersion = "0.1.1"

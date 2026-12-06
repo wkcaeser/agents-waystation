@@ -1,6 +1,6 @@
 [package]
 name = "waystation-desktop"
-version = "0.1.2"
+version = "0.1.1"
 description = "Agents Waystation desktop host"
 authors = ["wk"]
 edition = "2021"
@@ -19,7 +19,7 @@ serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "unstable"] }
 tauri-plugin-shell = "2"
 tauri-plugin-notification = "2"
-tauri-plugin-google-auth = "0.5.1"
+tauri-plugin-google-auth = { path = "plugins/tauri-plugin-google-auth" }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

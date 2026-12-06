@@ -5,7 +5,7 @@ client. You can start on the hosted instance in under a minute, or self-host
 with Docker Compose (recommended for private code); a source checkout is
 described at the end.
 
-Agents Waystation is at **0.1.2 preview**. Desktop installers are unsigned, the
+Agents Waystation is at **0.1.1 preview**. Desktop installers are unsigned, the
 CI Android APK is debug-signed, and the web client is Chinese-first (English
 strings are included).
 

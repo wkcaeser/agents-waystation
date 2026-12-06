@@ -125,7 +125,9 @@
             if (title.startsWith('/') || /^[A-Za-z]:[\\/]/.test(title)) {
               event.preventDefault();
               event.stopPropagation();
-              const href = `/api/file?path=${encodeURIComponent(title)}`;
+              // DownloadManager needs an absolute URL; the bridge cannot
+              // resolve a relative one against the page.
+              const href = new URL(`/api/file?path=${encodeURIComponent(title)}`, location.href).href;
               const name = title.split(/[\\/]/).pop() || 'download';
               // Android's DownloadListener does not reliably fire for
               // programmatic anchors in Tauri's WebView; use the native bridge.

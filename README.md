@@ -3,14 +3,13 @@
 **让编码 Agent 运行在拥有你代码的机器上，并可从任意设备查看、审批和转向。**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
+[![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
-**下载：**[Windows 安装包](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
-[macOS（Apple 芯片）](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-macos.dmg) ·
-[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
+**下载：**[Windows 安装包](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-x64-windows-setup.exe) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-arm64-android.apk) ·
 [全部版本](https://github.com/wkcaeser/agents-waystation/releases)。安装包默认连接托管实例。
 
 ![Agents Waystation 会话界面](docs/images/web-session.png)
@@ -182,7 +181,6 @@ PostgreSQL 持有持久时间线，Redis 可选，WTP v2 通过一条 WebSocket 
 | Client core | `src/packages/client-core` | 不含 React 的传输与事件折叠逻辑 |
 | 协议 | `src/packages/protocol` | Protobuf 定义与 Go/TypeScript 生成绑定 |
 | 桌面壳 | `src/apps/shell-desktop` | Tauri 2 桌面应用（Windows/macOS），内置 Connector sidecar |
-| Android 壳 | `src/apps/shell-android` | Android 构建说明与 manifest 补丁；查看器/控制器 |
 | 部署 | `deploy/` | Dockerfile、Compose、quickstart 与 Connector 安装器 |
 | 文档 | `docs/` | 自托管、运维、API、安全与开发指南 |
 
@@ -202,7 +200,7 @@ Server 配置全部来自环境变量，Connector 还接受命令行参数。完
 
 ## 环境要求与状态
 
-**Agents Waystation 0.1.2 是预览版。** 接口与数据结构可能变化。Server、Web
+**Agents Waystation 0.1.1 是预览版。** 接口与数据结构可能变化。Server、Web
 客户端以及 Linux/macOS Connector 是受支持的路径。
 
 | 范围 | 状态 |
@@ -231,7 +229,7 @@ Server 配置全部来自环境变量，Connector 还接受命令行参数。完
 - [桌面端](docs/desktop.md) — Windows/macOS 应用、sidecar 与签名状态。
 - [Android](docs/android.md) — APK 构建、Connect 页面与限制。
 - [开发](docs/development.md) — 构建、测试与仓库结构。
-- [0.1.2 发布说明](docs/releases/v0.1.2.md) — 本次发布的变更。
+- [0.1.1 发布说明](docs/releases/v0.1.1.md) — 本次发布的变更。
 - [变更日志](CHANGELOG.md) — 每个版本的变更。
 
 ## 参与贡献

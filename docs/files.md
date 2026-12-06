@@ -30,11 +30,21 @@ path outside its allowed roots with `file_forbidden`, a missing file with
 
 ## Clients
 
-- **Web and desktop:** the browser or WebView downloads the response normally.
-- **Android:** the shell installs a native download bridge. Regular `http(s)`
-  downloads go through the WebView download listener, while `blob:` and `data:`
-  links produced by the stock file actions are handed to Android's MediaStore so
-  the file lands in Downloads.
+- **Web and desktop:** the browser or WebView downloads the response; the
+  Server's `Content-Disposition` keeps the original filename, and presented file
+  cards download the original through the same route instead of opening the
+  sidebar preview.
+- **Android:** the shell installs a native download bridge on every WebView
+  (the workspace WebView is created after the Connect page). A card click or an
+  `/api/file` link calls `AWAndroidDownload.downloadUrl` with an absolute URL,
+  and the bridge opens the system **save as** picker
+  (`ACTION_CREATE_DOCUMENT`): the user chooses any folder or storage provider,
+  the transfer streams into the chosen `content://` location with the WebView
+  session cookie, a progress dialog can cancel it, and a completion dialog
+  offers to open the result. Failures and cancellation are reported explicitly.
+  `blob:`/`data:` links write their bytes to the same picker. The fixed
+  `Download/` directory via `DownloadManager` remains only as a fallback when no
+  document provider is available.
 
 The Host monitor's **Files** tab accepts an absolute Host path for a direct
 download, and session file rows expose a **Download** action.

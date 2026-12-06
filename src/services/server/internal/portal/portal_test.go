@@ -343,6 +343,146 @@ func TestLoginPageDefaultsToClientRoot(t *testing.T) {
 	}
 }
 
+func TestLoginPageHandsUnauthenticatedAppWindowBackToConnect(t *testing.T) {
+	p := New(&fakeBackend{authErr: http.ErrNoCookie})
+	recorder := httptest.NewRecorder()
+	p.LoginPage(recorder, httptest.NewRequest(http.MethodGet, "/login?next=%2F&origin="+url.QueryEscape("http://tauri.localhost"), nil))
+	if recorder.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", recorder.Code)
+	}
+	if location := recorder.Header().Get("Location"); location != "http://tauri.localhost/connect.html?resume=failed" {
+		t.Fatalf("location = %q", location)
+	}
+	cookie := findCookie(recorder.Result().Cookies(), appOriginCookie)
+	if cookie == nil || cookie.Value != "http://tauri.localhost" {
+		t.Fatalf("origin cookie = %#v", cookie)
+	}
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" {
+		t.Fatalf("origin cookie attributes = %#v", cookie)
+	}
+}
+
+func TestLoginPageAppWindowStillReachesNextWhenAuthenticated(t *testing.T) {
+	p := New(&fakeBackend{principal: Principal{UserID: "u1", Email: "user@example.com"}})
+	recorder := httptest.NewRecorder()
+	p.LoginPage(recorder, httptest.NewRequest(http.MethodGet, "/login?next=%2Fs%2Fabc&origin="+url.QueryEscape("tauri://localhost"), nil))
+	if recorder.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", recorder.Code)
+	}
+	if location := recorder.Header().Get("Location"); location != "/s/abc" {
+		t.Fatalf("location = %q", location)
+	}
+}
+
+func TestLoginPageKeepsFormForUntrustedOrigin(t *testing.T) {
+	p := New(&fakeBackend{authErr: http.ErrNoCookie})
+	recorder := httptest.NewRecorder()
+	p.LoginPage(recorder, httptest.NewRequest(http.MethodGet, "/login?origin="+url.QueryEscape("https://evil.example"), nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if location := recorder.Header().Get("Location"); location != "" {
+		t.Fatalf("untrusted origin must not redirect, got %q", location)
+	}
+	if strings.Contains(recorder.Body.String(), "evil.example") {
+		t.Fatal("login page must not echo an untrusted origin")
+	}
+}
+
+func TestLoginPageUsesRememberedAppOrigin(t *testing.T) {
+	p := New(&fakeBackend{authErr: http.ErrNoCookie})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/login?next=%2Fs%2Fabc", nil)
+	request.AddCookie(&http.Cookie{Name: appOriginCookie, Value: "tauri://localhost"})
+	p.LoginPage(recorder, request)
+	if recorder.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", recorder.Code)
+	}
+	if location := recorder.Header().Get("Location"); location != "tauri://localhost/connect.html?resume=failed" {
+		t.Fatalf("location = %q", location)
+	}
+}
+
+func TestLoginPageDropsForgedOriginCookie(t *testing.T) {
+	p := New(&fakeBackend{authErr: http.ErrNoCookie})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/login", nil)
+	request.AddCookie(&http.Cookie{Name: appOriginCookie, Value: "https://evil.example"})
+	p.LoginPage(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if location := recorder.Header().Get("Location"); location != "" {
+		t.Fatalf("forged origin must not redirect, got %q", location)
+	}
+}
+
+func TestLoginPageAppWindowKeepsPasswordFormForPendingGoogleLink(t *testing.T) {
+	p := New(&fakeBackend{
+		googleEnabled:          true,
+		pendingGoogleLinkEmail: "me@gmail.com",
+		authErr:                errors.New("no session"),
+	})
+	recorder := httptest.NewRecorder()
+	p.LoginPage(recorder, httptest.NewRequest(http.MethodGet, "/login?next=%2Fauth%2Fgoogle%2Flink&origin="+url.QueryEscape("http://tauri.localhost"), nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), "正在绑定 Google 账号") {
+		t.Fatalf("pending link flow must keep the login form: %s", recorder.Body.String())
+	}
+}
+
+func TestLoginPageOriginCookieIsSecureBehindTLSProxy(t *testing.T) {
+	p := New(&fakeBackend{authErr: http.ErrNoCookie})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/login?origin="+url.QueryEscape("https://tauri.localhost"), nil)
+	request.Header.Set("X-Forwarded-Proto", "https")
+	p.LoginPage(recorder, request)
+	cookie := findCookie(recorder.Result().Cookies(), appOriginCookie)
+	if cookie == nil || !cookie.Secure {
+		t.Fatalf("origin cookie must be Secure over TLS, got %#v", cookie)
+	}
+}
+
+func TestTauriAppOriginAcceptsOnlyBundledShells(t *testing.T) {
+	allowed := map[string]string{
+		"http://tauri.localhost":              "http://tauri.localhost",
+		"https://tauri.localhost":             "https://tauri.localhost",
+		"tauri://localhost":                   "tauri://localhost",
+		"TAURI://LOCALHOST/":                  "tauri://localhost",
+		"http://tauri.localhost/connect.html": "http://tauri.localhost",
+	}
+	for input, want := range allowed {
+		if got := tauriAppOrigin(input); got != want {
+			t.Errorf("tauriAppOrigin(%q) = %q, want %q", input, got, want)
+		}
+	}
+	for _, input := range []string{
+		"",
+		"https://tauri.localhost.evil.example",
+		"https://tauri.localhost?x=1",
+		"https://tauri.localhost#frag",
+		"https://user@tauri.localhost",
+		"https://tauri.localhost:8443",
+		"javascript:alert(1)",
+		"//tauri.localhost",
+	} {
+		if got := tauriAppOrigin(input); got != "" {
+			t.Errorf("tauriAppOrigin(%q) = %q, want rejection", input, got)
+		}
+	}
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, cookie := range cookies {
+		if cookie.Name == name {
+			return cookie
+		}
+	}
+	return nil
+}
+
 func TestLoginPageEscapesNextAndEmail(t *testing.T) {
 	p := New(&fakeBackend{authErr: http.ErrNoCookie})
 	recorder := httptest.NewRecorder()

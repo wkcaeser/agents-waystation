@@ -7,7 +7,7 @@ PROTO_PATH = PATH="$(CURDIR)/node_modules/.bin:$(shell $(GO) env GOPATH)/bin:$$P
 .PHONY: help docker-up docker-down docker-prune docker-logs check fmt test e2e e2e-perf e2e-soak chaos audit drill-rollback v2-probe protocol protocol-check version-check build build-server build-connector build-client desktop-sidecar desktop-build dev dev-server dev-connector db-up db-down clean
 
 help:
-	@echo "make check           repo checks + version + Go tests + TypeScript + protocol drift"
+	@echo "make check           repo/Connect-PKCE checks + version + Go tests + TypeScript + protocol drift"
 	@echo "make test            Go unit tests + TypeScript typecheck/tests"
 	@echo "make e2e             Playwright integration suite (needs the isolated test stack)"
 	@echo "make e2e-perf        seed a 10k-event session and measure first paint P50/P95"
@@ -42,6 +42,7 @@ docker-logs:
 check:
 	python3 scripts/check_repo.py
 	python3 scripts/test_artifact_manifest.py
+	node scripts/check-connect-oauth.mjs
 	@$(MAKE) version-check
 	@$(MAKE) protocol-check
 	@$(MAKE) test

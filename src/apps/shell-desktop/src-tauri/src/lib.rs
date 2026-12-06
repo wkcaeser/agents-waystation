@@ -198,10 +198,24 @@ fn started_silently() -> bool {
 
 #[cfg(desktop)]
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    // The shell window hosts the child "content" webview as well as its own
+    // webview, and Tauri's WebviewWindow lookup treats a window whose webviews
+    // have different labels as "not a webview window", so
+    // `get_webview_window("main")` returns None once the content webview exists.
+    // The plain window handle is the reliable lookup for showing it again.
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    // A tray click is forwarded by the shell, so Windows may still refuse the
+    // foreground change; the topmost toggle forces the restored window to the
+    // front without leaving it pinned above everything.
+    #[cfg(windows)]
+    {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_always_on_top(false);
     }
 }
 
@@ -346,13 +360,16 @@ async fn open_connect(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
         let window = app
-            .get_webview_window("main")
+            .get_window("main")
             .ok_or_else(|| "main window unavailable".to_string())?;
         let content =
             content_webview(&app).ok_or_else(|| "content webview unavailable".to_string())?;
-        let _ = content.eval("try{localStorage.removeItem('waystation.appSession')}catch(e){}");
+        // `pick=1` stops the Connect screen from automatically resuming the
+        // saved server, so the picker stays on screen.
+        let mut target = connect_page_url()?;
+        target.set_query(Some("pick=1"));
         content
-            .navigate(connect_page_url()?)
+            .navigate(target)
             .map_err(|error| format!("navigate to connect page: {error}"))?;
         let _ = window.show();
         let _ = window.set_focus();
@@ -972,7 +989,7 @@ async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Resu
         let _ = webview.clear_all_browsing_data();
         let _ = webview.navigate(connect_page_url()?);
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -998,10 +1015,7 @@ fn persist_current_server(app: &AppHandle) {
     let url: Option<tauri::Url> = None;
     let url = match url {
         Some(url) => url,
-        None => match app
-            .get_webview_window("main")
-            .and_then(|window| window.url().ok())
-        {
+        None => match app.get_webview("main").and_then(|webview| webview.url().ok()) {
             Some(url) => url,
             None => return,
         },
@@ -1037,24 +1051,6 @@ fn persist_current_server(app: &AppHandle) {
     };
 }
 
-/// Raises the running instance's window. Used by the single-instance callback,
-/// where Tauri's window lookup is not reliably available yet.
-#[cfg(windows)]
-fn raise_window_win32() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-    };
-    let title: Vec<u16> = "Agents Waystation\0".encode_utf16().collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default()
@@ -1065,11 +1061,9 @@ pub fn run() {
     // surface the running instance instead of starting a duplicate.
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
-            // The callback can run before the window manager is reachable, so
-            // raise the existing top-level window through Win32 directly.
-            #[cfg(windows)]
-            raise_window_win32();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // A second launch surfaces the running instance.
+            show_main_window(app);
         }));
     }
     builder
@@ -1109,7 +1103,7 @@ pub fn run() {
             if let Ok(mut current) = app.state::<SettingsState>().0.lock() {
                 *current = settings;
             }
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_window("main") {
                 let _ = window.set_title("Agents Waystation");
                 // Automatic login: with a remembered server the content webview
                 // opens it directly; the server cookie decides between the

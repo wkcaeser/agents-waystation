@@ -129,6 +129,7 @@ func (p *Portal) Index(w http.ResponseWriter, r *http.Request) {
 // LoginPage serves GET /login and GET /portal/login.
 func (p *Portal) LoginPage(w http.ResponseWriter, r *http.Request) {
 	next := sanitizeNext(r.URL.Query().Get("next"))
+	appOrigin := appReturnOrigin(w, r)
 	view := struct {
 		Next            string
 		Email           string
@@ -137,18 +138,70 @@ func (p *Portal) LoginPage(w http.ResponseWriter, r *http.Request) {
 		GoogleEnabled   bool
 		GoogleLinkEmail string
 	}{Next: next, GoogleEnabled: p.backend.GoogleEnabled()}
+	linkPending := false
 	if email, ok := p.backend.PendingGoogleLinkEmail(w, r); ok {
 		view.GoogleLinkEmail = email
 		view.Email = email
+		linkPending = true
 	}
 	if _, err := p.backend.Session(w, r); err == nil {
 		// A returning browser with a valid refresh cookie should land on the
 		// requested page directly; do not make the user click "continue" on a
-		// second login screen.
+		// second login screen. The shell's Connect screen uses this redirect as
+		// its automatic resume: the session cookie, not a client-side flag,
+		// decides whether the window continues into the workspace.
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
+	// Google rejects OAuth inside the bundled WebViews, so the Connect screen
+	// owns the native Google flow and the one-time code. An unauthenticated app
+	// window goes back there instead of being shown a form it may not be able
+	// to complete; a browser keeps the normal form. The pending Google link
+	// confirmation still needs the password form, so it is exempt.
+	if appOrigin != "" && !linkPending {
+		http.Redirect(w, r, appOrigin+"/connect.html?resume=failed", http.StatusFound)
+		return
+	}
 	p.renderWithReferrer(w, http.StatusOK, loginTemplate, view, "same-origin")
+}
+
+// appOriginCookie remembers which bundled app asked for a login page. It is a
+// routing hint, not a credential: it only lets a later document navigation in
+// that WebView (an expired workspace session, or a sign-out) return to the app
+// login screen. It is deliberately a session cookie, so a hint left behind by a
+// one-off visit cannot outlive the browser session it was created in.
+const appOriginCookie = "ws_app_origin"
+
+// appReturnOrigin resolves the bundled app origin that an unauthenticated
+// WebView should be sent back to. The Connect screen appends ?origin= to its
+// automatic resume; the answered origin is remembered in a cookie so the
+// redirect still works when the app itself starts the navigation (the web
+// client sends an expired session to /login?next=... without the parameter).
+func appReturnOrigin(w http.ResponseWriter, r *http.Request) string {
+	if origin := tauriAppOrigin(r.URL.Query().Get("origin")); origin != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     appOriginCookie,
+			Value:    origin,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   requestIsHTTPS(r),
+			SameSite: http.SameSiteLaxMode,
+		})
+		return origin
+	}
+	if cookie, err := r.Cookie(appOriginCookie); err == nil {
+		return tauriAppOrigin(cookie.Value)
+	}
+	return ""
+}
+
+// requestIsHTTPS reports whether the browser reached us over TLS, either
+// directly or through the documented reverse-proxy header.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 // LoginSubmit serves POST /portal/login.
@@ -486,22 +539,35 @@ func sameOriginFormPost(r *http.Request) bool {
 	return strings.EqualFold(parsed.Host, r.Host)
 }
 
-// isTauriAppOrigin reports whether origin is the bundled app WebView rather
-// than a real web origin. Tauri 2 serves bundled assets from
-// tauri://localhost on WebKitGTK/WKWebView and from http(s)://tauri.localhost
-// on WebView2 and the Android WebView. Only these exact origins (and only the
-// tauri://localhost host) are trusted; look-alikes such as
-// https://tauri.localhost.evil.example do not match.
-func isTauriAppOrigin(origin string) bool {
-	if strings.EqualFold(origin, "http://tauri.localhost") || strings.EqualFold(origin, "https://tauri.localhost") {
-		return true
+// tauriAppOrigin normalizes a bundled app origin to scheme://host, or returns
+// "" for anything else. Tauri 2 serves bundled assets from tauri://localhost on
+// WebKitGTK/WKWebView and from http(s)://tauri.localhost on WebView2 and the
+// Android WebView. Only those exact origins are accepted: any path is dropped,
+// and a query, fragment, userinfo, port or a look-alike host such as
+// https://tauri.localhost.evil.example is rejected, so the returned value is
+// safe to use as a redirect target.
+func tauriAppOrigin(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return ""
 	}
-	if !strings.HasPrefix(strings.ToLower(origin), "tauri://") {
-		return false
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return ""
 	}
-	parsed, err := url.Parse(origin)
-	return err == nil && strings.EqualFold(parsed.Host, "localhost")
+	switch {
+	case strings.EqualFold(parsed.Scheme, "tauri") && strings.EqualFold(parsed.Host, "localhost"):
+		return "tauri://localhost"
+	case strings.EqualFold(parsed.Scheme, "http") && strings.EqualFold(parsed.Host, "tauri.localhost"):
+		return "http://tauri.localhost"
+	case strings.EqualFold(parsed.Scheme, "https") && strings.EqualFold(parsed.Host, "tauri.localhost"):
+		return "https://tauri.localhost"
+	}
+	return ""
 }
+
+// isTauriAppOrigin reports whether origin is the bundled app WebView rather
+// than a real web origin.
+func isTauriAppOrigin(origin string) bool { return tauriAppOrigin(origin) != "" }
 
 func (p *Portal) render(w http.ResponseWriter, status int, tmpl *template.Template, view any) {
 	p.renderWithReferrer(w, status, tmpl, view, "no-referrer")

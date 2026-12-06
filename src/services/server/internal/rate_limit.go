@@ -15,6 +15,7 @@ const (
 	rateLimitScopeLogin         = "auth.login"
 	rateLimitScopeRegister      = "auth.register"
 	rateLimitScopeRefresh       = "auth.refresh"
+	rateLimitScopeAppOAuthToken = "auth.app_oauth_token"
 	rateLimitScopeEmailVerify   = "auth.email_verify"
 	rateLimitScopeEmailResend   = "auth.email_resend"
 	rateLimitScopeConnectorPair = "auth.connector_pair"
@@ -40,6 +41,7 @@ type rateLimitRules struct {
 	Login         rateLimitRule
 	Register      rateLimitRule
 	Refresh       rateLimitRule
+	AppOAuthToken rateLimitRule
 	EmailVerify   rateLimitRule
 	EmailResend   rateLimitRule
 	ConnectorPair rateLimitRule
@@ -56,6 +58,7 @@ func defaultRateLimitRules() rateLimitRules {
 		Login:         rateLimitRule{Limit: 10, Window: time.Minute},
 		Register:      rateLimitRule{Limit: 5, Window: 10 * time.Minute},
 		Refresh:       rateLimitRule{Limit: 60, Window: time.Minute},
+		AppOAuthToken: rateLimitRule{Limit: 30, Window: time.Minute},
 		EmailVerify:   rateLimitRule{Limit: 20, Window: time.Minute},
 		EmailResend:   rateLimitRule{Limit: 3, Window: 10 * time.Minute},
 		ConnectorPair: rateLimitRule{Limit: 10, Window: time.Minute},

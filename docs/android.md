@@ -21,6 +21,23 @@ a Connector or scans local agent files on the phone.
 - After login, the WebView loads the server's web client. It is the same
   responsive UI as the browser and desktop builds, including sessions,
   approvals, steering, queueing, host monitoring and attachments.
+- Later launches resume through the server's `/login` instead of a local
+  "signed in" flag, so password, Google and one-time-code sign-ins all persist
+  the same way. When the session is gone (expired, signed out or revoked) the
+  server sends the WebView back to the Connect screen, which keeps the Google
+  button and, for older servers, the 8-character code field usable — Google
+  refuses OAuth inside an embedded WebView, so an expired session must not
+  strand the app on the server's login form.
+- **Google sign-in runs in the system browser.** The Connect screen generates a
+  PKCE verifier and state, opens
+  `/api/v1/auth/google/start?app=android&redirect_uri=waystation://oauth/callback&code_challenge=…&code_challenge_method=S256&state=…`,
+  and the server redirects back to the app's custom scheme after Google. The
+  app exchanges the one-time code at `POST /api/v1/auth/app/token` and lands on
+  `/auth/app/boot`, which sets the same session cookies as every other sign-in.
+  The verifier stays in the Connect page's local storage, so another app that
+  receives the custom-scheme URL cannot redeem the code. No Google SDK, OAuth
+  client or signing-certificate registration is involved; Play services are
+  only used when the native plugin is configured and succeeds.
 
 ![Mobile session view](images/web-mobile-session.png)
 
@@ -69,7 +86,7 @@ node scripts/android-patch-manifest.mjs
 # 3. Build the arm64 release APK with the version and versionCode.
 pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
   --target aarch64 \
-  --config '{"version":"0.1.2","bundle":{"android":{"versionCode":1002}}}'
+  --config '{"version":"0.1.1","bundle":{"android":{"versionCode":1001}}}'
 ```
 
 `scripts/android-patch-manifest.mjs` is required before building. It:
@@ -80,6 +97,10 @@ pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
 - installs the Waystation "AW" launcher icons;
 - adds system-bar/IME safe-area insets, the DownloadManager/MediaStore download
   bridge, and `adjustResize` so the composer stays above the keyboard.
+- registers `waystation://oauth/callback` on `MainActivity` and wires the intent
+  into the Connect page (`onCreate` for a cold start, `onNewIntent` while the app
+  is running); the activity already uses `singleTask`, so the browser's redirect
+  returns to the existing task.
 
 The output is an unsigned APK under
 `src/apps/shell-desktop/src-tauri/gen/android/app/build/outputs/apk/`. Sign it
@@ -112,8 +133,12 @@ an APK signed by a different key.
 The Connect screen can use Android Credential Manager for Google sign-in. Build
 the client with the Web OAuth client ID as
 `WAYSTATION_GOOGLE_ANDROID_CLIENT_ID`; the server validates the ID token against
-its Google Web client ID. Leave the variable empty to use the server's browser
-Google flow instead. See [Configuration](configuration.md#google-sign-in).
+its Google Web client ID. Devices whose Google Play services predate Credential
+Manager fall back to the classic `GoogleSignIn` intent automatically (the plugin
+is vendored under `src/apps/shell-desktop/src-tauri/plugins/` for that reason),
+and only when neither Play services API can run does the app open the system
+browser and ask for the one-time sign-in code. Leave the variable empty to use
+the browser flow directly. See [Configuration](configuration.md#google-sign-in).
 
 ## Install
 
@@ -132,7 +157,7 @@ with a `target` input (`both`, `windows`, or `android`). The Android job:
 
 - installs JDK 17, SDK 35, build-tools 35.0.0 and NDK 27.2.12479018;
 - derives `version` and `versionCode` from `version.json`
-  (`major * 1e6 + minor * 1e3 + patch`, so `1002` for `0.1.2`);
+  (`major * 1e6 + minor * 1e3 + patch`, so `1001` for `0.1.1`);
 - restores a shared debug keystore from the
   `ANDROID_DEBUG_KEYSTORE_BASE64` repository secret, or generates an ephemeral
   debug key when the secret is unset;

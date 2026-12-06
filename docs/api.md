@@ -73,14 +73,31 @@ These routes return HTML or redirects, not JSON.
 | PATCH | `/api/v1/auth/me` | `{locale:"zh"|"en"}`; locale is the only mutable profile field |
 | GET | `/api/v1/auth/email/verify?token=` | Consumes a verification token and redirects to the result page |
 | POST | `/api/v1/auth/email/resend` | Sends another verification email; 202 with `expiresIn` and `resendAfterSeconds` |
-| GET | `/api/v1/auth/google/start` | Starts browser Google OIDC; 501 `google_not_configured` when disabled |
+| GET | `/api/v1/auth/google/start` | Starts browser Google OIDC; 501 `google_not_configured` when disabled. Adds `app`, `redirect_uri`, `code_challenge`, `code_challenge_method=S256` and `state` for the Android PKCE hand-off |
 | GET | `/api/v1/auth/google/callback` | OIDC callback |
+| POST | `/api/v1/auth/app/token` | Exchanges a PKCE authorization code for a one-time `/auth/app/boot` ticket; body `{grant_type:"authorization_code", client_id:"waystation-android", redirect_uri:"waystation://oauth/callback", code, code_verifier}`; 200 `{next}` |
 | POST | `/api/v1/auth/google/link` | Links a Google identity to the current account |
 | POST | `/api/v1/auth/google/native` | Native-app Google sign-in |
 
 Registration returns `201`, login `200`. `POST /api/v1/devices/pairing-code`
 requires a verified email and is rejected with `email_verification_required`
 otherwise.
+
+### Mobile PKCE hand-off
+
+The Android shell has no Google SDK. Its Connect screen generates a PKCE
+verifier plus an opaque `state`, then opens the system browser on
+`/api/v1/auth/google/start?...&redirect_uri=waystation://oauth/callback`.
+The Server stores the challenge in a signed, HTTP-only cookie, runs its normal
+Google OIDC flow, and redirects the browser to
+`waystation://oauth/callback?code=…&state=…` with a one-time code bound to that
+challenge (5 minute TTL, stored hashed). The app exchanges the code plus its
+verifier at `POST /api/v1/auth/app/token` and navigates the WebView to the
+returned `/auth/app/boot?ticket=…`, which sets the usual session cookies.
+
+The redirect URI is allow-listed exactly, the client id is fixed, a failed
+verifier burns the code, and the exchanged value is only a short-lived boot
+ticket — never a Google token or the server's OAuth client secret.
 
 ## Hosts, pairing and realtime access
 

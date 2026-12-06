@@ -5,7 +5,6 @@ src/
 ├── apps/
 │   ├── client/              # React client, aw.services, build.mjs, vendored DSH web shell
 │   ├── shell-desktop/       # Tauri 2 desktop app with the Connector sidecar
-│   └── shell-android/       # Android build notes and manifest patches (viewer/controller)
 ├── packages/
 │   ├── protocol/            # Protobuf definitions + generated Go/TS bindings
 │   └── client-core/         # transport, resume and event-fold logic, no React
@@ -29,7 +28,6 @@ src/
 | `src/apps/client/vendor/dsh` | Vendored DeepSeek Harness web shell and packages |
 | `src/apps/client/connect.html`, `shell.html`, `settings.html` | Shell-only Connect screen, frameless title bar and local settings |
 | `src/apps/shell-desktop/src-tauri` | Rust host, tray/window code and Connector sidecar supervision |
-| `src/apps/shell-android` | Android build notes; the generated project does not bundle a sidecar |
 
 The desktop app is a Tauri 2 shell that bundles the Go Connector as an
 `externalBin` sidecar and starts it from Rust. The Android app uses the same

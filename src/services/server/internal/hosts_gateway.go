@@ -129,6 +129,11 @@ func (g *gatewayRuntime) ConfirmGoogleLink(w http.ResponseWriter, r *http.Reques
 		g.server.requestLogger(r.Context()).Warn("mark email verified after google link", "error", err)
 	}
 	if appFlow {
+		// A PKCE hand-off returns straight to the app's custom scheme; the
+		// 8-character code page stays the fallback for legacy clients.
+		if target, ok := g.server.appOAuthDeepLink(w, r, linked.ID); ok {
+			return target, nil
+		}
 		if target, ok := g.server.appCompletePath(r, linked.ID); ok {
 			return target, nil
 		}
