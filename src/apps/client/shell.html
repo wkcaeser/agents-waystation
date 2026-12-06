@@ -22,25 +22,11 @@
     }
     .brand { display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; flex: none; }
     .brand img { width: 18px; height: 18px; border-radius: 4px; display: block; }
-    .brand .name { font-size: 12.5px; color: var(--muted); }
     .menu-btn {
       border: 0; background: transparent; color: var(--ink); font: inherit; font-size: 12.5px;
       padding: 0 12px; cursor: default; border-radius: 6px; margin: 6px 2px; align-self: center;
     }
     .menu-btn:hover, .menu-btn[aria-expanded="true"] { background: var(--hover); }
-    .menu {
-      position: fixed; left: 0; top: 0; min-width: 200px; padding: 6px;
-      background: var(--bar-2); border: 1px solid var(--line); border-radius: 8px;
-      box-shadow: 0 12px 32px rgba(0,0,0,.45); display: none; z-index: 10;
-    }
-    .menu.open { display: block; }
-    .item {
-      display: flex; align-items: center; justify-content: space-between; gap: 16px;
-      padding: 8px 10px; border-radius: 6px; cursor: default; font-size: 12.5px;
-    }
-    .item:hover { background: var(--hover); }
-    .item .key { color: var(--muted); font-size: 11px; }
-    .sep { height: 1px; background: var(--line); margin: 6px 4px; }
     .spacer { flex: 1 1 auto; }
     .controls { display: flex; flex: none; }
     .ctrl {
@@ -56,7 +42,6 @@
   <div class="titlebar" data-tauri-drag-region id="titlebar">
     <div class="brand" data-tauri-drag-region>
       <img src="icon.png" alt="" data-tauri-drag-region />
-      <span class="name" data-tauri-drag-region>Agents Waystation</span>
     </div>
     <button class="menu-btn" id="menuBtn" type="button" aria-haspopup="menu" aria-expanded="false">应用</button>
     <div class="spacer" data-tauri-drag-region></div>
@@ -69,14 +54,6 @@
         <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M2.2 2.2l6.6 6.6M8.8 2.2l-6.6 6.6" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
       </button>
     </div>
-  </div>
-
-  <div class="menu" id="menu" role="menu">
-    <div class="item" role="menuitem" data-action="settings">设置…<span class="key">Ctrl+,</span></div>
-    <div class="item" role="menuitem" data-action="server">更改服务器…</div>
-    <div class="sep"></div>
-    <div class="item" role="menuitem" data-action="hide">隐藏到托盘</div>
-    <div class="item" role="menuitem" data-action="quit">退出<span class="key">Ctrl+Q</span></div>
   </div>
 
   <script>
@@ -94,32 +71,13 @@
       };
 
       var menuBtn = document.getElementById('menuBtn');
-      var menu = document.getElementById('menu');
       var maxBtn = document.getElementById('maxBtn');
 
-      function closeMenu() {
-        menu.classList.remove('open');
-        menuBtn.setAttribute('aria-expanded', 'false');
-      }
-
-      function openMenuAt(x, y) {
-        menu.classList.add('open');
-        menu.style.left = '0px';
-        menu.style.top = '0px';
-        var rect = menu.getBoundingClientRect();
-        var left = Math.max(4, Math.min(x, window.innerWidth - rect.width - 4));
-        var top = Math.max(4, Math.min(y, window.innerHeight - rect.height - 4));
-        menu.style.left = left + 'px';
-        menu.style.top = top + 'px';
-        menuBtn.setAttribute('aria-expanded', 'true');
-      }
-
-      function runAction(action) {
-        closeMenu();
-        if (action === 'settings') invoke('open_settings').catch(function () {});
-        if (action === 'server') invoke('open_connect').catch(function () {});
-        if (action === 'hide') invoke('window_hide').catch(function () {});
-        if (action === 'quit') invoke('quit_app').catch(function () {});
+      // The title bar lives under the content WebView, so an HTML dropdown
+      // would be covered. Ask the shell for a native popup menu at the
+      // button (or the pointer for a right-click).
+      function openAppMenu(x, y) {
+        invoke('show_app_menu', { x: x, y: y }).catch(function () {});
       }
 
       function refreshMaxIcon() {
@@ -134,22 +92,10 @@
           });
       }
 
-      menuBtn.addEventListener('mousedown', function (event) { event.stopPropagation(); });
       menuBtn.addEventListener('click', function (event) {
         event.stopPropagation();
-        if (menu.classList.contains('open')) {
-          closeMenu();
-          return;
-        }
         var rect = menuBtn.getBoundingClientRect();
-        openMenuAt(rect.left, rect.bottom + 4);
-      });
-      menu.addEventListener('mousedown', function (event) { event.stopPropagation(); });
-      menu.addEventListener('contextmenu', function (event) { event.preventDefault(); });
-      menu.addEventListener('click', function (event) {
-        var item = event.target.closest('[data-action]');
-        if (!item) return;
-        runAction(item.getAttribute('data-action'));
+        openAppMenu(rect.left, rect.bottom + 4);
       });
 
       // Right-click anywhere on the persistent navigation bar opens the same
@@ -157,12 +103,10 @@
       document.getElementById('titlebar').addEventListener('contextmenu', function (event) {
         if (event.target.closest('.controls') || event.target.closest('.menu-btn')) return;
         event.preventDefault();
-        openMenuAt(event.clientX, event.clientY);
+        openAppMenu(event.clientX, event.clientY);
       });
 
-      document.addEventListener('click', closeMenu);
       document.addEventListener('keydown', function (event) {
-        if (event.key === 'Escape') closeMenu();
         if ((event.ctrlKey || event.metaKey) && event.key === ',') {
           event.preventDefault();
           invoke('open_settings').catch(function () {});

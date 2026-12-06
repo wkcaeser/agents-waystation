@@ -39,6 +39,9 @@ First public preview release.
 - **The desktop tray icon restores the hidden window again**, including the tray
   menu's show/change-server actions, sign-out and shutdown persistence; a
   Windows topmost toggle brings the restored window to the foreground.
+- **The title-bar app menu is a native popup** instead of an HTML dropdown that
+  the content WebView covered, so it is no longer clipped, and the redundant
+  "Agents Waystation" text next to the logo is gone.
 - The composer's model / reasoning-effort pill refreshes immediately after
   "Apply" instead of keeping the previous selection until the next launch.
 

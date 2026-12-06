@@ -119,6 +119,78 @@ fn request_exit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// The native popup menu used by the title bar. The WebView's own HTML cannot
+/// draw over the content child webview, so the menu is a real Win32/macOS menu
+/// owned by the app and kept alive for its lifetime.
+#[cfg(desktop)]
+#[derive(Default)]
+struct AppMenuState(Mutex<Option<Menu<tauri::Wry>>>);
+
+#[cfg(desktop)]
+fn build_app_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
+    let settings = MenuItem::with_id(app, "app-settings", "设置…", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let server = MenuItem::with_id(app, "app-server", "更改服务器…", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let separator = PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
+    let hide = MenuItem::with_id(app, "app-hide", "隐藏到托盘", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let quit = MenuItem::with_id(app, "app-quit", "退出", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    Menu::with_items(app, &[&settings, &server, &separator, &hide, &quit])
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(desktop)]
+fn install_app_menu(app: &tauri::App) -> Result<(), String> {
+    let menu = build_app_menu(app.handle())?;
+    app.manage(AppMenuState(Mutex::new(Some(menu))));
+    app.on_menu_event(|app, event| match event.id().as_ref() {
+        "app-settings" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_settings(app).await;
+            });
+        }
+        "app-server" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_connect(app).await;
+            });
+        }
+        "app-hide" => {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.hide();
+            }
+        }
+        "app-quit" => request_exit(app),
+        _ => {}
+    });
+    Ok(())
+}
+
+/// Show the title-bar menu at a window-relative CSS pixel position.
+#[tauri::command]
+async fn show_app_menu(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::menu::ContextMenu;
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| "main window unavailable".to_string())?;
+        let state = app.state::<AppMenuState>();
+        let guard = state.0.lock().map_err(|_| "app menu state poisoned".to_string())?;
+        let menu = guard.as_ref().ok_or_else(|| "app menu unavailable".to_string())?;
+        menu.popup_at(window, LogicalPosition::new(x, y))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, x, y);
+        Err("the app menu is only available in the desktop app".to_string())
+    }
+}
+
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
         .app_config_dir()
@@ -1092,9 +1164,14 @@ pub fn run() {
             open_external,
             window_state,
             window_is_maximized,
-            quit_app
+            quit_app,
+            show_app_menu
         ])
         .setup(|app| {
+            #[cfg(desktop)]
+            if let Err(error) = install_app_menu(app) {
+                eprintln!("[shell] could not install the app menu: {error}");
+            }
             let settings = load_settings(app.handle());
             if let Err(error) = apply_settings(&settings) {
                 eprintln!("[settings] could not apply launch entries: {error}");
