@@ -48,7 +48,7 @@ jobs:
             src/services/server/go.sum
             src/services/connector/go.sum
             src/packages/protocol/go.sum
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: "10.15.0"
       - uses: actions/setup-node@v4
