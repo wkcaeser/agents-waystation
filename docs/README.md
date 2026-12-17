@@ -1,0 +1,131 @@
+# Agents Waystation documentation
+
+English | [简体中文](README.zh-CN.md)
+
+Agents Waystation is a self-hosted control plane for coding agents. A Go server
+owns accounts, sessions and conversation history in PostgreSQL; a Connector
+process on each machine you own runs Codex CLI, Claude Code, DeepSeek Harness
+(DSH) or ACP agents; the web client is served by the server at its origin root,
+with optional desktop and Android shells.
+
+**Status: 0.1.1 preview, protocol v2.** Interfaces and deployment details can
+still change, and the source tree is the authoritative reference when a document
+drifts.
+
+The [0.1.1 release notes](releases/v0.1.1.md) describe the current release; the
+[changelog](CHANGELOG.md) records released and unreleased changes. The root
+[README](../README.md) and [README.en.md](../README.en.md) are concise quick
+starts. This directory is the long-form reference set, grouped below by the
+task you are trying to finish.
+
+## What the preview currently implements
+
+- **Clients and distribution.** The server serves the web client at its origin
+  root. Windows/macOS desktop shells bundle a Connector sidecar; the Android
+  shell has no sidecar and loads the server's web client. Official packages
+  default to the hosted instance at <https://aw.wkcaeser.top> and can be
+  repointed on the Connect screen. Android Google sign-in returns to the app
+  through a PKCE deep link (`waystation://oauth/callback`), and Android file
+  downloads use the system save-as picker.
+- **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
+  browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
+  `scripts/vendor-dsh.mjs` re-mirrors that tree and applies the recorded patches;
+  the first-screen gzip budget is 2 MB and `scripts/aw-boot-audit.mjs` checks a
+  built client's boot entries and mounts. AW adapts the DSH 0.3 session contract
+  (history loading and deferred `consumeOlder`, retain facets, pending-submission
+  attachments, `remote.$stream`/`sessionStatus`, `toolResults`, session events
+  and Cordis 4.2 session scope) and keeps its own searchable model picker, with
+  provider groups and a bottom sheet on phones. Codex choices come from the
+  selected Host's local CLI. AW brands the sidebar and new-session hero through
+  stock slots; a guarded chat build overlay supplies the AW glyph during
+  active reasoning while retaining the stock status and timer. See the
+  [feature inventory](DSH_WEB_FEATURES.md).
+- **Files and links.** Markdown file links (`fileMention`/`fileLink` buttons and
+  `dsh-resource://file/...` resources) open AW's preview panel backed by
+  `/api/file`: text or images, relative paths resolved from the session working
+  directory, line targeting, Download, and mobile-responsive width. Host file
+  downloads stream through `/api/file` and the Connector; Android uses its
+  save-as picker. External http(s) links open a new browser tab/window in the
+  web client and, on desktop and Android, go through the Tauri opener plugin's
+  `open_url` command to the system default browser (remote capability scoped to
+  `http://`/`https://`), never inside the WebView.
+- **DSH bridge.** `turn/start` and `turn/end` are explicit turn boundaries;
+  failed turns retain their error (for example `429 RATE_LIMIT`), and synthetic
+  or continuation turns without a human user message start their own turn. The
+  Server re-materializes a window that receives events after a closed turn's
+  `turn/end`, and the Connector keeps fresh item ordinals while carrying over
+  old revisions during a DSH cache rebuild.
+
+## Start here
+
+| I want to… | Read |
+| --- | --- |
+| Try the product without installing anything | [Hosted instance](https://aw.wkcaeser.top) (best-effort preview) — then [Getting started](getting-started.md) |
+| Install and run a server in a few minutes | [Getting started](getting-started.md) |
+| Pair a machine and run an agent on it | [Getting started](getting-started.md) |
+| Build or use the desktop app | [Desktop app](desktop.md) |
+| Build or use the Android app | [Android app](android.md) |
+| Find downloads and upgrade instructions | [0.1.1 release notes](releases/v0.1.1.md) |
+
+## Run and operate
+
+| I want to… | Read |
+| --- | --- |
+| Look up a server variable or Connector flag | [Configuration](configuration.md) |
+| Run it in production, back it up, upgrade it, put a proxy in front | [Operations](operations.md) |
+| Review the security model or harden a deployment | [Security](security.md) |
+| Understand queued messages and steering | [Durable send queue](queue.md) |
+| Watch host CPU, memory, processes and Docker | [Host monitoring](monitoring.md) |
+| Preview or download a file from a connected host | [Host files](files.md) |
+
+## Understand and extend
+
+| I want to… | Read |
+| --- | --- |
+| See the current project by feature, components, protocols, and storage | [Project feature architecture](architecture.md#current-feature-map) |
+| Build an integration against REST or the realtime protocol | [API](api.md) |
+| Build from source, run tests, contribute | [Development](development.md) |
+| Understand the embedded DSH Web architecture, modifications and client features | [Embedded DSH Web feature inventory](DSH_WEB_FEATURES.md) |
+| Validate a DSH Web upgrade feature by feature | [DSH Web upgrade checklist](DSH_WEB_UPGRADE_CHECKLIST.md) |
+| Re-mirror or patch the vendored DSH Web client | [Vendored DSH Web client](../src/apps/client/vendor/dsh/README.md) |
+| See released and unreleased changes over time | [Changelog](CHANGELOG.md) |
+
+## Deployment shapes
+
+| Shape | Use it for | Start with |
+| --- | --- | --- |
+| Docker Compose quick start | A first instance on one machine, evaluation, small teams | [Getting started](getting-started.md) |
+| Production Docker Compose | A long-lived single-host deployment with its own PostgreSQL/Redis, optional in-stack Connector and a reverse proxy | [Operations](operations.md#production-docker-compose) |
+| Native binaries + systemd | Existing service-management setups and advanced operators | [Operations](operations.md#native-systemd) |
+
+Every shape runs **one server instance** against one PostgreSQL database. There
+is no cluster mode: see [Operations](operations.md#single-instance).
+
+## Scope and expectations for this preview
+
+- Self-hosted and single-tenant: the operator is trusted, and there is no admin
+  role in the product. Operator-only actions are environment variables and
+  server CLI commands.
+- The web client is Chinese-first (zh-CN) with an English locale available.
+  The project architecture, client feature inventory, upgrade checklist, and
+  Change Log are maintained in both languages.
+- Desktop installers are unsigned. The Android APK produced by CI is signed
+  with the repository's shared preview (debug) keystore; it is for
+  preview/testing only, not a production-signed release. There is no iOS build.
+- The server serves the web client at its origin, so server/web updates need no
+  client reinstall. The desktop package bundles a Connector sidecar and needs
+  reinstalling only when that sidecar or the native shell changes; the Android
+  shell has no sidecar and loads the server's web client.
+- The browser client ships the vendored DSH Web `0.3.0-rc.3` tree; it does not
+  read the locally installed DSH. Rebuild or re-mirror the client as described
+  in [Development](development.md).
+- Attachments use local disk only; object storage is not implemented.
+- One server process per deployment; realtime state, hand-off codes and push
+  delivery are in-process.
+
+## Project policies
+
+- Security reports and supported versions: [SECURITY.md](../SECURITY.md).
+- Contribution workflow and code of conduct: [CONTRIBUTING.md](../CONTRIBUTING.md).
+- License: [MIT](../LICENSE); third-party notices:
+  [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

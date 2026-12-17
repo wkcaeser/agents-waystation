@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Agents Waystation</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bar: #14151a;
+      --bar-2: #1b1d24;
+      --ink: #e9ebf0;
+      --muted: #9aa0ab;
+      --line: #2a2d36;
+      --hover: #23262f;
+    }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bar); }
+    body { font: 12px/1 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; color: var(--ink); }
+    .titlebar {
+      height: 38px; display: flex; align-items: stretch; gap: 2px;
+      background: var(--bar); border-bottom: 1px solid var(--line);
+      user-select: none; -webkit-user-select: none;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; flex: none; }
+    .brand img { width: 18px; height: 18px; border-radius: 4px; display: block; }
+    .menu-btn {
+      border: 0; background: transparent; color: var(--ink); font: inherit; font-size: 12.5px;
+      padding: 0 12px; cursor: default; border-radius: 6px; margin: 6px 2px; align-self: center;
+    }
+    .menu-btn:hover, .menu-btn[aria-expanded="true"] { background: var(--hover); }
+    .spacer { flex: 1 1 auto; }
+    .controls { display: flex; flex: none; }
+    .ctrl {
+      width: 46px; height: 100%; border: 0; background: transparent; color: var(--ink);
+      padding: 0; cursor: default; display: grid; place-items: center;
+    }
+    .ctrl svg { width: 11px; height: 11px; display: block; }
+    .ctrl:hover { background: var(--hover); }
+    .ctrl.close:hover { background: #c62828; color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="titlebar" data-tauri-drag-region id="titlebar">
+    <div class="brand" data-tauri-drag-region>
+      <img src="icon.png" alt="" data-tauri-drag-region />
+    </div>
+    <button class="menu-btn" id="menuBtn" type="button" aria-haspopup="menu" aria-expanded="false">应用</button>
+    <div class="spacer" data-tauri-drag-region></div>
+    <div class="controls">
+      <button class="ctrl" id="minBtn" type="button" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M2 5.5h7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+      </button>
+      <button class="ctrl" id="maxBtn" type="button" title="最大化" aria-label="最大化"></button>
+      <button class="ctrl close" id="closeBtn" type="button" title="隐藏到托盘" aria-label="隐藏到托盘">
+        <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M2.2 2.2l6.6 6.6M8.8 2.2l-6.6 6.6" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+      var MAX_ICON = '<svg viewBox="0 0 11 11" aria-hidden="true"><rect x="2.2" y="2.2" width="6.6" height="6.6" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
+      var RESTORE_ICON = '<svg viewBox="0 0 11 11" aria-hidden="true"><rect x="3.2" y="1.9" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.05"/><path d="M2 3.4v5.4h5.4" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>';
+
+      var invoke = function (command, args) {
+        try {
+          return window.__TAURI_INTERNALS__.invoke(command, args || {});
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      };
+
+      var menuBtn = document.getElementById('menuBtn');
+      var maxBtn = document.getElementById('maxBtn');
+
+      // The title bar lives under the content WebView, so an HTML dropdown
+      // would be covered. Ask the shell for a native popup menu at the
+      // button (or the pointer for a right-click).
+      function openAppMenu(x, y) {
+        invoke('show_app_menu', { x: x, y: y }).catch(function () {});
+      }
+
+      function refreshMaxIcon() {
+        invoke('window_is_maximized')
+          .then(function (maximized) {
+            maxBtn.innerHTML = maximized ? RESTORE_ICON : MAX_ICON;
+            maxBtn.title = maximized ? '还原' : '最大化';
+            maxBtn.setAttribute('aria-label', maximized ? '还原' : '最大化');
+          })
+          .catch(function () {
+            if (!maxBtn.innerHTML) maxBtn.innerHTML = MAX_ICON;
+          });
+      }
+
+      menuBtn.addEventListener('click', function (event) {
+        event.stopPropagation();
+        var rect = menuBtn.getBoundingClientRect();
+        openAppMenu(rect.left, rect.bottom + 4);
+      });
+
+      // Right-click anywhere on the persistent navigation bar opens the same
+      // application menu at the pointer.
+      document.getElementById('titlebar').addEventListener('contextmenu', function (event) {
+        if (event.target.closest('.controls') || event.target.closest('.menu-btn')) return;
+        event.preventDefault();
+        openAppMenu(event.clientX, event.clientY);
+      });
+
+      document.addEventListener('keydown', function (event) {
+        if ((event.ctrlKey || event.metaKey) && event.key === ',') {
+          event.preventDefault();
+          invoke('open_settings').catch(function () {});
+        }
+        if ((event.ctrlKey || event.metaKey) && (event.key === 'q' || event.key === 'Q')) {
+          event.preventDefault();
+          invoke('quit_app').catch(function () {});
+        }
+      });
+
+      document.getElementById('minBtn').addEventListener('click', function () {
+        invoke('window_minimize').catch(function () {});
+      });
+      maxBtn.addEventListener('click', function () {
+        invoke('window_toggle_maximize').catch(function () {});
+      });
+      document.getElementById('closeBtn').addEventListener('click', function () {
+        invoke('window_hide').catch(function () {});
+      });
+
+      var titlebar = document.getElementById('titlebar');
+      titlebar.addEventListener('dblclick', function (event) {
+        if (event.target.closest('button')) return;
+        invoke('window_toggle_maximize').catch(function () {});
+      });
+
+      window.addEventListener('resize', refreshMaxIcon);
+      setTimeout(refreshMaxIcon, 200);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,318 @@
+syntax = "proto3";
+
+package waystation.v2;
+
+option go_package = "waystation.dev/protocol/gen/go/waystation/v2;waystationv2";
+
+// ConversationEvent is the immutable unit of a session log.
+//
+// Identity and ordering contract:
+//   * event_id is stable across connector rescans and unique per session;
+//   * seq is assigned by the server inside the ingest transaction and never
+//     changes; it is the ordering key, the replay cursor and the read cursor;
+//   * ts_unix_ms is always > 0 (adapters fall back to the native timestamp of
+//     the source event, otherwise to the source file mtime);
+//   * turn_id/step_id/message_id/attempt_id/call_id/client_message_id carry the
+//     cross-layer identity of one conversation object so neither the server nor
+//     the client has to guess from payload text;
+//   * surface describes append (default) or a future replacement of an earlier
+//     surface range (compaction); events themselves are never mutated.
+message ConversationEvent {
+  string event_id = 1;
+  int64 seq = 2;
+  int64 ts_unix_ms = 3;
+  // One of the documented event types, for example turn/start, turn/end,
+  // step/start, step/end, user/message, assistant/delta, assistant/message,
+  // assistant/attempt, tool/call, tool/result, notice_created,
+  // notice_resolved, runtime_state, session_meta, queue_state,
+  // unknown_native.
+  string type = 4;
+  EventBody body = 5;
+  string turn_id = 6;
+  string step_id = 7;
+  string message_id = 8;
+  string attempt_id = 9;
+  string call_id = 10;
+  string client_message_id = 11;
+  // Native ordering anchor used only for adapter reconciliation and rescan
+  // de-duplication; it is not a display position.
+  string source_ordinal = 12;
+  // True when the adapter synthesized the event (for example a Codex turn
+  // boundary that the native log does not record).
+  bool synthetic = 13;
+  // True when a reader that does not know `type` may safely skip this event.
+  bool ignorable = 14;
+  SurfaceOp surface = 15;
+}
+
+// SurfaceOp places one surface event. Append is the normal path; replace is
+// reserved for compaction and history rewrites.
+message SurfaceOp {
+  oneof op {
+    AppendSurface append = 1;
+    ReplaceSurface replace = 2;
+  }
+}
+
+message AppendSurface {}
+
+message ReplaceSurface {
+  int64 start_seq = 1;
+  int64 end_seq = 2;
+}
+
+// EventBody is the typed payload of one event. Business semantics live here,
+// never in an opaque JSON string.
+message EventBody {
+  oneof event {
+    TurnStart turn_start = 1;
+    TurnEnd turn_end = 2;
+    StepStart step_start = 3;
+    StepEnd step_end = 4;
+    UserMessage user_message = 5;
+    AssistantDelta assistant_delta = 6;
+    AssistantMessage assistant_message = 7;
+    AssistantAttempt assistant_attempt = 8;
+    ToolCall tool_call = 9;
+    ToolResult tool_result = 10;
+    NoticeCreated notice_created = 11;
+    NoticeResolved notice_resolved = 12;
+    RuntimeState runtime_state = 13;
+    SessionMeta session_meta = 14;
+    QueueState queue_state = 15;
+    UnknownNative unknown_native = 16;
+  }
+}
+
+message TurnStart {
+  uint32 turn_index = 1;
+}
+
+message TurnEnd {
+  uint32 turn_index = 1;
+  // completed, aborted, interrupted, error, max_tokens.
+  string reason = 2;
+  // Optional readable failure detail; never prompt text.
+  string error_message = 3;
+}
+
+message StepStart {
+  uint32 turn_index = 1;
+  uint32 step_index = 2;
+}
+
+message StepEnd {
+  uint32 turn_index = 1;
+  uint32 step_index = 2;
+}
+
+message UserMessage {
+  repeated ContentBlock content = 1;
+  // Prompt RPC identity; the durable user/message echoes the id the client
+  // sent so optimistic bubbles resolve by id instead of by text.
+  string rpc_id = 2;
+  string client_time_zone = 3;
+}
+
+message AssistantDelta {
+  // Index of the content block this chunk belongs to (0 is the first block).
+  uint32 block_index = 1;
+  ContentDelta chunk = 2;
+}
+
+message ContentDelta {
+  oneof chunk {
+    TextDelta text = 1;
+    ReasoningDelta reasoning = 2;
+    ToolArgsDelta tool_args = 3;
+  }
+}
+
+message TextDelta {
+  string text = 1;
+}
+
+message ReasoningDelta {
+  string text = 1;
+  bool summary = 2;
+}
+
+message ToolArgsDelta {
+  string text = 1;
+}
+
+// AssistantMessage settles one step's assistant output. The server and client
+// keep the streaming deltas for inspection, but rendering uses this event when
+// it exists (same message_id).
+message AssistantMessage {
+  repeated ContentBlock content = 1;
+  TokenUsage usage = 2;
+  bool interrupted = 3;
+  // stop, length, tool_calls, content_filter, error.
+  string stop_reason = 4;
+}
+
+// AssistantAttempt records one model attempt that produced no settled message
+// (failure, retry, cancellation). Kept for diagnostics; ignorable.
+message AssistantAttempt {
+  // completed, failed, cancelled, retried.
+  string outcome = 1;
+  string error_message = 2;
+}
+
+message ToolCall {
+  string name = 1;
+  // Raw JSON arguments exactly as the model produced them.
+  string arguments_json = 2;
+  // Optional presentation title; not model-visible.
+  string title = 3;
+}
+
+message ToolResult {
+  repeated ContentBlock content = 1;
+  bool is_error = 2;
+  ToolError error = 3;
+  // Tool-private presentation payload; JSON object, never model content.
+  string meta_json = 4;
+}
+
+message ToolError {
+  string name = 1;
+  string code = 2;
+  string reason = 3;
+}
+
+message NoticeCreated {
+  string notice_id = 1;
+  int64 revision = 2;
+  // approval, question, plan.
+  string kind = 3;
+  string title = 4;
+  string body = 5;
+  repeated NoticeOption options = 6;
+  // Presentation-only detail JSON (command preview, file path, ...).
+  string details_json = 7;
+  int64 expires_at_unix_ms = 8;
+}
+
+message NoticeResolved {
+  string notice_id = 1;
+  int64 revision = 2;
+  string option_id = 3;
+  // allowed_once, allowed_always, denied, answered, cancelled, expired.
+  string resolution = 4;
+}
+
+message NoticeOption {
+  string option_id = 1;
+  string label = 2;
+  // allow, deny, select, text.
+  string kind = 3;
+}
+
+message RuntimeState {
+  // running, waiting_approval, waiting_input, idle, error, interrupted,
+  // unknown.
+  string state = 1;
+  string reason = 2;
+}
+
+message SessionMeta {
+  string title = 1;
+  string cwd = 2;
+  string model = 3;
+  string reasoning_effort = 4;
+  string permission_mode = 5;
+  bool archived = 6;
+}
+
+message QueueState {
+  uint64 revision = 1;
+  // enqueue, edit, remove, dispatch, done, fallback.
+  string cause = 2;
+  repeated QueueItem items = 3;
+}
+
+// QueueItem is one durable host-queue mailbox row.
+message QueueItem {
+  string item_id = 1;
+  // next-turn, next-step.
+  string placement = 2;
+  int64 position = 3;
+  uint64 revision = 4;
+  string client_item_id = 5;
+  string content_json = 6;
+  int64 created_at_unix_ms = 7;
+  // queued, dispatching, dispatched, failed.
+  string state = 8;
+  string last_error_json = 9;
+}
+
+// QueueSnapshot is the inbox-visible mailbox state (queued + failed items in
+// position order).
+message QueueSnapshot {
+  string session_id = 1;
+  uint64 revision = 2;
+  repeated QueueItem items = 3;
+}
+
+// UnknownNative preserves a native event the adapter does not model yet. It is
+// always ignorable and never rendered as conversation content.
+message UnknownNative {
+  string native_type = 1;
+  string raw_json = 2;
+}
+
+// ContentBlock is one typed block of a message.
+message ContentBlock {
+  oneof block {
+    TextBlock text = 1;
+    ReasoningBlock reasoning = 2;
+    ImageBlock image = 3;
+    FileBlock file = 4;
+    JsonBlock json = 5;
+  }
+}
+
+message TextBlock {
+  string text = 1;
+}
+
+message ReasoningBlock {
+  string text = 1;
+  bool summary = 2;
+}
+
+message ImageBlock {
+  AssetRef asset = 1;
+  string alt = 2;
+}
+
+message FileBlock {
+  AssetRef asset = 1;
+}
+
+message JsonBlock {
+  string json = 1;
+}
+
+// AssetRef points at a server-side asset. The URL is decorated by the server
+// at read time and is never persisted; the local native path never crosses the
+// wire.
+message AssetRef {
+  string asset_id = 1;
+  string mime = 2;
+  string name = 3;
+  int64 size = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  string sha256 = 7;
+  string url = 8;
+}
+
+message TokenUsage {
+  int64 input_tokens = 1;
+  int64 output_tokens = 2;
+  int64 cached_input_tokens = 3;
+  int64 reasoning_tokens = 4;
+}

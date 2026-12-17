@@ -1,0 +1,117 @@
+# Embedded DeepSeek Harness Web: current feature inventory
+
+[简体中文](DSH_WEB_FEATURES.zh-CN.md)
+
+Agents Waystation (AW) uses the DeepSeek Harness (DSH) Web renderer for its own
+sessions. The browser neither connects to a DSH Host directly nor uses a
+machine's installed DSH to render the app. The [vendor manifest](../src/apps/client/vendor/dsh/VERSIONS.json)
+pins the current client baseline to **DSH Web `0.3.0-rc.3`** (28 browser
+packages and one prebuilt Web shell). The Connector's optional DSH Web driver
+is a separate integration for running sessions on a Host; changing the
+vendored browser client does not upgrade that driver or the Host's DSH install.
+
+This is a living source inventory. Update the relevant row and the
+[upgrade checklist](DSH_WEB_UPGRADE_CHECKLIST.md) whenever a dependency, slot,
+overlay, supported feature, or test changes. Record shipped changes in the
+[changelog](CHANGELOG.md). The [product architecture](architecture.md) covers
+deployment and the rest of the protocol.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph Build[Build time]
+      NPM[Published DSH browser packages and Web shell] --> Mirror[Integrity-checked mirror and ordered patches]
+      Mirror --> BuildAW[AW client build and chat glyph overlay]
+      AWSrc[AW HTML, gateway shim, and services] --> BuildAW
+      BuildAW --> Dist[Static shell, plugin rows, and boot graph]
+    end
+    subgraph Client[Browser or AW Tauri WebView]
+      Shell[DSH Web shell and package loader] --> UI[DSH conversation, sidebar, and settings]
+      Shell --> AW[AW service faces, slot content, and browser adapters]
+      UI <-->|"slots, stores, scoped services"| AW
+    end
+    subgraph Backend[Waystation backend and connected hosts]
+      Server[AW Server] <--> PG[(PostgreSQL)]
+      Server <-->|"Connector protocol"| Connector[AW Connector]
+      Connector <--> Agent[Host harness and native session store]
+    end
+    Dist --> Shell
+    AW <-->|"REST and one WTP v2 socket"| Server
+```
+
+The [mirror script](../scripts/vendor-dsh.mjs) verifies tarball integrity,
+records package and shell provenance, and replays the [ordered vendor patches](../src/apps/client/vendor/dsh/patches/README.md).
+The [build](../src/apps/client/build.mjs) checks the graph against that manifest,
+copies the shell and package entry/chunk files, bundles the two AW modules,
+and generates relative, revisioned plugin entries and loading batches in
+`window.__DSH_BOOT__`. The Server serves the resulting static client from
+its own origin. The browser does not fetch npm packages or need a Node process.
+The build reports a first-screen gzip budget of 2,000,000 bytes for HTML, shell,
+and eager plugins; shell fonts and lazy grammar chunks are excluded from that
+metric, but still ship.
+
+### DSH package boundaries
+
+| Layer | Implementation and AW boundary |
+| --- | --- |
+| Module and UI platform | The prebuilt shell provides its platform modules, including Cordis and the store. Stock module-loader, React/DOM/Virtual, slots, primitives, dockkit, renderer, theme, and locale packages provide the UI platform. AW supplies graph/config data and a compatibility bootstrap in the [HTML entry](../src/apps/client/index.html). |
+| Navigation and presentation | Stock layout, responsive, context-menu, sidebar, right-sidebar, workspace, session, session-status, shortcuts, and resources packages handle frame and interaction. AW provides the workspace/session data and adds branded/sidebar content. Stock `contextMenus` and `configForms` remain stock-owned. |
+| Conversation | Stock conversation, chat, trajectory, approval, tool, attachment, file-upload, file-drag, input-trigger, and settings packages render and arrange the controls. AW supplies remote data, policies, overlays, and custom picker/notice interfaces. Presence in the graph does not imply that all upstream capabilities work. |
+| Gateway replacement | The [AW shim](../src/apps/client/src/aw-dsh-gateway-shim.client.ts) provides `RemoteSnapshotStream` under `@deepseek-ai/dsh-api-gateway` for module compatibility and has a no-op `apply`; the real gateway would install a competing `remote`. [AW services](../src/apps/client/src/aw-services.client.ts) provides the actual `sessions`, `workspaces`, `remote`, its directory-picker/settings/session/tool-results/session-status faces, `connection`, and `remoteAccess`. |
+
+### Direct changes to upstream client behavior
+
+| ID | Mechanism | What changes and why |
+| --- | --- | --- |
+| V1 | Vendor patch [`0001`](../src/apps/client/vendor/dsh/patches/0001-chunk-url-direct-package.patch) in the module loader | Resolves package-local chunks as sibling files of each package's direct `client.js` URL; AW has no upstream `/??` combo route. This affects eager dependencies (including React) and lazy files (such as syntax-highlight grammars). |
+| V2 | Vendor patch [`0002`](../src/apps/client/vendor/dsh/patches/0002-queue-failed-and-steer-gating.patch) in conversation | Presents failed QueueDock items with failure text and Retry. Gates Steer controls and the accelerated submit path on the session's `steeringAvailable`; Stop/cancel remains controlled by running/sending state so a non-steer harness can still be stopped. |
+| V3 | Vendor patch [`0003`](../src/apps/client/vendor/dsh/patches/0003-aw-composer-placeholder.patch) in conversation | Changes Chinese and English placeholder copy to point to the `+` image/file attachment picker without implying support for `/` commands or `@` references. Authored on top of V2. |
+| V4 | Build overlay in [`running-indicator.mjs`](../src/apps/client/running-indicator.mjs) for the chat package | The stock `RunningStatus` renders its private `RunningWhaleTail` directly; the sidebar and hero brand slots cannot reach it. The build checks the upstream marker and replaces only the decorative active-reasoning child with a static AW mark (`aria-hidden`). The emitted bundle's revision hashes the result. The timer, live region, layout and holding path stay stock; the mirror is unchanged. |
+
+### AW service contracts and transcript data
+
+| ID | Surface | What AW supplies |
+| --- | --- | --- |
+| C1 | Boot and connectivity | The [HTML entry](../src/apps/client/index.html) supplies WebView compatibility shims, boot diagnostics/fatal fallback, an auth check before loading the stock UI, and recovery from a stale chunk load. [AW services](../src/apps/client/src/aw-services.client.ts) opens one shared realtime connection at sign-in (before a session opens) and wakes it on page resume. [AW HTTP](../src/apps/client/src/services/aw-client.ts) and [realtime](../src/apps/client/src/services/aw-v2-client.ts) clients handle cookie refresh/requests and connection setup; an account badge reflects the shared socket. |
+| C2 | Session contracts | [AW v2 sessions](../src/apps/client/src/services/aw-v2-sessions.ts) handles session list and faces, draft-to-real materialization, selection, submission lifecycle, stop, and retention. Retain facets track consumers and release inactive windows. The [AW service adapter](../src/apps/client/src/aw-services.client.ts) creates a Cordis-compatible per-session scope for stock conversation services and approvals and adapts `remote.$stream`, session events/status/read state and `toolResults.watch`. |
+| C3 | Transcript and history | [Client core](../src/packages/client-core/src/v2/sync.ts) syncs bounded canonical event windows over WTP v2; its [fold](../src/packages/client-core/src/v2/fold.ts) produces a view model. The [DSH mapper](../src/apps/client/src/dsh-mapping/events.ts) translates it for stock turn/step, prompt, assistant text/reasoning, tool and attachment renderers. AW v2 sessions implements older-page loading, deferred `consumeOlder`, and viewport anchoring. Final-reply folding keeps intermediate progress in work details with the default chat settings. |
+| C4 | Composer, queue, and attachments | The stock composer submits through AW session faces; draft and pending submission state lets the composer show an admitted send before the corresponding event lands. Queue editing, removal, retry, and steering go through AW queue actions. AW intercepts the stock `+` affordance to open the multi-file input used by attachment surfaces. The inline upload bridge and `remote` upload face adapt the stock upload contract to AW's asset API; submitted and historical assets are mapped for display and the selected harness's capability determines what can be sent. Composer CSS trims the picker to the available width and hides the misleading whole-session activity counter derived from a partial window (token usage remains). See the [queue guide](queue.md), [HTML entry](../src/apps/client/index.html), and [AW services](../src/apps/client/src/aw-services.client.ts). |
+| C5 | Approvals and questions | AW opens stock approval cards in the correct session scope, maps outcome to the adapter option and notice revision, and supplies a Stop button and narrow-width card styles. A supported, answerable DSH question is rendered in AW's question sheet and sent as a revisioned answer payload; it is not routed to the stock yes/no card. An unparseable question stays with the waiting-input reminder. See the [approval](../src/apps/client/src/services/aw-approvals.ts) and [question](../src/apps/client/src/services/aw-questions.ts) adapters. |
+| C6 | Settings and language | The stock settings UI edits AW-backed `ui-conversation` busy-Enter and `ui-chat` transcript/collapse/usage/link preferences stored in the browser. `queue` is the default busy-Enter mode; `final` is the default folded-reply setting. Account language (`zh`/`en`) syncs AW and stock locale with the account preference and reloads after change. See [AW services](../src/apps/client/src/aw-services.client.ts) and [locale helpers](../src/apps/client/src/i18n.ts). |
+| C7 | Workspace navigation and session identity | AW projects sessions into workspaces grouped by canonical working directory across Hosts; host filters and row badges expose provenance, and pins are page-local. Supported session actions remain accessible while unsupported workspace registry edits are gated off. `/s/<id>` opens through the stock workspace service and resolves a legacy alias to the canonical session. See [AW services](../src/apps/client/src/aw-services.client.ts) and [workspace grouping](../src/apps/client/src/workspace-groups.ts). |
+
+### AW-owned screens, slots, and browser hooks
+
+| ID | Surface | Entry points and behavior |
+| --- | --- | --- |
+| U1 | Product identity | `sidebar.brand.mark`, `sidebar.brand.name`, and `conversation.hero.brand.mark` receive AW branding from [AW services](../src/apps/client/src/aw-services.client.ts); the [HTML entry](../src/apps/client/index.html) keeps the product title and the build adds the favicon. Active reasoning uses V4 instead of these slots. |
+| U2 | Harness and model selection | `conversation.input.left` hosts the AW picker, and `conversation.composer.dock` shows the existing session's harness. New drafts select a Host/harness and use its per-target remembered preferences. Existing sessions select supported model/effort/permission fields. Searchable model results are grouped by provider; narrow screens use an in-sheet option picker. Text fields keep manual input where the catalog advertises it. AW refreshes the Host catalog rather than requiring the upstream model-selection package. See [selection UI](../src/apps/client/src/aw-services.client.ts), [model picker helpers](../src/apps/client/src/model-picker.ts), and the Connector's [catalog implementation](../src/services/connector/internal/catalog.go). |
+| U3 | Sidebar, Hosts, and account | `sidebar.session.row.trailing` shows AW harness/Host/unread badges. The AW Hosts panel is mounted into the sidebar and offers pairing, filtering, Host management and metric details (including advertised accelerator/process/Docker views), plus a Host-scoped file entry point. `sidebar.footer.action` hosts account actions and the realtime badge; `shell.bottom` hosts the email verification reminder (also reachable from account/Hosts flows). Browser push uses [AW notifications](../src/apps/client/src/services/aw-notifications.ts) and the [service worker](../src/apps/client/sw.js). See [AW services](../src/apps/client/src/aw-services.client.ts) and [Host monitoring](monitoring.md). |
+| U4 | Preview, download, and external links | AW wraps `sidebarRight.openResource`/`openResourceIn` for `dsh-resource://file/...` and handles stock Markdown file button/link DOM. AW's panel reads authenticated `/api/file`, resolves session-relative paths, previews text/images, scrolls text to a requested line, and offers Download. Host Details has a Files tab for downloading an absolute path within configured workspace roots, and the HTML intercepts presented-file downloads. External HTTP(S) links go to a new browser tab/window or the system browser through the Tauri opener; same-origin navigation stays in the app. Android downloads go through the platform save-as flow. See [AW services](../src/apps/client/src/aw-services.client.ts), [HTML hooks](../src/apps/client/index.html), and [Host files](files.md). |
+| U5 | Native shells | The [Connect screen](../src/apps/client/connect.html), [desktop shell chrome](../src/apps/client/shell.html), and [local settings page](../src/apps/client/settings.html) are AW assets generated alongside the web app. Windows/macOS can run a bundled Connector sidecar; Android has no sidecar and loads the same Server URL. The [native app](../src/apps/shell-desktop/src-tauri/src/lib.rs) and [remote capability](../src/apps/shell-desktop/src-tauri/capabilities/remote.json) implement the approved WebView handoffs. See [Desktop](desktop.md) and [Android](android.md) for server switching, OAuth, tray, and platform caveats. |
+
+### Intentional gaps and upgrade-sensitive seams
+
+- The full upstream API gateway, upstream model-selection plugin, command palette
+  capabilities supplied by `ui-commands`, skill and deliverables UI packages,
+  schedules, terminals, and the stock document-preview tab are outside this
+  graph. A vendored input-trigger/attachment package does not enable AW slash
+  commands or `@` references. The AW directory-picker face reports unavailable;
+  it is distinct from AW's working-directory value and file preview. Some
+  stock compatibility RPCs similarly return unavailable, idle, or empty
+  results (see `createRemote` and the v2 session contract).
+- The session-files API and session/turn Files action helpers still exist, but
+  the latter are not registered by the current browser plugin. The Host
+  Details Files tab, presented-file downloads and Markdown preview are the
+  current UI paths; the API alone does not make a session Files panel visible.
+- Slots and synthetic service scopes are explicit dependencies. DOM hooks
+  for composer layout, attachments, approval layout/Stop, Host placement,
+  and file links/downloads depend on stock selectors or labels. A successful
+  boot can still leave those features broken after a DSH upgrade.
+- The Connector's [DSH bridge router](../src/services/connector/internal/dsh_bridge_router.go)
+  and [DSH Web events adapter](../src/services/connector/internal/dsh_web_events.go)
+  are separate from the browser mapper. A browser boot or mock-harness smoke
+  cannot verify real DSH transport, approvals/questions, catalog, or native
+  history behavior. Use the [checklist](DSH_WEB_UPGRADE_CHECKLIST.md) to run the
+  checks appropriate to the integration being changed.
