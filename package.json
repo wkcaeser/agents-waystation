@@ -1,0 +1,36 @@
+{
+  "name": "agents-waystation",
+  "private": true,
+  "packageManager": "pnpm@10.15.0",
+  "workspaces": [
+    "src/apps/client",
+    "src/packages/protocol",
+    "src/packages/client-core",
+    "src/apps/shell-desktop"
+  ],
+  "scripts": {
+    "build": "pnpm --filter @waystation/client build",
+    "check": "pnpm --filter @waystation/client check && pnpm --filter @waystation/client-core check && pnpm --filter @waystation/protocol-bindings check",
+    "protocol:generate": "cd src/packages/protocol && buf generate",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "2.17.0",
+    "@vitejs/plugin-react": "6.2.1",
+    "@tailwindcss/vite": "4.3.5",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.3.6",
+    "vitest": "5.1.0",
+    "@playwright/test": "1.65.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wkcaeser/agents-waystation.git"
+  },
+  "homepage": "https://github.com/wkcaeser/agents-waystation#readme",
+  "bugs": {
+    "url": "https://github.com/wkcaeser/agents-waystation/issues"
+  }
+}

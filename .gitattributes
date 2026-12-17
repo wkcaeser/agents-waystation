@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+# Vendored DeepSeek Harness web client: keep it out of language statistics.
+src/apps/client/vendor/dsh/** linguist-vendored
+src/apps/client/vendor/dsh/** linguist-detectable=false
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.woff2 binary

@@ -1,0 +1,5 @@
+{"timestamp":"2026-11-08T00:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"01a1ac56-b2f5-70a0-8cdf-be631e551a0a","id":"01a1ac56-b2f5-70a0-8cdf-be631e551a0a","timestamp":"2026-11-08T00:00:00.000Z","cwd":"/home/ubuntu/demo"}}
+{"timestamp":"2026-11-08T00:00:01.000Z","ordinal":1,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Please inspect the build."}]}}}
+{"timestamp":"2026-11-08T00:00:02.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"r1","summary_text":["I should read the repository first."]}}}
+{"timestamp":"2026-11-08T00:00:03.000Z","ordinal":3,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","command":["/bin/bash","-c","go test ./..."],"cwd":"file:///home/ubuntu/demo","status":"completed","aggregated_output":"ok\n","exit_code":0}}}
+{"timestamp":"2026-11-08T00:00:04.000Z","ordinal":4,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"The build passes."}]}}}

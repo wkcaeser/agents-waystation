@@ -1,0 +1,409 @@
+package internal
+
+import (
+	"bytes"
+	"encoding/json"
+	"sort"
+	"strings"
+	"time"
+
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
+)
+
+// Codex adapter: parsed Codex JSONL items -> adapter-neutral SynthItem values.
+//
+// The Codex parse layer already normalizes raw rollout lines into a small
+// payload dialect (message/reasoning/tool_call/diff/image/status). This
+// converter reads only that dialect; the shared builder owns the cross-adapter
+// turn/step/tool semantics and stable event identity.
+//
+// Payload dialect (see normalizeCodexItem):
+//
+//	message   {"role","blocks":[{"type":"text","text"} | {"type":"image","path","name"}],"createdAt"?}
+//	reasoning {"text","summary","createdAt"?}
+//	tool_call {"toolName","callId","status","input","output","exitCode"?}
+//	diff      {"toolName","status","changes","stdout","stderr"}
+//	image     {"path","name"?}
+//	status    {"status","text"}
+//	raw       {"type","raw"}
+
+// codexEventPayloadBlock is one parsed message content block.
+type codexEventPayloadBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Mime string `json:"mime"`
+}
+
+type codexEventMessagePayload struct {
+	Role      string                   `json:"role"`
+	Blocks    []codexEventPayloadBlock `json:"blocks"`
+	CreatedAt string                   `json:"createdAt"`
+}
+
+type codexEventReasoningPayload struct {
+	Text      string `json:"text"`
+	Summary   bool   `json:"summary"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type codexEventToolCallPayload struct {
+	ToolName string          `json:"toolName"`
+	CallID   string          `json:"callId"`
+	Status   string          `json:"status"`
+	Input    json.RawMessage `json:"input"`
+	Output   string          `json:"output"`
+	IsError  bool            `json:"isError"`
+	ExitCode *int            `json:"exitCode"`
+}
+
+type codexEventDiffChange struct {
+	Path string          `json:"path"`
+	Kind json.RawMessage `json:"kind"`
+	Diff string          `json:"diff"`
+}
+
+type codexEventDiffPayload struct {
+	ToolName string          `json:"toolName"`
+	Status   string          `json:"status"`
+	Changes  json.RawMessage `json:"changes"`
+	Stdout   string          `json:"stdout"`
+	Stderr   string          `json:"stderr"`
+}
+
+type codexEventImagePayload struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
+type codexEventRawPayload struct {
+	Type string `json:"type"`
+}
+
+// codexSessionEvents converts a parsed Codex session into canonical events.
+func codexSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventDraft, error) {
+	if session == nil {
+		return nil, nil
+	}
+	items := append([]ParsedItem(nil), session.Items...)
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Ordinal < items[j].Ordinal })
+	synth := make([]SynthItem, 0, len(items))
+	lastTS := ctx.FallbackTS
+	for _, item := range items {
+		converted, ts := codexSynthItem(item, lastTS)
+		if ts > 0 {
+			lastTS = ts
+		}
+		if converted == nil {
+			continue
+		}
+		synth = append(synth, *converted)
+	}
+	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "codex"), session.SessionID, synth, SynthOptions{
+		Running:     ctx.Running,
+		Interrupted: ctx.Interrupted,
+		FallbackTS:  ctx.FallbackTS,
+	}), nil
+}
+
+// codexSynthItem maps one parsed Codex item. The returned timestamp is the item
+// time observed for later items that carry no native timestamp of their own.
+func codexSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
+	ordinal := stableOrdinal(int64(item.Ordinal))
+	switch item.Kind {
+	case "message":
+		var payload codexEventMessagePayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+		}
+		ts := codexEventTime(payload.CreatedAt, lastTS)
+		role := strings.ToLower(strings.TrimSpace(payload.Role))
+		blocks, assets := codexEventBlocks(payload.Blocks)
+		if len(blocks) == 0 {
+			return nil, ts
+		}
+		switch role {
+		case "user":
+			return &SynthItem{Kind: SynthUser, TS: ts, Ordinal: ordinal, Blocks: blocks, LocalAssets: assets}, ts
+		case "assistant":
+			// MessageKey ties the scan-built settlement to the id a live
+			// streamer uses for the same native assistant message.
+			return &SynthItem{
+				Kind: SynthAssistantText, TS: ts, Ordinal: ordinal,
+				Blocks: blocks, LocalAssets: assets, MessageKey: item.ItemID,
+			}, ts
+		default:
+			// A role this adapter does not model must not be rendered as a
+			// conversation bubble; keep the native record for diagnostics.
+			return codexUnknownSynthItem(item, "message:"+role, ts), ts
+		}
+	case "reasoning":
+		var payload codexEventReasoningPayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+		}
+		ts := codexEventTime(payload.CreatedAt, lastTS)
+		block := reasoningBlock(payload.Text, payload.Summary)
+		if block == nil {
+			return nil, ts
+		}
+		return &SynthItem{
+			Kind: SynthAssistantReasoning, TS: ts, Ordinal: ordinal,
+			Blocks: []*waystationv2.ContentBlock{block}, MessageKey: item.ItemID,
+		}, ts
+	case "tool_call":
+		var payload codexEventToolCallPayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+		}
+		status, isError := codexToolStatus(payload.Status, payload.IsError, payload.ExitCode)
+		// Codex tool items carry no timestamp of their own; use the last known
+		// native time (or the session fallback) so ts stays positive.
+		return &SynthItem{
+			Kind: SynthToolCall, TS: lastTS, Ordinal: ordinal,
+			ToolCall: SynthToolCallInfo{
+				CallID:    payload.CallID,
+				Name:      payload.ToolName,
+				Arguments: codexToolArguments(payload.Input),
+				Status:    status,
+				Output:    payload.Output,
+				IsError:   isError,
+			},
+		}, 0
+	case "diff":
+		var payload codexEventDiffPayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+		}
+		text := codexDiffText(payload)
+		// Rendered assistant text, but not the live-streamed native message:
+		// leave MessageKey empty so it cannot override that message identity.
+		return &SynthItem{
+			Kind: SynthAssistantText, TS: lastTS, Ordinal: ordinal,
+			Blocks: compactBlocks(textBlock(text)),
+		}, 0
+	case "image":
+		var payload codexEventImagePayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+		}
+		block, assets := codexImageBlock(payload)
+		// Rendered assistant text, but not the live-streamed native message:
+		// leave MessageKey empty so it cannot override that message identity.
+		return &SynthItem{
+			Kind: SynthAssistantText, TS: lastTS, Ordinal: ordinal,
+			Blocks: block, LocalAssets: assets,
+		}, 0
+	case "status":
+		// Codex "status" items (e.g. context compaction) have no conversation
+		// text to render; keep them as ignorable native records.
+		return codexUnknownSynthItem(item, item.Kind, lastTS), 0
+	default:
+		// A parsed kind this converter does not model yet: keep an ignorable
+		// native record instead of dropping it silently.
+		nativeType := item.Kind
+		if nativeType == "raw" {
+			var payload codexEventRawPayload
+			if json.Unmarshal(item.PayloadJSON, &payload) == nil && strings.TrimSpace(payload.Type) != "" {
+				nativeType = strings.TrimSpace(payload.Type)
+			}
+		}
+		return codexUnknownSynthItem(item, nativeType, lastTS), 0
+	}
+}
+
+// codexUnknownSynthItem builds an ignorable unknown_native record.
+func codexUnknownSynthItem(item ParsedItem, nativeType string, ts int64) *SynthItem {
+	if strings.TrimSpace(nativeType) == "" {
+		nativeType = "unknown"
+	}
+	return &SynthItem{
+		Kind: SynthUnknown, TS: ts, Ordinal: stableOrdinal(int64(item.Ordinal)),
+		NativeType: nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
+	}
+}
+
+// codexEventBlocks maps parsed message blocks to wire blocks and records local
+// image paths for upload. Output block indexes account for dropped empty text.
+func codexEventBlocks(blocks []codexEventPayloadBlock) ([]*waystationv2.ContentBlock, map[int]string) {
+	out := make([]*waystationv2.ContentBlock, 0, len(blocks))
+	assets := map[int]string{}
+	for _, block := range blocks {
+		switch strings.ToLower(strings.TrimSpace(block.Type)) {
+		case "text", "markdown":
+			if strings.TrimSpace(block.Text) == "" {
+				continue
+			}
+			out = append(out, textBlock(block.Text))
+		case "image", "input_image", "local_image":
+			name := strings.TrimSpace(block.Name)
+			if name == "" {
+				name = "image"
+			}
+			ref := &waystationv2.AssetRef{Name: name, Mime: strings.TrimSpace(block.Mime)}
+			out = append(out, imageBlock(ref, name))
+			if path := strings.TrimSpace(block.Path); path != "" {
+				assets[len(out)-1] = path
+			}
+		}
+	}
+	if len(assets) == 0 {
+		assets = nil
+	}
+	return out, assets
+}
+
+// codexImageBlock renders a standalone generated image item as assistant text
+// with a placeholder plus the local image asset.
+func codexImageBlock(payload codexEventImagePayload) ([]*waystationv2.ContentBlock, map[int]string) {
+	name := strings.TrimSpace(payload.Name)
+	if name == "" {
+		name = "image"
+	}
+	path := strings.TrimSpace(payload.Path)
+	blocks := []*waystationv2.ContentBlock{textBlock("[image: " + name + "]")}
+	assets := map[int]string{}
+	blocks = append(blocks, imageBlock(&waystationv2.AssetRef{Name: name}, name))
+	if path != "" {
+		assets[1] = path
+	}
+	if len(assets) == 0 {
+		assets = nil
+	}
+	return compactBlocks(blocks...), assets
+}
+
+// codexEventTime parses a payload createdAt (RFC3339Nano) into epoch ms,
+// falling back to the previous item time so a zero timestamp never reaches the
+// protocol.
+func codexEventTime(createdAt string, fallback int64) int64 {
+	value := strings.TrimSpace(createdAt)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || parsed.UnixMilli() <= 0 {
+		return fallback
+	}
+	return parsed.UnixMilli()
+}
+
+// codexToolStatus normalizes Codex tool status words and derives the error flag
+// from the native status and process exit code.
+func codexToolStatus(status string, isError bool, exitCode *int) (string, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(status))
+	switch normalized {
+	case "completed", "succeeded", "success":
+		normalized = "succeeded"
+	case "failed", "error", "errored":
+		normalized = "failed"
+	case "in_progress", "running", "pending":
+		normalized = "running"
+	case "declined", "cancelled", "canceled", "aborted":
+		normalized = "cancelled"
+	}
+	failed := isError || normalized == "failed" || (exitCode != nil && *exitCode != 0)
+	if failed {
+		normalized = "failed"
+	}
+	return normalized, failed
+}
+
+// codexToolArguments renders the native tool input as the JSON string the
+// protocol requires for arguments_json.
+func codexToolArguments(input json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(input))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if json.Unmarshal(input, &text) == nil {
+			return text
+		}
+	}
+	return trimmed
+}
+
+// codexDiffText renders a FileChange item as a readable diff block. It supports
+// the native change list shape and falls back to the raw changes payload when
+// only that is available.
+func codexDiffText(payload codexEventDiffPayload) string {
+	parts := make([]string, 0, 4)
+	var changes []codexEventDiffChange
+	if len(payload.Changes) > 0 && json.Unmarshal(payload.Changes, &changes) == nil {
+		for _, change := range changes {
+			path := strings.TrimSpace(change.Path)
+			kind := codexDiffChangeKind(change.Kind)
+			diff := strings.TrimSpace(change.Diff)
+			header := path
+			if kind != "" {
+				if header != "" {
+					header += " (" + kind + ")"
+				} else {
+					header = kind
+				}
+			}
+			switch {
+			case header != "" && diff != "":
+				parts = append(parts, header+"\n"+diff)
+			case header != "":
+				parts = append(parts, header)
+			case diff != "":
+				parts = append(parts, diff)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		if body := codexChangeBody(payload.Changes); body != "" {
+			parts = append(parts, body)
+		}
+	}
+	if stdout := strings.TrimSpace(payload.Stdout); stdout != "" {
+		parts = append(parts, stdout)
+	}
+	if stderr := strings.TrimSpace(payload.Stderr); stderr != "" {
+		parts = append(parts, stderr)
+	}
+	if len(parts) == 0 {
+		return "[file change: " + firstNonEmpty(strings.TrimSpace(payload.ToolName), "apply_patch") + "]"
+	}
+	return "```diff\n" + strings.Join(parts, "\n\n") + "\n```"
+}
+
+// codexChangeBody renders a changes payload of unknown shape: a plain string is
+// used verbatim, JSON is pretty-printed, anything else is passed through.
+func codexChangeBody(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	var indented bytes.Buffer
+	if json.Indent(&indented, raw, "", "  ") == nil {
+		return indented.String()
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// codexDiffChangeKind extracts the native change kind, which may be a plain
+// string or an object with a type field.
+func codexDiffChangeKind(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	var object struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &object) == nil {
+		return strings.TrimSpace(object.Type)
+	}
+	return ""
+}

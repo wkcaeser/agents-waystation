@@ -1,0 +1,148 @@
+package internal
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// probeDSHBridge feeds the DSH scanner's capability hook. A nil bridge (the
+// default) yields a zero capability set, so headless behavior is unchanged.
+func (r *Runtime) probeDSHBridge(ctx context.Context) dshBridgeCapabilities {
+	if r.dshBridge == nil {
+		return dshBridgeCapabilities{}
+	}
+	return r.dshBridge.Probe(ctx, false)
+}
+
+func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID string, session *ParsedSession, prompt string, descriptors []attachmentDescriptor) (codexRunResult, error) {
+	if session == nil || strings.TrimSpace(session.NativeSessionID) == "" {
+		return codexRunResult{}, &commandError{Code: "session_not_found", Err: errors.New("DSH native session id is missing")}
+	}
+	if strings.TrimSpace(prompt) == "" && len(descriptors) == 0 {
+		return codexRunResult{}, &commandError{Code: "invalid_payload", Err: errors.New("message text is empty")}
+	}
+	if session.Cwd != "" {
+		if err := r.validateWorkspacePath(session.Cwd); err != nil {
+			return codexRunResult{}, &commandError{Code: "invalid_workspace", Err: err}
+		}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	r.mu.Lock()
+	if existing := r.running[session.SessionID]; existing != nil {
+		r.mu.Unlock()
+		return codexRunResult{}, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
+	}
+	run := &activeRun{cancel: cancel}
+	r.running[session.SessionID] = run
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		if r.running[session.SessionID] == run {
+			delete(r.running, session.SessionID)
+		}
+		r.mu.Unlock()
+	}()
+
+	result := codexRunResult{
+		NativeSessionID: session.NativeSessionID, SessionID: session.SessionID,
+		Runtime: "dsh_bridge",
+	}
+	staged, cleanup, err := r.dshBridge.StageAttachments(runCtx, commandID, descriptors)
+	if err != nil {
+		return result, commandErrorFromBridge(err)
+	}
+	if cleanup == nil {
+		cleanup = func() {}
+	}
+	defer cleanup()
+
+	platformID := dshBridgePlatformSessionID(dshBridgeNamespace(r.state.DeviceID), session.NativeSessionID)
+	turn, err := r.dshBridge.StartTurn(runCtx, dshBridgeTurnRequest{
+		PlatformSessionID: platformID,
+		NativeSessionID:   session.NativeSessionID,
+		Content:           prompt,
+		ClientMessageID:   commandID,
+		Cwd:               session.Cwd,
+		Attachments:       staged,
+	})
+	if err != nil {
+		r.mu.Lock()
+		interrupted := run.interrupted
+		r.mu.Unlock()
+		if interrupted {
+			result.Status = "interrupted"
+			return result, nil
+		}
+		return result, dshBridgeCommandError(err)
+	}
+	result.NativeSessionID = turn.NativeSessionID
+	result.Status = "sent"
+	return result, nil
+}
+
+func (r *Runtime) runDSHBridgeCreate(ctx context.Context, commandID, cwd, prompt, model, reasoningEffort, permissionMode string, descriptors []attachmentDescriptor) (codexRunResult, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return codexRunResult{}, &commandError{Code: "invalid_workspace", Err: errors.New("cwd is required")}
+	}
+	if strings.TrimSpace(prompt) == "" && len(descriptors) == 0 {
+		return codexRunResult{}, &commandError{Code: "invalid_payload", Err: errors.New("initial message is required for a new DSH session")}
+	}
+	if strings.TrimSpace(model) != "" || strings.TrimSpace(reasoningEffort) != "" {
+		return codexRunResult{}, &commandError{Code: "unsupported_capability", Err: errors.New("DSH Desktop Bridge does not expose model or reasoning-effort selection")}
+	}
+	if err := validateDSHSelection(permissionMode); err != nil {
+		return codexRunResult{}, err
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return codexRunResult{}, &commandError{Code: "invalid_workspace", Err: err}
+	}
+	if err := r.validateWorkspacePath(abs); err != nil {
+		return codexRunResult{}, &commandError{Code: "invalid_workspace", Err: err}
+	}
+	// The Bridge creates through DSH's Desktop controller. A new session needs an
+	// explicit model and permission preset, so the transport resolves defaults
+	// from the plugin's catalogs and only overrides the permission when
+	// permissionMode is one DSH actually offers.
+
+	platformID := uuid.NewString()
+	staged, cleanup, err := r.dshBridge.StageAttachments(ctx, commandID, descriptors)
+	if err != nil {
+		return codexRunResult{}, commandErrorFromBridge(err)
+	}
+	if cleanup == nil {
+		cleanup = func() {}
+	}
+	defer cleanup()
+
+	nativeNamespace := dshBridgeNamespace(r.state.DeviceID)
+	created, err := r.dshBridge.CreateAndStart(ctx, dshBridgeCreateRequest{
+		PlatformSessionID: platformID,
+		Content:           prompt,
+		ClientMessageID:   commandID,
+		Cwd:               abs,
+		Permission:        permissionMode,
+		Attachments:       staged,
+	})
+	if err != nil {
+		return codexRunResult{}, dshBridgeCommandError(err)
+	}
+	nativeID := strings.TrimSpace(created.NativeSessionID)
+	if nativeID == "" {
+		return codexRunResult{}, &commandError{Code: "session_id_missing", Err: errors.New("DSH did not report a native session id")}
+	}
+	if expected := dshBridgeNativeSessionID(nativeNamespace, platformID); expected != nativeID {
+		// The plugin scopes created sessions by the caller namespace. A
+		// mismatch means another bridge/namespace answered and the native
+		// identity cannot be trusted.
+		return codexRunResult{}, &commandError{Code: "dsh_bridge_protocol_error", Err: errors.New("DSH returned an unexpected native session id")}
+	}
+	sessionID := SessionID(r.state.DeviceID, HarnessID(r.state.DeviceID, "dsh", dshSessionRoot(r.cfg.DSHHome)), nativeID)
+	return codexRunResult{NativeSessionID: nativeID, SessionID: sessionID, Runtime: "dsh_bridge", Status: "created"}, nil
+}

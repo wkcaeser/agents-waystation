@@ -1,0 +1,6 @@
+{"type":"summary","summary":"Unknown events stay visible"}
+{"type":"user","uuid":"u-1","sessionId":"33333333-3333-7333-8333-333333333333","cwd":"/tmp/claude-project","timestamp":"2026-11-08T10:00:00Z","message":{"role":"user","content":"Show me the unknown event"}}
+{"type":"mystery","uuid":"m-1","timestamp":"2026-11-08T10:00:01Z","payload":{"foo":"bar"}}
+{"type":"assistant","uuid":"a-1","parentUuid":"u-1","sessionId":"33333333-3333-7333-8333-333333333333","cwd":"/tmp/claude-project","timestamp":"2026-11-08T10:00:02Z","message":{"role":"assistant","content":[{"type":"mystery_block","foo":"qux"},{"type":"text","text":"Still working after unknown blocks."}]}}
+this is not json
+{"type":"assistant","uuid":"a-2","parentUuid":"a-1","sessionId":"33333333-3333-7333-8333-333333333333","cwd":"/tmp/claude-project","timestamp":"2026-11-08T10:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"Recovered after a malformed line."}]}}

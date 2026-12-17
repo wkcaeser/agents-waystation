@@ -1,0 +1,147 @@
+# Production Docker Compose for Agents Waystation.
+#
+# All host-specific values come from an environment file, for example:
+#   sudo docker compose -f deploy/compose.production.yml \
+#     --profile connector --env-file /etc/waystation/docker.env up -d
+#
+# The webserver listens on 127.0.0.1 by default; put TLS/reverse proxy in front.
+# The optional connector service needs the host agent homes and CLIs mounted at
+# the same absolute paths it reports to the server.
+name: waystation
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-waystation}
+      POSTGRES_USER: ${POSTGRES_USER:-waystation}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-waystation} -d ${POSTGRES_DB:-waystation}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  waystation:
+    image: ${WAYSTATION_IMAGE:-waystation:production}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ${WAYSTATION_ENV_FILE:-../.env}
+    environment:
+      WAYSTATION_ENV: production
+      WAYSTATION_HOST: 0.0.0.0
+      WAYSTATION_PORT: "8080"
+      WAYSTATION_PUBLIC_URL: ${WAYSTATION_PUBLIC_URL:?set WAYSTATION_PUBLIC_URL}
+      WAYSTATION_DB_URL: postgresql://${POSTGRES_USER:-waystation}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-waystation}?sslmode=disable
+      WAYSTATION_REDIS_URL: redis://redis:6379/0
+      WAYSTATION_WEB_DIR: /app/web
+      WAYSTATION_ASSET_DIR: /data/assets
+    ports:
+      - "${WAYSTATION_BIND_ADDR:-127.0.0.1}:${WAYSTATION_HOST_PORT:-18081}:8080"
+    volumes:
+      - waystation-assets:/data/assets
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  connector:
+    image: ${WAYSTATION_CONNECTOR_IMAGE:-waystation-connector:production}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.connector
+    profiles: ["connector"]
+    entrypoint: ["waystation-connector"]
+    command:
+      - run
+      - --server
+      - ${WAYSTATION_CONNECTOR_SERVER:-http://127.0.0.1:18081}
+      - --host-kind
+      - server
+      - --state-dir
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}/.waystation/connector
+      - --codex-home
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}/.codex
+      - --claude-home
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}/.claude
+      - --dsh-home
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}/.dsh
+      - --workspace-root
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}
+      - --workspace-root
+      - ${WAYSTATION_CONNECTOR_TMP:-/tmp}
+      - --acp-config
+      - ${WAYSTATION_ACP_CONFIG:-/etc/waystation/acp.json}
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    user: "${WAYSTATION_CONNECTOR_UID:-1000}:${WAYSTATION_CONNECTOR_GID:-1000}"
+    group_add:
+      - "${WAYSTATION_DOCKER_GID:-988}"
+    environment:
+      HOME: ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}
+      PATH: ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}/.local/node24/bin:${WAYSTATION_NODE_PATH:-/opt/node22/bin}:/usr/local/bin:/usr/bin:/bin
+      WAYSTATION_LOG_LEVEL: ${WAYSTATION_LOG_LEVEL:-info}
+      WAYSTATION_HOST_ROOT: /host
+    env_file:
+      - ${WAYSTATION_CONNECTOR_ENV_FILE:-../connector.env}
+    volumes:
+      - ${WAYSTATION_CONNECTOR_HOME:-/home/waystation}:${WAYSTATION_CONNECTOR_HOME:-/home/waystation}
+      - ${WAYSTATION_CONNECTOR_TMP:-/tmp}:${WAYSTATION_CONNECTOR_TMP:-/tmp}
+      - ${WAYSTATION_NODE_HOME:-/opt/node22}:${WAYSTATION_NODE_HOME:-/opt/node22}:ro
+      - /etc/ssl/certs:/etc/ssl/certs:ro
+      # Writable on purpose: removing a Host from the account asks this
+      # Connector to uninstall itself, which requires `docker rm -f` on its own
+      # container. Set WAYSTATION_CONNECTOR_SELF_UNINSTALL=0 in the connector env
+      # to disable remote uninstall; Docker control is then unused (read-only
+      # monitoring only, but the socket mount is still all-or-nothing).
+      - ${WAYSTATION_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      - ${WAYSTATION_DOCKER_CLI:-/usr/bin/docker}:/usr/local/bin/docker:ro
+      - ${WAYSTATION_HOST_ROOT_MOUNT:-/}:/host:ro
+      - ${WAYSTATION_HOST_PROC:-/proc}:/host/proc:ro
+      - ${WAYSTATION_ACP_CONFIG:-/etc/waystation/acp.json}:${WAYSTATION_ACP_CONFIG:-/etc/waystation/acp.json}:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres-data:
+    name: waystation-prod-postgres
+  redis-data:
+    name: waystation-prod-redis
+  waystation-assets:
+    name: waystation-prod-assets

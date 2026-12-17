@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package waystation.v2;
+
+option go_package = "waystation.dev/protocol/gen/go/waystation/v2;waystationv2";
+
+// Common V2 wire messages shared by the browser sync and the connector sync.
+
+// ErrorFrame is returned for protocol-level failures. Field names stay stable
+// with the HTTP error envelope in docs/api.md.
+message ErrorFrame {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+  string request_id = 4;
+  string details_json = 5;
+}
+
+message PingFrame {
+  int64 client_time_unix_ms = 1;
+}
+
+message PongFrame {
+  string server_time = 1;
+}
+
+// CommandResultFrame reports the lifecycle of one client command. `state` is
+// one of accepted, running, succeeded, failed, expired, result_unknown.
+message CommandResultFrame {
+  string command_id = 1;
+  string state = 2;
+  string error_code = 3;
+  string error_message = 4;
+  string result_json = 5;
+  string client_message_id = 6;
+}
+
+// RuntimeStatusFrame is the authoritative turn state of one session. The
+// server persists the latest frame and expires it when the turn is over or the
+// owning connector disconnects; clients must not derive running state from
+// messages alone.
+message RuntimeStatusFrame {
+  string session_id = 1;
+  string turn_id = 2;
+  // running, waiting_approval, waiting_input, idle, error, interrupted,
+  // unknown.
+  string state = 3;
+  string reason = 4;
+  int64 updated_at_unix_ms = 5;
+  // connector or server.
+  string source = 6;
+}

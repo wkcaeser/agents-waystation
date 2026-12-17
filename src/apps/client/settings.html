@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <title>Agents Waystation 设置</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
+    body { margin: 0; min-height: 100vh; background: #f5f6f8; color: #1d1d1f; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #111214; color: #f2f3f5; }
+      .card { background: #1b1d22 !important; border-color: #2d3038 !important; }
+      .row { border-color: #2d3038 !important; }
+      .switch { background: #3a3e48 !important; }
+      .switch::after { background: #0f1115 !important; }
+      .switch[aria-checked="true"] { background: #3d7bf5 !important; }
+      .switch[aria-checked="true"]::after { background: #fff !important; }
+      .btn-ghost { border-color: #3a3e48 !important; }
+      .hint { color: #9aa0aa !important; }
+    }
+    .card { width: min(520px, calc(100vw - 32px)); box-sizing: border-box; margin: 24px auto; background: #fff; border: 1px solid #e3e5e8; border-radius: 16px; padding: 22px 24px; box-shadow: 0 18px 60px rgba(0,0,0,.10); }
+    h1 { font-size: 19px; margin: 0 0 4px; }
+    .sub { font-size: 12.5px; line-height: 19px; color: #6b7078; margin: 0 0 8px; }
+    .row { display: flex; align-items: flex-start; gap: 14px; padding: 14px 0; border-bottom: 1px solid #eef0f3; }
+    .row:last-of-type { border-bottom: 0; }
+    .row-text { flex: 1 1 auto; min-width: 0; }
+    .row-title { font-size: 14px; font-weight: 600; }
+    .hint { font-size: 12px; line-height: 18px; color: #6b7078; margin-top: 4px; }
+    .switch { position: relative; flex: none; width: 44px; height: 26px; margin-top: 2px; border: 0; border-radius: 999px; background: #cfd3d9; cursor: pointer; transition: background .15s ease; }
+    .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform .15s ease; }
+    .switch[aria-checked="true"] { background: #2f6fed; }
+    .switch[aria-checked="true"]::after { transform: translateX(18px); background: #fff; }
+    .switch:disabled { opacity: .5; cursor: default; }
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; }
+    .status { font-size: 12px; color: #6b7078; min-height: 18px; flex: 1 1 auto; }
+    .status.ok { color: #1f7a3d; }
+    .status.err { color: #c62828; }
+    .btn { height: 36px; padding: 0 16px; border-radius: 10px; border: 0; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn-primary { background: #2f6fed; color: #fff; }
+    .btn-primary:disabled { opacity: .55; cursor: default; }
+    .btn-ghost { background: transparent; color: #2f6fed; border: 1px solid #cfd3d9; }
+    .btn-danger { background: #fdecec; color: #b91c1c; border: 1px solid #f3c9c9; }
+    @media (prefers-color-scheme: dark) { .btn-danger { background: #2a1a1a !important; color: #f87171 !important; border-color: #5a2a2a !important; } }
+    .unsupported { margin-top: 14px; font-size: 12.5px; line-height: 19px; color: #c62828; }
+    .pane { margin-top: 6px; padding-top: 14px; border-top: 1px solid #eef0f3; }
+    @media (prefers-color-scheme: dark) { .pane { border-color: #2d3038 !important; } }
+    .pane h2 { font-size: 14px; margin: 0 0 2px; }
+    .pane-hint { margin-top: 0; }
+    .pane-actions { display: flex; gap: 8px; margin-top: 12px; }
+    .pane .btn { height: 34px; font-size: 12.5px; }
+    .conn-status { margin-top: 10px; font-size: 12px; color: #6b7078; min-height: 17px; }
+    .conn-status.ok { color: #1f7a3d; }
+    .conn-status.err { color: #c62828; }
+    .harness-line { margin-top: 6px; font-size: 12px; line-height: 18px; color: #6b7078; min-height: 17px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>设置</h1>
+    <p class="sub">这些选项只保存在这台电脑上，不会同步到服务器。</p>
+
+    <section id="options">
+      <div class="row">
+        <div class="row-text">
+          <div class="row-title">开机启动</div>
+          <div class="hint">登录 Windows 后自动打开 Agents Waystation（默认关闭）。</div>
+        </div>
+        <button class="switch" id="autoStart" type="button" role="switch" aria-checked="false" aria-label="开机启动"></button>
+      </div>
+
+      <div class="row">
+        <div class="row-text">
+          <div class="row-title">静默启动</div>
+          <div class="hint">开机启动时不弹出窗口，只在托盘运行；仅在开启「开机启动」后生效（默认关闭）。</div>
+        </div>
+        <button class="switch" id="silentStart" type="button" role="switch" aria-checked="false" aria-label="静默启动"></button>
+      </div>
+    </section>
+
+    <section id="connectorPane" class="pane">
+      <h2>本机 Connector</h2>
+      <p class="hint pane-hint">登录后自动运行，最小化到托盘也会继续采集；退出 App 后停止。首次使用会自动向当前账号申请配对。</p>
+      <div class="conn-status" id="connStatus" role="status" aria-live="polite">状态：未登录</div>
+      <div class="harness-line" id="connHarnesses" role="status" aria-live="polite"></div>
+      <div class="pane-actions">
+        <button class="btn btn-primary" id="connReconnect" type="button">重连</button>
+      </div>
+    </section>
+
+    <section id="accountPane" class="pane">
+      <h2>账号</h2>
+      <p class="hint pane-hint">注销会清除本机的登录会话并回到登录页；服务器上的这次会话也会一起失效。下次启动不会再自动登录。</p>
+      <button class="btn btn-danger" id="logoutBtn" type="button">注销账号</button>
+      <div class="conn-status" id="logoutStatus" role="status" aria-live="polite"></div>
+    </section>
+
+    <div class="unsupported" id="unsupported" hidden>当前环境不支持本地设置（只能在桌面 App 中修改）。</div>
+
+    <div class="footer">
+      <span class="status" id="status" role="status" aria-live="polite"></span>
+      <button class="btn btn-ghost" id="close" type="button">关闭</button>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var internals = window.__TAURI_INTERNALS__;
+      var supported = !!(internals && typeof internals.invoke === 'function');
+      var status = document.getElementById('status');
+      var close = document.getElementById('close');
+      var unsupported = document.getElementById('unsupported');
+      var autoStart = document.getElementById('autoStart');
+      var silentStart = document.getElementById('silentStart');
+      var connStatus = document.getElementById('connStatus');
+      var connHarnesses = document.getElementById('connHarnesses');
+      var connReconnect = document.getElementById('connReconnect');
+      var logoutBtn = document.getElementById('logoutBtn');
+      var logoutStatus = document.getElementById('logoutStatus');
+
+      var state = { autoStart: false, silentStart: false };
+      var busy = false;
+      var phase = 'stopped';
+      var harnessLoaded = false;
+
+      function invoke(command, args) {
+        return internals.invoke(command, args);
+      }
+
+      function setStatus(text, kind) {
+        status.textContent = text || '';
+        status.className = 'status' + (kind ? ' ' + kind : '');
+      }
+
+      function paint() {
+        autoStart.setAttribute('aria-checked', state.autoStart ? 'true' : 'false');
+        silentStart.setAttribute('aria-checked', state.silentStart ? 'true' : 'false');
+        autoStart.disabled = busy || !supported;
+        silentStart.disabled = busy || !supported;
+        connReconnect.disabled = !supported || busy || phase === 'running' || phase === 'starting';
+      }
+
+      function apply(settings) {
+        state = { autoStart: !!(settings && settings.autoStart), silentStart: !!(settings && settings.silentStart) };
+        paint();
+      }
+
+      function persist() {
+        if (busy) return;
+        busy = true;
+        paint();
+        setStatus('保存中…');
+        invoke('update_settings', { settings: state })
+          .then(function (saved) {
+            apply(saved || state);
+            setStatus('已保存', 'ok');
+          })
+          .catch(function (error) {
+            setStatus('保存失败：' + (error && error.message ? error.message : error), 'err');
+          })
+          .then(function () {
+            busy = false;
+            paint();
+          });
+      }
+
+      [autoStart, silentStart].forEach(function (button) {
+        button.addEventListener('click', function () {
+          if (busy || !supported) return;
+          if (button === autoStart) state.autoStart = !state.autoStart;
+          else state.silentStart = !state.silentStart;
+          paint();
+          persist();
+        });
+      });
+
+      function harnessLabel(kind) {
+        return ({ codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek DSH', acp: 'ACP' })[kind] || kind;
+      }
+
+      function loadHarnesses() {
+        harnessLoaded = true;
+        invoke('connector_harnesses')
+          .then(function (envelope) {
+            var items = (envelope && Array.isArray(envelope.data)) ? envelope.data : [];
+            var ready = items.filter(function (h) { return h && h.available; }).map(function (h) { return harnessLabel(h.kind); });
+            var idle = items.filter(function (h) { return h && !h.available; }).map(function (h) { return harnessLabel(h.kind); });
+            if (ready.length) {
+              connHarnesses.textContent = '已采集：' + ready.join('、') + (idle.length ? '（未安装：' + idle.join('、') + '）' : '');
+            } else {
+              connHarnesses.textContent = '已启动，但没有检测到可用的 CLI（Codex / Claude Code / DSH）';
+            }
+          })
+          .catch(function () {
+            harnessLoaded = false;
+            connHarnesses.textContent = '';
+          });
+      }
+
+      // Map the Connector's technical errors to short, actionable copy. The raw
+      // message stays available as a tooltip for debugging.
+      function friendlyConnectorError(raw, paired) {
+        var text = raw || '';
+        if (!paired || /not paired/i.test(text)) {
+          return '还没有完成配对：点「重连」会自动向当前账号申请配对';
+        }
+        if (/already running/i.test(text)) {
+          return '已经有 Connector 在运行了，无需重复启动';
+        }
+        if (/no login cookie|unauthorized|401/i.test(text)) {
+          return '没有检测到登录状态，请重新登录后再点「重连」';
+        }
+        if (/pairing code/i.test(text)) {
+          return '申请配对失败，请点「重连」重试';
+        }
+        if (/exited|terminated|stopped|killed|signal|timeout|unavailable|closed/i.test(text)) {
+          return '连接已断开，正在自动重试…（也可以点「重连」立即恢复）';
+        }
+        return '连接异常，请点「重连」重试';
+      }
+
+      function renderConnector(info) {
+        phase = (info && info.status) || 'stopped';
+        var paired = !!(info && info.paired);
+        connStatus.removeAttribute('title');
+        if (phase === 'running') {
+          connStatus.textContent = '状态：运行中' + (info.pid ? '（PID ' + info.pid + '）' : '');
+          connStatus.className = 'conn-status ok';
+          if (!harnessLoaded) loadHarnesses();
+        } else if (phase === 'starting') {
+          connStatus.textContent = '状态：正在连接…';
+          connStatus.className = 'conn-status';
+        } else if (phase === 'error') {
+          var raw = (info && info.error) || '';
+          connStatus.textContent = '状态：' + friendlyConnectorError(raw, paired);
+          connStatus.className = 'conn-status err';
+          if (raw) connStatus.title = raw;
+          harnessLoaded = false;
+          connHarnesses.textContent = '';
+        } else {
+          connStatus.textContent = paired ? '状态：未运行（登录后自动启动）' : '状态：未运行（登录后会自动配对并启动）';
+          connStatus.className = 'conn-status';
+          harnessLoaded = false;
+          connHarnesses.textContent = '';
+        }
+        paint();
+      }
+
+      function pollConnector() {
+        if (!supported) return;
+        Promise.all([invoke('connector_status'), invoke('connector_paired')])
+          .then(function (results) {
+            var info = results[0] || {};
+            info.paired = !!results[1];
+            renderConnector(info);
+          })
+          .catch(function () {});
+      }
+
+      connReconnect.addEventListener('click', function () {
+        if (!supported || busy) return;
+        busy = true;
+        paint();
+        connStatus.textContent = '状态：正在重连…';
+        invoke('connector_reconnect')
+          .catch(function (error) {
+            var raw = (error && error.message) ? error.message : String(error);
+            connStatus.textContent = '状态：' + friendlyConnectorError(raw, false);
+            connStatus.className = 'conn-status err';
+            connStatus.title = raw;
+          })
+          .then(function () {
+            busy = false;
+            pollConnector();
+          });
+      });
+
+      logoutBtn.addEventListener('click', function () {
+        if (!supported) return;
+        if (!window.confirm('注销当前账号？本机会话会被清除，下次启动不再自动登录。')) return;
+        logoutBtn.disabled = true;
+        logoutStatus.textContent = '正在注销…';
+        invoke('logout_account')
+          .then(function () {
+            logoutStatus.textContent = '已注销，正在返回登录页…';
+            setTimeout(function () {
+              invoke('close_settings').catch(function () {});
+            }, 900);
+          })
+          .catch(function (error) {
+            logoutBtn.disabled = false;
+            logoutStatus.textContent = '注销失败：' + (error && error.message ? error.message : error);
+          });
+      });
+
+      close.addEventListener('click', function () {
+        if (!supported) { window.close(); return; }
+        invoke('close_settings').catch(function () { window.close(); });
+      });
+
+      if (!supported) {
+        unsupported.hidden = false;
+        paint();
+        return;
+      }
+
+      invoke('get_settings')
+        .then(apply)
+        .catch(function (error) {
+          setStatus('读取设置失败：' + (error && error.message ? error.message : error), 'err');
+        });
+
+      pollConnector();
+      setInterval(pollConnector, 3000);
+    })();
+  </script>
+</body>
+</html>
