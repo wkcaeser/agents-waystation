@@ -1,4 +1,5 @@
 import type { AwClient } from '../services/aw-client'
+import { AW_AUTH_UNVERIFIED_CODE } from '../services/aw-client'
 
 export function record(scope: string, error: unknown): void {
   const bucket = ((globalThis as Record<string, unknown>).__AW_BOOT_ERRORS__ ??= []) as unknown[]
@@ -17,6 +18,10 @@ export function showFatal(title: string, message: string): void {
 export function isUnauthorized(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false
   const candidate = error as { status?: unknown; code?: unknown; message?: unknown }
+  // The refresh endpoint could not be reached / failed transiently: the
+  // session is unverified, not known-expired. Keep retrying instead of
+  // redirecting to login.
+  if (candidate.code === AW_AUTH_UNVERIFIED_CODE) return false
   return (
     candidate.status === 401 ||
     candidate.code === 401 ||

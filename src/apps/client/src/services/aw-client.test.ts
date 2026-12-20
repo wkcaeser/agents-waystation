@@ -6,8 +6,9 @@
 // durable Host queue verbs and asset upload. The fake below is a miniature AW
 // Server answering real HTTP routes through the client's own request code.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  AW_AUTH_UNVERIFIED_CODE,
   AwAuthError,
   AwRequestError,
   createAwClient,
@@ -227,6 +228,153 @@ describe("identity and list", () => {
     server.routes.set("GET /api/v1/auth/me", () => ({ status: 401, body: { error: { code: "unauthenticated" } } }));
     server.routes.set("POST /api/v1/auth/refresh", () => ({ status: 401, body: {} }));
     await expect(client.me()).rejects.toBeInstanceOf(AwAuthError);
+  });
+});
+
+describe("auth refresh failure classification", () => {
+  it("does not turn a transient refresh 5xx into an auth rejection", async () => {
+    const server = new FakeServer();
+    server.routes.set("GET /api/v1/auth/me", () => ({
+      status: 401,
+      body: { error: { code: "unauthenticated", message: "authentication required" } },
+    }));
+    server.routes.set("POST /api/v1/auth/refresh", () => ({
+      status: 503,
+      body: { error: { code: "internal", message: "refresh temporarily unavailable" } },
+    }));
+    const client = createAwClient({ fetchImpl: server.fetch });
+    const error = await client.me().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(AwRequestError);
+    expect(error).not.toBeInstanceOf(AwAuthError);
+    expect(error).toMatchObject({ code: AW_AUTH_UNVERIFIED_CODE, retryable: true, status: 401 });
+  });
+
+  it("does not turn a network failure on /auth/refresh into an auth rejection", async () => {
+    const server = new FakeServer();
+    server.routes.set("GET /api/v1/auth/me", () => ({
+      status: 401,
+      body: { error: { code: "unauthenticated", message: "authentication required" } },
+    }));
+    const fetchImpl: typeof fetch = (input, init) => {
+      if (String(input).includes("/api/v1/auth/refresh")) {
+        return Promise.reject(new TypeError("network is down"));
+      }
+      return server.fetch(input, init);
+    };
+    const client = createAwClient({ fetchImpl });
+    const error = await client.me().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(AwRequestError);
+    expect(error).not.toBeInstanceOf(AwAuthError);
+    expect(error).toMatchObject({ code: AW_AUTH_UNVERIFIED_CODE, retryable: true });
+  });
+
+  it("still reports a confirmed 401 refresh rejection as AwAuthError", async () => {
+    const server = new FakeServer();
+    server.routes.set("GET /api/v1/auth/me", () => ({
+      status: 401,
+      body: { error: { code: "unauthenticated", message: "authentication required" } },
+    }));
+    server.routes.set("POST /api/v1/auth/refresh", () => ({
+      status: 401,
+      body: { error: { code: "invalid_refresh_token", message: "refresh token is invalid or expired" } },
+    }));
+    const client = createAwClient({ fetchImpl: server.fetch });
+    await expect(client.me()).rejects.toBeInstanceOf(AwAuthError);
+  });
+
+  it("reuses one transient refresh failure across ensureAuth and me", async () => {
+    const server = new FakeServer();
+    server.routes.set("GET /api/v1/auth/me", () => ({
+      status: 401,
+      body: { error: { code: "unauthenticated", message: "authentication required" } },
+    }));
+    server.routes.set("POST /api/v1/auth/refresh", () => ({
+      status: 503,
+      body: { error: { code: "internal", message: "refresh temporarily unavailable" } },
+    }));
+    const client = createAwClient({ fetchImpl: server.fetch });
+    await client.ensureAuth?.();
+    const error = await client.me().catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: AW_AUTH_UNVERIFIED_CODE, retryable: true });
+    expect(server.requests.filter((request) => request.path === "/api/v1/auth/refresh")).toHaveLength(1);
+  });
+
+  it("reuses one confirmed refresh rejection across ensureAuth and me", async () => {
+    const server = new FakeServer();
+    server.routes.set("GET /api/v1/auth/me", () => ({
+      status: 401,
+      body: { error: { code: "unauthenticated", message: "authentication required" } },
+    }));
+    server.routes.set("POST /api/v1/auth/refresh", () => ({
+      status: 401,
+      body: { error: { code: "invalid_refresh_token", message: "refresh token is invalid or expired" } },
+    }));
+    const client = createAwClient({ fetchImpl: server.fetch });
+    await client.ensureAuth?.();
+    await expect(client.me()).rejects.toBeInstanceOf(AwAuthError);
+    expect(server.requests.filter((request) => request.path === "/api/v1/auth/refresh")).toHaveLength(1);
+  });
+
+  it("times out a hung auth probe instead of pinning ensureAuth forever", async () => {
+    vi.useFakeTimers();
+    try {
+      let aborted = false;
+      const fetchImpl: typeof fetch = (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal === undefined || signal === null) return; // hangs forever without our timeout
+          if (signal.aborted) {
+            aborted = true;
+            reject(new Error("aborted"));
+            return;
+          }
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("aborted"));
+          });
+        });
+      const client = createAwClient({ fetchImpl });
+      const pending = client.ensureAuth?.();
+      await vi.advanceTimersByTimeAsync(8_000);
+      await expect(pending).resolves.toBeUndefined();
+      expect(aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out a hung refresh and reports the session as unverified", async () => {
+    vi.useFakeTimers();
+    try {
+      let refreshAborted = false;
+      const fetchImpl: typeof fetch = (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/me")) {
+          return Promise.resolve(new Response(JSON.stringify({ error: { code: "unauthenticated" } }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          }));
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal === undefined || signal === null) return;
+          const onAbort = (): void => {
+            refreshAborted = true;
+            reject(new Error("aborted"));
+          };
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        });
+      };
+      const client = createAwClient({ fetchImpl });
+      const pending = client.me().catch((caught: unknown) => caught);
+      await vi.advanceTimersByTimeAsync(8_000);
+      const error = await pending;
+      expect(refreshAborted).toBe(true);
+      expect(error).toMatchObject({ code: AW_AUTH_UNVERIFIED_CODE, retryable: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

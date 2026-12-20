@@ -82,7 +82,8 @@ export function registerSlotWhenReady(
   const slots = ctx.slots
   let disposed = false
   let closed = false
-  let reported = false
+  let reportedMissing = false
+  let reportedRegistrationFailure = false
   let registered = false
   let attempts = 0
   let registrationDispose: (() => void) | undefined
@@ -125,8 +126,8 @@ export function registerSlotWhenReady(
   }
 
   const reportMissing = (): void => {
-    if (registered || closed || reported) return
-    reported = true
+    if (registered || closed || reportedMissing) return
+    reportedMissing = true
     onError?.(lifecycle.scope, slotMissingError(name, timeoutMs, lastError))
   }
 
@@ -208,8 +209,8 @@ export function registerSlotWhenReady(
         // watchdog, and stop scheduling further work.
         closed = true
         clearTimers()
-        if (!reported) {
-          reported = true
+        if (!reportedRegistrationFailure) {
+          reportedRegistrationFailure = true
           onError?.(lifecycle.scope, new Error(`slot "${name}" registration failed: ${String(lastError)}`))
         }
         return () => {}

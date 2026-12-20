@@ -206,6 +206,46 @@ describe('registerSlotWhenReady: inject path', () => {
     expect(clock.pending()).toBe(0)
   })
 
+  it('records a late registration failure after the slow-boot timeout report', () => {
+    const clock = fakeClock()
+    const onError = vi.fn()
+    let factory: (() => () => void) | undefined
+    const inject = vi.fn((_name: string, callback: () => () => void) => {
+      factory = callback
+      return () => {}
+    })
+    const { slots } = fakeSlots({
+      inject,
+      register: vi.fn(() => {
+        throw new Error('single slot "late" already has a registration')
+      }),
+    })
+    const handle = registerSlotWhenReady(
+      { slots },
+      { name: 'late' },
+      () => null,
+      {
+        scope: 'slots/late',
+        timeoutMs: 500,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        onError,
+      },
+    )
+    clock.advance(500)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(String((onError.mock.calls[0] as [string, Error])[1].message)).toContain('late')
+
+    factory?.()
+    expect(onError).toHaveBeenCalledTimes(2)
+    expect(String((onError.mock.calls[1] as [string, Error])[1].message)).toContain('registration failed')
+    expect(String((onError.mock.calls[1] as [string, Error])[1].message)).toContain('already has a registration')
+    expect(handle.isClosed()).toBe(true)
+    expect(clock.pending()).toBe(0)
+    handle.dispose()
+  })
+
   it('falls back to bounded retry when slots.inject itself throws', () => {
     const clock = fakeClock()
     const onError = vi.fn()

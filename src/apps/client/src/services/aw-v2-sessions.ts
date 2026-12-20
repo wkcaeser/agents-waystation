@@ -1953,8 +1953,6 @@ class AwV2Sessions implements AwSessionsService {
   private rows: AwSessionRow[] = [];
   private readonly searchCache = new Map<string, { expiresAt: number; value: AwSessionSearchValue }>();
   private disposed = false;
-  /** When the page went hidden; used to decide whether a suspended socket must be replaced. */
-  private hiddenAt: number | null = null;
 
   constructor(client: AwClient, options: AwV2SessionsOptions = {}) {
     this.client = client;
@@ -1996,27 +1994,19 @@ class AwV2Sessions implements AwSessionsService {
   }
 
   /**
-   * A backgrounded browser tab can be suspended with the WebSocket left
-   * half-open and a reconnect timer delayed by throttling. On resume, force a
-   * fresh connection after a longer hide and always refresh the REST catalog so
-   * sessions created elsewhere appear without a manual reload.
+   * Refresh the REST catalog when the page resumes or comes back online so
+   * sessions created elsewhere appear without a manual reload. Socket wake /
+   * reconnect policy has a single owner in `aw-services.client.ts`
+   * (`resume-policy`); this layer must not call `v2.wake` itself.
    */
   private installResumeHooks(): () => void {
     if (typeof document === "undefined" || typeof window === "undefined") return () => undefined;
     const onVisibility = (): void => {
-      if (document.visibilityState === "hidden") {
-        this.hiddenAt = Date.now();
-        return;
-      }
-      const hiddenMs = this.hiddenAt === null ? 0 : Date.now() - this.hiddenAt;
-      this.hiddenAt = null;
-      this.v2.wake(hiddenMs > 5_000);
+      if (document.visibilityState !== "visible") return;
       void this.refresh();
     };
     const onActive = (event: Event): void => {
       if (event.type === "pageshow" && !(event as PageTransitionEvent).persisted) return;
-      this.hiddenAt = null;
-      this.v2.wake(true);
       void this.refresh();
     };
     document.addEventListener("visibilitychange", onVisibility);

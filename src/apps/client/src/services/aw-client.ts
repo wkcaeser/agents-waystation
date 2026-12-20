@@ -21,6 +21,32 @@
 
 import { t } from "../i18n";
 
+/** Deadline for the lightweight auth probe/refresh used around socket opens. */
+export const AUTH_REQUEST_TIMEOUT_MS = 8_000;
+/**
+ * Error code for "the session could not be verified because the refresh
+ * endpoint failed transiently (network/timeout/5xx/429)". Callers must treat
+ * this as retryable, never as a logout.
+ */
+export const AW_AUTH_UNVERIFIED_CODE = "auth_unverified";
+/** Reuse a just-finished refresh outcome so one 401 cycle performs one POST. */
+export const REFRESH_OUTCOME_REUSE_MS = 1_000;
+
+type AwRefreshOutcome = "refreshed" | "rejected" | "failed";
+
+function authTimeoutSignal(): { signal: AbortSignal | undefined; clear: () => void } {
+  if (typeof AbortController === "undefined") return { signal: undefined, clear: () => {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {
+      // Aborting an already-settled request is harmless.
+    }
+  }, AUTH_REQUEST_TIMEOUT_MS);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 export interface AwSessionRow {
   id: string;
   nativeId?: string;
@@ -308,7 +334,7 @@ export interface AwHost {
 }
 
 export interface AwClient {
-  me(): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }>;
+  me(options?: { signal?: AbortSignal }): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }>;
   /** Re-send the one-time email verification link. Absent on older servers. */
   resendEmailVerification?(): Promise<{ expiresIn: number; resendAfterSeconds: number }>;
   setLocale?(locale: "zh" | "en"): Promise<{ locale: "zh" | "en" }>;
@@ -589,7 +615,8 @@ class AwClientImpl implements AwClient {
   private listCacheRows: AwSessionRow[] = [];
   private deviceIdCache: string | null = null;
   private currentUserId: string | null = null;
-  private refreshPromise: Promise<boolean> | null = null;
+  private refreshPromise: Promise<AwRefreshOutcome> | null = null;
+  private lastRefreshOutcome: { outcome: AwRefreshOutcome; at: number } | null = null;
   private lastAuthRefreshAt = 0;
 
   constructor(opts: AwClientOptions = {}) {
@@ -604,8 +631,11 @@ class AwClientImpl implements AwClient {
   }
   /* ---------------- identity & device ---------------- */
 
-  async me(): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }> {
-    const body = await this.http<{ user?: { id?: unknown; email?: unknown; displayName?: unknown; locale?: unknown; emailVerified?: unknown } }>("/api/v1/auth/me");
+  async me(options: { signal?: AbortSignal } = {}): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }> {
+    const body = await this.http<{ user?: { id?: unknown; email?: unknown; displayName?: unknown; locale?: unknown; emailVerified?: unknown } }>(
+      "/api/v1/auth/me",
+      options.signal !== undefined ? { signal: options.signal } : {},
+    );
     const user = asRecord(body.user) ?? {};
     const id = asString(user.id);
     if (!id) throw new AwRequestError(t("账户信息无效。", "Invalid account response."), "invalid_response", 200, false, body);
@@ -1110,11 +1140,13 @@ class AwClientImpl implements AwClient {
     // clear a valid ws_session when the refresh cookie is absent (old installs,
     // manual cookie tests, or a rotated-out cookie), turning a healthy session
     // into a logout.
+    const timeout = authTimeoutSignal();
     try {
       const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/me`, {
         method: "GET",
         credentials: "include",
         cache: "no-store",
+        ...(timeout.signal !== undefined ? { signal: timeout.signal } : {}),
       });
       if (response.ok) {
         this.lastAuthRefreshAt = Date.now();
@@ -1122,29 +1154,54 @@ class AwClientImpl implements AwClient {
       }
       if (response.status === 401) await this.refreshAccess();
     } catch {
-      // Network failure: let the real request/socket retry; do not clear auth.
+      // Network failure/timeout: let the real request/socket retry; do not clear auth.
+    } finally {
+      timeout.clear();
     }
   }
 
-  private async refreshAccess(): Promise<boolean> {
+  private refreshAccess(): Promise<AwRefreshOutcome> {
     if (this.refreshPromise !== null) return this.refreshPromise;
-    const pending = (async (): Promise<boolean> => {
-      try {
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
-          method: "POST",
-          credentials: "include",
-        });
-        if (response.ok) this.lastAuthRefreshAt = Date.now();
-        return response.ok;
-      } catch {
-        return false;
-      }
-    })();
+    const recent = this.lastRefreshOutcome;
+    if (recent !== null && Date.now() - recent.at < REFRESH_OUTCOME_REUSE_MS) {
+      return Promise.resolve(recent.outcome);
+    }
+    const pending = this.runRefresh();
     this.refreshPromise = pending;
-    try {
-      return await pending;
-    } finally {
+    const clear = (): void => {
       if (this.refreshPromise === pending) this.refreshPromise = null;
+    };
+    void pending.then(clear, clear);
+    return pending;
+  }
+
+  /**
+   * Rotate the refresh cookie. Only an explicit 401/403 from the refresh
+   * endpoint (including a missing refresh credential) is an auth rejection;
+   * network/timeout/5xx/429 failures are transient and must not be turned into
+   * a logout by the caller.
+   */
+  private async runRefresh(): Promise<AwRefreshOutcome> {
+    const timeout = authTimeoutSignal();
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        ...(timeout.signal !== undefined ? { signal: timeout.signal } : {}),
+      });
+      if (response.ok) {
+        this.lastAuthRefreshAt = Date.now();
+        this.lastRefreshOutcome = { outcome: "refreshed", at: Date.now() };
+        return "refreshed";
+      }
+      const outcome: AwRefreshOutcome = response.status === 401 || response.status === 403 ? "rejected" : "failed";
+      this.lastRefreshOutcome = { outcome, at: Date.now() };
+      return outcome;
+    } catch {
+      this.lastRefreshOutcome = { outcome: "failed", at: Date.now() };
+      return "failed";
+    } finally {
+      timeout.clear();
     }
   }
 
@@ -1182,13 +1239,27 @@ class AwClientImpl implements AwClient {
     // Access tokens are short-lived. A 401 while the 30-day refresh cookie is
     // still valid should rotate it once and retry the same request instead of
     // surfacing a transient auth error for every upload/poll.
-    if (response.status === 401 && await this.refreshAccess()) {
-      if (callerSignal?.aborted === true) throw aborted();
-      try {
-        response = await send();
-      } catch (error) {
-        throw networkFailure(error);
+    if (response.status === 401) {
+      const refresh = await this.refreshAccess();
+      if (refresh === "refreshed") {
+        if (callerSignal?.aborted === true) throw aborted();
+        try {
+          response = await send();
+        } catch (error) {
+          throw networkFailure(error);
+        }
+      } else if (refresh === "failed") {
+        // We could not verify the session (refresh endpoint unreachable or
+        // failing). Do not turn that into an AwAuthError/logout; callers can
+        // retry or the realtime recovery can back off.
+        throw new AwRequestError(
+          t("无法确认登录状态，请稍后重试。", "Could not verify your session. Please try again."),
+          AW_AUTH_UNVERIFIED_CODE,
+          response.status,
+          true,
+        );
       }
+      // refresh === "rejected": fall through and surface AwAuthError below.
     }
     const text = typeof response.text === "function" ? await response.text().catch(() => "") : "";
     const parsed = text ? parseJson(text) : undefined;

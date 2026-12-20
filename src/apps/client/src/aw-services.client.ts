@@ -43,6 +43,12 @@ import { createQuestionSheetStore, mountQuestionSheet } from './aw-services/ques
 import type { AwQuestionNoticeView } from './aw-services/question-types'
 import { createRemoteAccess } from './aw-services/remote-access'
 import { createAgentScope, createRemote } from './aw-services/remote'
+import {
+  initialHiddenAt,
+  planOnlineResume,
+  planPageShowResume,
+  planVisibilityResume,
+} from './aw-services/resume-policy'
 import { rememberHostName, createRowBadges } from './aw-services/row-badges'
 import { startRouteSync } from './aw-services/routing'
 import type { RouteWorkspaceLike } from './aw-services/routing'
@@ -159,15 +165,48 @@ async function apply(ctx: PluginContext): Promise<void> {
       // open): the account badge must reflect the real connection state, and live
       // runtime/notice updates can arrive while the sidebar/home screen is shown.
       if (signedIn) void v2Client.connect().catch((error: unknown) => record('v2/connect', error))
-      const onResume = (): void => {
-        if (typeof document !== "undefined" && document.visibilityState !== "visible") return
+      // Resume/visibility handling: a healthy socket is left alone on short
+      // background spells; only an offline socket or a long hidden period
+      // (possible half-open socket) triggers a wake, and only bfcache page
+      // restores force-replace the connection. The recovery timer owns the
+      // reconnect while an auth-recovery backoff is pending.
+      let hiddenAt: number | null = initialHiddenAt(
+        typeof document === "undefined" ? undefined : document.visibilityState,
+      )
+      const resumeAfterAuth = (force: boolean, requireVisible = true): void => {
         void (async () => {
           await client.ensureAuth?.().catch(() => undefined)
-          v2Client.transport.wake(true)
+          if (requireVisible && typeof document !== "undefined" && document.visibilityState !== "visible") return
+          v2Client.wake(force)
         })()
       }
-      window.addEventListener("pageshow", onResume)
-      document.addEventListener("visibilitychange", onResume)
+      const onVisibilityChange = (): void => {
+        if (typeof document === "undefined") return
+        if (document.visibilityState === "hidden") {
+          hiddenAt = Date.now()
+          return
+        }
+        if (document.visibilityState !== "visible") return
+        const hiddenForMs = hiddenAt === null ? 0 : Date.now() - hiddenAt
+        hiddenAt = null
+        const action = planVisibilityResume({ hiddenForMs, online: v2Client.isOnline() })
+        if (action === "none") return
+        resumeAfterAuth(action === "force-wake")
+      }
+      const onPageShow = (event: PageTransitionEvent): void => {
+        const action = planPageShowResume(event.persisted === true)
+        if (action === "none") return
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return
+        resumeAfterAuth(action === "force-wake")
+      }
+      const onOnline = (): void => {
+        const action = planOnlineResume(v2Client.isOnline())
+        if (action === "none") return
+        resumeAfterAuth(action === "force-wake", false)
+      }
+      window.addEventListener("pageshow", onPageShow)
+      window.addEventListener("online", onOnline)
+      document.addEventListener("visibilitychange", onVisibilityChange)
     } catch (error) {
       record('createAwSessions', error)
       sessionsService = createEmptySessions()

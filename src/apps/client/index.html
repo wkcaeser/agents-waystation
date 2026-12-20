@@ -571,24 +571,59 @@
           }).observe(titleElement, { childList: true, characterData: true, subtree: true })
         }
 
-        function loadClassic(src) {
+        const BOOT_SCRIPT_TIMEOUT_MS = 20_000
+        const BOOT_AUTH_TIMEOUT_MS = 15_000
+        function loadScriptWithTimeout(src, isModule) {
           return new Promise((resolve, reject) => {
             const script = document.createElement('script')
+            if (isModule) script.type = 'module'
             script.src = src
-            script.onload = () => resolve()
-            script.onerror = () => reject(new Error('failed to load ' + src))
-            document.head.appendChild(script)
+            let settled = false
+            const timer = setTimeout(() => {
+              if (settled) return
+              settled = true
+              script.onload = null
+              script.onerror = null
+              try { script.remove() } catch (_error) {}
+              reject(new Error('timed out loading ' + src))
+            }, BOOT_SCRIPT_TIMEOUT_MS)
+            script.onload = () => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              resolve()
+            }
+            script.onerror = () => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              reject(new Error('failed to load ' + src))
+            }
+            if (isModule) document.body.appendChild(script)
+            else document.head.appendChild(script)
           })
         }
-        function loadModule(src) {
-          return new Promise((resolve, reject) => {
-            const script = document.createElement('script')
-            script.type = 'module'
-            script.src = src
-            script.onload = () => resolve()
-            script.onerror = () => reject(new Error('failed to load ' + src))
-            document.body.appendChild(script)
+        function loadClassic(src) { return loadScriptWithTimeout(src, false) }
+        function loadModule(src) { return loadScriptWithTimeout(src, true) }
+        // Time-box the boot auth probe so a half-open mobile connection shows
+        // the fatal/retry panel instead of an indefinite blank page.
+        async function fetchWithBootTimeout(path, init, timeoutMs) {
+          const controller = typeof AbortController === 'function' ? new AbortController() : null
+          let abortTimer = 0
+          const timeout = new Promise((_resolve, reject) => {
+            abortTimer = setTimeout(() => {
+              try { if (controller !== null) controller.abort() } catch (_error) {}
+              reject(new Error('登录状态检查超时（' + timeoutMs + 'ms）'))
+            }, timeoutMs)
           })
+          try {
+            return await Promise.race([
+              fetch(path, controller !== null ? { ...init, signal: controller.signal } : init),
+              timeout,
+            ])
+          } finally {
+            clearTimeout(abortTimer)
+          }
         }
         async function boot() {
           await loadClassic('plugins/@deepseek-ai/dsh-client-modules/client.js')
@@ -612,11 +647,15 @@
           const next = location.pathname + location.search
           let response
           try {
-            response = await fetch('/api/v1/auth/me', {
-              credentials: 'include',
-              headers: { Accept: 'application/json' },
-              cache: 'no-store',
-            })
+            response = await fetchWithBootTimeout(
+              '/api/v1/auth/me',
+              {
+                credentials: 'include',
+                headers: { Accept: 'application/json' },
+                cache: 'no-store',
+              },
+              BOOT_AUTH_TIMEOUT_MS,
+            )
           } catch (error) {
             showFatal('无法连接 Waystation 服务端', '登录状态检查请求失败：' + String(error))
             return

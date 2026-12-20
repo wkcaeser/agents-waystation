@@ -337,4 +337,35 @@ describe("WaystationV2Socket", () => {
     } as never);
     expect(ws.cases()).toEqual(["auth", "fetch", "ack", "command"]);
   });
+
+  it("closes a connecting socket on connect timeout and schedules a reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const socket = newSocket({ reconnectMinMs: 5, reconnectMaxMs: 5 });
+      const pending = socket.connect();
+      const timedOut = expect(pending).rejects.toThrow(/connect timeout/);
+      const first = FakeWebSocket.instances[0]!;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await timedOut;
+      expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+      expect(socket.isOpen()).toBe(false);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      FakeWebSocket.instances[1]!.accept();
+      expect(socket.isOpen()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares one connect promise across concurrent connect calls", async () => {
+    const socket = newSocket();
+    const first = socket.connect();
+    const second = socket.connect();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    FakeWebSocket.instances[0]!.accept();
+    await Promise.all([first, second]);
+    expect(socket.isOpen()).toBe(true);
+  });
 });

@@ -5,7 +5,7 @@
 // real controller registry, command correlation, fold, dsh-mapping and the DSH
 // face logic all run without a browser or a network.
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { create } from "@bufbuild/protobuf";
 import {
   AssetRefSchema,
@@ -2612,6 +2612,57 @@ describe("v2 service localization", () => {
       if (!chinese.ok) expect(chinese.error.message).toBe("消息内容为空。");
     } finally {
       setAwLocale(previous);
+    }
+  });
+});
+
+describe("v2 resume hooks", () => {
+  it("only refreshes the catalog on resume and leaves socket wake to the single resume policy", async () => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    const add = (type: string, fn: (...args: unknown[]) => void): void => {
+      let set = listeners.get(type);
+      if (set === undefined) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    };
+    const remove = (type: string, fn: (...args: unknown[]) => void): void => {
+      listeners.get(type)?.delete(fn);
+    };
+    const emit = (type: string, event?: unknown): void => {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+    };
+    const fakeDocument = { visibilityState: "hidden", addEventListener: add, removeEventListener: remove };
+    const fakeWindow = { addEventListener: add, removeEventListener: remove };
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("window", fakeWindow);
+    try {
+      const context = setup();
+      const wake = vi.spyOn(context.v2, "wake");
+      const refresh = vi.spyOn(context.sessions, "refresh");
+      const baseline = refresh.mock.calls.length;
+
+      emit("visibilitychange");
+      expect(refresh).toHaveBeenCalledTimes(baseline);
+
+      fakeDocument.visibilityState = "visible";
+      emit("visibilitychange");
+      emit("pageshow", { type: "pageshow", persisted: false });
+      expect(refresh).toHaveBeenCalledTimes(baseline + 1);
+
+      emit("pageshow", { type: "pageshow", persisted: true });
+      emit("online", { type: "online" });
+      expect(refresh).toHaveBeenCalledTimes(baseline + 3);
+      expect(wake).not.toHaveBeenCalled();
+      await Promise.resolve();
+
+      context.sessions.dispose();
+      expect(listeners.get("visibilitychange")?.size ?? 0).toBe(0);
+      expect(listeners.get("pageshow")?.size ?? 0).toBe(0);
+      expect(listeners.get("online")?.size ?? 0).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

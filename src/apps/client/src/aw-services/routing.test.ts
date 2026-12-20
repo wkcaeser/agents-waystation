@@ -72,10 +72,10 @@ function fakeBrowser(initialUrl: string) {
       apply(entries[index]!)
     },
   }
-  const listeners = new Map<string, Set<() => void>>()
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
   const window = {
     history,
-    addEventListener(type: string, listener: () => void) {
+    addEventListener(type: string, listener: (...args: unknown[]) => void) {
       let set = listeners.get(type)
       if (set === undefined) {
         set = new Set()
@@ -83,11 +83,11 @@ function fakeBrowser(initialUrl: string) {
       }
       set.add(listener)
     },
-    removeEventListener(type: string, listener: () => void) {
+    removeEventListener(type: string, listener: (...args: unknown[]) => void) {
       listeners.get(type)?.delete(listener)
     },
-    dispatch(type: string) {
-      for (const listener of [...(listeners.get(type) ?? [])]) listener()
+    dispatch(type: string, event?: unknown) {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener(event)
     },
   }
   return {
@@ -105,6 +105,32 @@ function fakeBrowser(initialUrl: string) {
     },
   }
 }
+
+function intentTarget(marks: { sidebar?: boolean; control?: boolean; input?: boolean } = {}) {
+  const target = {
+    tagName: marks.input === true ? 'INPUT' : 'DIV',
+    closest(selector: string) {
+      if (selector.includes('sidebar') || selector.includes('aside')) return marks.sidebar === true ? target : null
+      if (selector.includes('contenteditable')) return null
+      if (
+        selector.includes('data-row-key') ||
+        selector.includes('treeitem') ||
+        selector.includes('button') ||
+        selector.includes('option') ||
+        selector.includes('a[href]')
+      ) {
+        return marks.control === true ? target : null
+      }
+      return null
+    },
+  }
+  return target
+}
+
+const selectionIntentTarget = intentTarget({ sidebar: true, control: true })
+const composerIntentTarget = intentTarget()
+const mainPaneIntentTarget = intentTarget({ control: true })
+const sidebarSearchInputTarget = intentTarget({ sidebar: true, input: true })
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -308,6 +334,7 @@ describe('startRouteSync: stock selection ↔ URL', () => {
     })
     await flush()
     // The canonical fetch is still pending; the user picks another session.
+    browser.window.dispatch('pointerdown', { target: selectionIntentTarget })
     selection.set('other')
     expect(browser.location.pathname).toBe('/s/other')
     expect(getActiveSession()).toBe('other')
@@ -318,6 +345,172 @@ describe('startRouteSync: stock selection ↔ URL', () => {
     expect(workspace.openSession).not.toHaveBeenCalled()
     expect(browser.location.pathname).toBe('/s/other')
     expect(getActiveSession()).toBe('other')
+    handle.dispose()
+  })
+
+  it('ignores a late stock workspace restore that is not backed by a user gesture', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    // The stock workspace's restoreSelection runs after attach and picks a
+    // different session without any user interaction; it must not cancel the
+    // deep link.
+    selection.set('restored-other')
+    expect(browser.location.pathname).toBe('/s/legacy')
+
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).toHaveBeenCalledWith('canonical')
+    expect(browser.location.pathname).toBe('/s/canonical')
+    expect(getActiveSession()).toBe('canonical')
+    handle.dispose()
+  })
+
+  it('cancels a pending deep link for a user-started draft and cleans the session URL', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy?x=1')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    browser.window.dispatch('pointerdown', { target: selectionIntentTarget })
+    selection.set('draft:123')
+    expect(browser.location.pathname).toBe('/')
+    expect(browser.location.search).toBe('?x=1')
+
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(browser.location.pathname).toBe('/')
+    expect(getActiveSession()).toBeNull()
+    handle.dispose()
+  })
+
+  it('cancels the pending deep link when the user clears the selection', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    browser.window.dispatch('pointerdown', { target: selectionIntentTarget })
+    selection.set(undefined)
+    expect(browser.location.pathname).toBe('/')
+    expect(getActiveSession()).toBeNull()
+
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(browser.location.pathname).toBe('/')
+    handle.dispose()
+  })
+
+  it('does not let a composer keypress cancel an in-flight deep link', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    browser.window.dispatch('keydown', { target: composerIntentTarget })
+    // A stale/restored selection within the gesture time window must still be
+    // ignored because the keypress happened in the composer, not a selector.
+    selection.set('restored-other')
+
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).toHaveBeenCalledWith('canonical')
+    expect(browser.location.pathname).toBe('/s/canonical')
+    expect(getActiveSession()).toBe('canonical')
+    handle.dispose()
+  })
+
+  it('ignores main-pane tree/link clicks and sidebar search typing for deep-link intent', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    // Main-pane file tree row / anchor click and a sidebar search keypress are
+    // not session-selection intent, so a restored selection stays ignored.
+    browser.window.dispatch('click', { target: mainPaneIntentTarget })
+    browser.window.dispatch('pointerdown', { target: mainPaneIntentTarget })
+    browser.window.dispatch('keydown', { target: sidebarSearchInputTarget })
+    selection.set('restored-other')
+
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).toHaveBeenCalledWith('canonical')
+    expect(browser.location.pathname).toBe('/s/canonical')
     handle.dispose()
   })
 

@@ -329,7 +329,8 @@
         window.location.href = target;
       }
 
-      async function startBrowserGoogleSignIn(platform) {
+      async function startBrowserGoogleSignIn(platform, navSeq) {
+        var nav = navSeq === undefined ? ++navigationSeq : navSeq;
         var origin = server.replace(/\/+$/, '');
         if (!origin) {
           showMessage('请先填写服务器地址。');
@@ -344,6 +345,7 @@
           showMessage('无法初始化 Google 登录，请重试。');
           return;
         }
+        if (nav !== navigationSeq) return;
         storageSet(OAUTH_PKCE_KEY, JSON.stringify({
           v: 1, verifier: verifier, state: state, server: origin, at: Date.now()
         }));
@@ -353,6 +355,7 @@
         // without the command keeps working because the exchange below also
         // retries the save.
         try { await rememberServerOnHost(origin); } catch (_) {}
+        if (nav !== navigationSeq) return;
         showGoogleFallback(platform);
         var target = origin + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform) +
           '&redirect_uri=' + encodeURIComponent(OAUTH_CALLBACK_URI) +
@@ -395,6 +398,11 @@
       }
 
       async function onOAuthCallback(rawUrl) {
+        // Every callback (valid, invalid, or access_denied) supersedes any
+        // previous exchange and any pending login/register/auto-resume chain.
+        cancelAutoContinue();
+        var seq = ++oauthExchangeSeq;
+        var nav = navigationSeq;
         var payload = parseOAuthCallbackUrl(rawUrl);
         if (!payload) {
           showCredentials();
@@ -408,8 +416,6 @@
             : ('Google 登录失败：' + (payload.description || payload.error)));
           return;
         }
-        cancelAutoContinue();
-        var seq = ++oauthExchangeSeq;
         var pending = readPendingPkce();
         if (!pending) {
           showCredentials();
@@ -455,19 +461,22 @@
               code_verifier: pending.verifier
             })
           });
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           var body = await response.json().catch(function () { return {}; });
-          if (seq !== oauthExchangeSeq) return;
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           if (!response.ok) throw new Error(tokenErrorText(body, response.status));
           if (!body.next) throw new Error('服务器没有返回登录地址');
           storageSet(SERVER_KEY, pendingServer);
           try {
             await rememberServerOnHost(pendingServer);
           } catch (error) {
+            if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
             throw new Error('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
           }
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           window.location.href = pendingServer + body.next;
         } catch (error) {
-          if (seq !== oauthExchangeSeq) return;
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           showCredentials();
           showGoogleFallback(shellPlatform());
           showMessage('Google 登录未完成：' + (error && error.message ? error.message : String(error)));
@@ -613,11 +622,13 @@
         if (browser) browser.dataset.platform = platform;
       }
 
-      function openGoogleBrowser() {
+      function openGoogleBrowser(navSeq) {
+        var nav = navSeq === undefined ? navigationSeq : navSeq;
         var fallback = document.getElementById('googleFallback');
         var platform = (fallback && fallback.dataset && fallback.dataset.platform) || shellPlatform();
         var target = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
         hostInvoke('open_external', { url: target }).catch(function () {
+          if (nav !== navigationSeq) return;
           window.location.href = target;
         });
         showMessage('已打开浏览器，完成 Google 授权后把页面上的 8 位登录码填到下面。', true);
@@ -630,23 +641,42 @@
           showMessage('请输入浏览器页面上的 8 位登录码。');
           return;
         }
+        var nav = ++navigationSeq;
+        googleAttemptNav = 0;
         storageSet(SERVER_KEY, server);
         try {
           await rememberServerOnHost(server);
         } catch (error) {
-          showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
           return;
         }
+        if (nav !== navigationSeq) return;
         window.location.href = server.replace(/\/+$/, '') + '/auth/app/boot?code=' + encodeURIComponent(code);
       }
 
-      var googleBusy = false;
+      var googleAttemptNav = 0;
+      function finishGoogleAttempt(nav) {
+        if (googleAttemptNav === nav) googleAttemptNav = 0;
+      }
 
-      async function signInWithGoogle(platform) {
+      async function signInWithGoogle(platform, navSeq) {
+        if (navSeq === undefined && googleAttemptNav !== 0) return;
+        var nav = navSeq === undefined ? ++navigationSeq : navSeq;
+        if (googleAttemptNav !== 0 && googleAttemptNav !== nav) return;
+        googleAttemptNav = nav;
         try {
           await rememberServerOnHost(server);
         } catch (error) {
-          showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          finishGoogleAttempt(nav);
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          return;
+        }
+        if (nav !== navigationSeq) {
+          finishGoogleAttempt(nav);
           return;
         }
         var nativeClientId = platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID;
@@ -659,7 +689,8 @@
           // Inside the Android shell the browser hand-off returns through the
           // waystation:// deep link; anywhere else it stays the legacy code page.
           if (platform === 'android' && hostInvokeAvailable()) {
-            await startBrowserGoogleSignIn(platform);
+            await startBrowserGoogleSignIn(platform, nav);
+            finishGoogleAttempt(nav);
             return;
           }
           if (hostInvokeAvailable()) {
@@ -667,15 +698,27 @@
             // the content webview stays on the configured server and Google
             // refuses embedded OAuth anyway. Use the system browser and the
             // 8-character code hand-back.
+            if (nav !== navigationSeq) {
+              finishGoogleAttempt(nav);
+              return;
+            }
             showGoogleFallback(platform);
-            openGoogleBrowser();
+            openGoogleBrowser(nav);
+            finishGoogleAttempt(nav);
             return;
           }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
+          finishGoogleAttempt(nav);
           window.location.href = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
           return;
         }
-        if (googleBusy) return;
-        googleBusy = true;
+        if (nav !== navigationSeq || googleAttemptNav !== nav) {
+          finishGoogleAttempt(nav);
+          return;
+        }
         showMessage('正在打开 Google 登录…', true);
         var payload = {
           clientId: platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID,
@@ -695,6 +738,10 @@
             var nativeMessage = nativeError && nativeError.message ? nativeError.message : String(nativeError);
             throw new Error('NATIVE ' + nativeMessage);
           }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
           var idToken = tokens && tokens.idToken;
           if (!idToken) throw new Error('Google 没有返回 ID token');
           var response = await fetch(server.replace(/\/+$/, '') + '/api/v1/auth/google/native', {
@@ -703,6 +750,10 @@
             body: JSON.stringify({ idToken: idToken, platform: platform })
           });
           var body = await response.json().catch(function () { return {}; });
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
           if (!response.ok) throw new Error(googleErrorText(body));
           if (!body.next) throw new Error('服务器没有返回登录地址');
           storageSet(SERVER_KEY, server);
@@ -711,10 +762,16 @@
           } catch (error) {
             throw new Error('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
           }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
+          finishGoogleAttempt(nav);
           window.location.href = body.next;
         } catch (error) {
           console.error('Google sign-in failed', error);
-          googleBusy = false;
+          finishGoogleAttempt(nav);
+          if (nav !== navigationSeq) return;
           var reason = error && error.message ? error.message : String(error);
           showGoogleFallback(platform);
           if (/^NATIVE /.test(reason)) {
@@ -727,12 +784,11 @@
             // ROM, missing OAuth client). On Android the browser hand-off now
             // returns by itself through the PKCE deep link.
             if (platform === 'android') {
-              googleBusy = false;
-              await startBrowserGoogleSignIn(platform);
+              await startBrowserGoogleSignIn(platform, nav);
               return;
             }
             showMessage('App 内 Google 登录不可用，已为你打开浏览器登录；授权完把页面上的 8 位登录码填回来即可。', true);
-            openGoogleBrowser();
+            openGoogleBrowser(nav);
             return;
           }
           showMessage('Google 登录未完成：' + reason);
@@ -807,6 +863,10 @@
       var autoContinueTimer = 0;
       var autoLoginWatchdog = 0;
       var autoContinueSeq = 0;
+      var autoContinueActive = false;
+      // Shared navigation generation across login/Google/register/cancel so a
+      // slow async chain cannot navigate over a newer user choice.
+      var navigationSeq = 0;
       // The screen resumes whenever a real address was recorded: the server
       // cookie is the only source of truth for "signed in", so password,
       // native Google and the one-time code are all remembered without this
@@ -874,6 +934,9 @@
 
       function cancelAutoContinue() {
         // Invalidate a probe that is still in flight.
+        autoContinueActive = false;
+        navigationSeq += 1;
+        googleAttemptNav = 0;
         autoContinueSeq += 1;
         oauthExchangeSeq += 1;
         if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
@@ -919,7 +982,8 @@
       }
 
       function startAutoContinue() {
-        if (!server || !hasServer || resumeBlocked) { showCredentials(); return; }
+        if (!server || !hasServer || resumeBlocked) { autoContinueActive = false; showCredentials(); return; }
+        autoContinueActive = true;
         showAutoLogin();
         var seq = ++autoContinueSeq;
         autoContinueTimer = setTimeout(function () {
@@ -927,6 +991,7 @@
           resumeReachable(function (reachable) {
             if (seq !== autoContinueSeq) return;
             if (!reachable) {
+              autoContinueActive = false;
               clearWatchdog();
               connecting.hidden = true;
               showCredentials();
@@ -944,6 +1009,7 @@
             }).then(function (authorized) {
               if (seq !== autoContinueSeq) return;
               if (!authorized) {
+                autoContinueActive = false;
                 clearWatchdog();
                 connecting.hidden = true;
                 showCredentials();
@@ -961,8 +1027,12 @@
         clearWatchdog();
         autoLoginWatchdog = setTimeout(function () {
           autoLoginWatchdog = 0;
-          if (!autoContinueTimer) return;
-          autoContinueTimer = 0;
+          if (!autoContinueActive) return;
+          autoContinueActive = false;
+          // Invalidate any slow remember_resume_server/authorize_navigation
+          // chain and stop the probe timer before showing the password form.
+          autoContinueSeq += 1;
+          if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
           connecting.hidden = true;
           showCredentials();
           showMessage('自动登录没有完成，请重新登录。', true);
@@ -1036,12 +1106,16 @@
         // session, so the next launch resumes through /login. Remembering the
         // account only pre-fills the address for the same server.
         rememberAccount(emailValue, normalized);
+        var nav = ++navigationSeq;
         try {
           await rememberServerOnHost(normalized);
         } catch (error) {
-          showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
           return;
         }
+        if (nav !== navigationSeq) return;
         clearMessage();
         loginPost.submit();
       }
@@ -1065,7 +1139,13 @@
       cancelConnect.addEventListener('click', cancelAutoContinue);
       login.addEventListener('click', submitLogin);
       var googleBrowser = document.getElementById('googleBrowser');
-      if (googleBrowser) googleBrowser.addEventListener('click', openGoogleBrowser);
+      if (googleBrowser) {
+        googleBrowser.addEventListener('click', function () {
+          cancelAutoContinue();
+          var nav = ++navigationSeq;
+          openGoogleBrowser(nav);
+        });
+      }
       var googleCodeSubmit = document.getElementById('googleCodeSubmit');
       if (googleCodeSubmit) googleCodeSubmit.addEventListener('click', submitGoogleCode);
       var googleCodeInput = document.getElementById('googleCode');
@@ -1075,6 +1155,7 @@
         });
       }
       google.addEventListener('click', function () {
+        if (googleAttemptNav !== 0) return;
         cancelAutoContinue();
         var rawAddress = serverEditor.hidden ? server : serverInput.value;
         var normalized = normalize(rawAddress);
@@ -1087,7 +1168,9 @@
         storageSet(SERVER_KEY, normalized);
         renderServer();
         collapseEditor();
-        signInWithGoogle(shellPlatform());
+        var nav = ++navigationSeq;
+        googleAttemptNav = nav;
+        void signInWithGoogle(shellPlatform(), nav);
       });
 
       function onEnter(event) {
@@ -1097,22 +1180,29 @@
       password.addEventListener('keydown', onEnter);
 
       register.addEventListener('click', function (event) {
+        cancelAutoContinue();
         if (!hostInvokeAvailable() || !server) return;
         event.preventDefault();
+        var nav = ++navigationSeq;
         storageSet(SERVER_KEY, server);
         renderServer();
         void (async function () {
           try {
             await rememberServerOnHost(server);
           } catch (error) {
-            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+            if (nav === navigationSeq) {
+              showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+            }
             return;
           }
+          if (nav !== navigationSeq) return;
           var authorized = await authorizeServerNavigation(server);
+          if (nav !== navigationSeq) return;
           if (!authorized) {
-            showMessage('无法确认服务器导航授权，请重新登录。');
+            if (nav === navigationSeq) showMessage('无法确认服务器导航授权，请重新登录。');
             return;
           }
+          if (nav !== navigationSeq) return;
           window.location.href = server.replace(/\/+$/, '') + '/register';
         })();
       });
@@ -1127,13 +1217,13 @@
 
       // Any deliberate interaction cancels a pending auto-continue.
       card.addEventListener('pointerdown', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       }, true);
       email.addEventListener('focus', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       });
       password.addEventListener('focus', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       });
 
       // If the WebView restores this document from its back/forward cache, the

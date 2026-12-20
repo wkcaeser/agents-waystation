@@ -44,6 +44,7 @@ import {
   type V2Transport,
 } from "@waystation/client-core";
 import { t } from "../i18n";
+import { AW_AUTH_UNVERIFIED_CODE } from "./aw-client";
 import type { AwClient, AwHost, AwHostHarness, AwSessionRow } from "./aw-client";
 
 /* -------------------------------------------------------------------------- */
@@ -62,6 +63,15 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 20_000;
 const DEFAULT_CREATE_RESOLVE_TIMEOUT_MS = 60_000;
 const DEFAULT_CREATE_POLL_MS = 400;
 const MAX_CACHED_COMMAND_RESULTS = 256;
+/**
+ * Single deadline covering the whole socket preparation (`beforeConnect` plus
+ * device-id resolution) before building a socket. `ensureAuth` may take one
+ * 8s probe plus one 8s refresh, so 20s lets a slow-but-live auth cycle finish
+ * while still bounding a hung preparation; failures are retried with backoff.
+ */
+export const V2_CONNECT_PREPARE_TIMEOUT_MS = 20_000;
+/** Total deadline for one auth-recovery verification (`ensureAuth` + `me`). */
+export const V2_AUTH_RECOVERY_VERIFY_TIMEOUT_MS = 8_000;
 /** Error-frame codes that trigger the single auth-refresh recovery path. */
 const AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   "unauthorized",
@@ -81,6 +91,40 @@ const COMMAND_ACCEPT_STATES: ReadonlySet<string> = new Set([
 ]);
 const COMMAND_TERMINAL_STATES: ReadonlySet<string> = new Set(["succeeded", "result_unknown"]);
 const COMMAND_FAILURE_STATES: ReadonlySet<string> = new Set(["failed", "expired"]);
+
+/**
+ * Run a connection-preparation step with a hard deadline. A hung auth probe
+ * must not pin `SharedV2Transport.connection` forever: the promise rejects so
+ * the connection attempt fails, clears, and can be retried later.
+ */
+export function runWithConnectTimeout<T>(
+  operation: () => Promise<T> | T,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    Promise.resolve().then(operation).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 /* -------------------------------------------------------------------------- */
 /* Public types                                                               */
@@ -102,6 +146,8 @@ export interface AwV2ClientOptions {
   reconnectMaxMs?: number;
   /** Refresh the auth cookie before opening/reopening the realtime socket. */
   beforeConnect?: () => Promise<void> | void;
+  /** Single deadline for beforeConnect + device-id preparation. Default 20s. */
+  connectPrepareTimeoutMs?: number;
   /** Extra SessionSyncController options (timeouts, limits, factories, ...). */
   controller?: Omit<SessionSyncOptions, "transport">;
   /** Deadline for a command to be admitted (accepted/running). Default 20s. */
@@ -260,9 +306,11 @@ function errorCodeOf(error: unknown): string {
 function isAuthFailure(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
   const record = error as { name?: unknown; code?: unknown; status?: unknown };
+  const code = typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
+  // A 401 whose refresh step failed transiently is not a confirmed rejection.
+  if (code === AW_AUTH_UNVERIFIED_CODE) return false;
   if (record.name === "AwAuthError") return true;
   if (record.status === 401 || record.code === 401) return true;
-  const code = typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
   return AUTH_ERROR_CODES.has(code);
 }
 
@@ -345,6 +393,8 @@ export function resolveV2DeviceId(accountId: string): string {
 interface SharedTransportOptions {
   url?: string;
   beforeConnect?: () => Promise<void> | void;
+  /** Single deadline for beforeConnect + device-id preparation. Default 20s. */
+  connectPrepareTimeoutMs?: number;
   ticket?: string;
   hostId?: string;
   deviceId?: string;
@@ -369,6 +419,12 @@ export class SharedV2Transport implements V2Transport {
   private socket: WaystationV2Socket | null = null;
   private bridged = false;
   private connection: Promise<void> | null = null;
+  /**
+   * Bumped whenever a connection attempt is abandoned (disconnect or a failed
+   * try). A stale preparation that resolves later checks this generation and
+   * never installs its socket or resolves as the live connection.
+   */
+  private connectGeneration = 0;
   private state: V2ConnectionState = "offline";
   private stateDetail: string | undefined;
 
@@ -392,12 +448,36 @@ export class SharedV2Transport implements V2Transport {
   connect(): Promise<void> {
     if (this.isOpen()) return Promise.resolve();
     if (this.connection !== null) return this.connection;
+    const generation = this.connectGeneration;
     const run = (async (): Promise<void> => {
-      if (this.inner === null) {
-        this.inner = this.injectedTransport ?? (await this.createSocket());
-        this.bridge(this.inner);
+      try {
+        if (this.inner === null) {
+          const created = this.injectedTransport ?? (await this.createSocket(generation));
+          if (generation !== this.connectGeneration) {
+            throw new Error("realtime connection was superseded");
+          }
+          this.inner = created;
+          // Assign the real socket only after the generation check: a stale
+          // preparation that lost a disconnect/reconnect race must never
+          // overwrite the live socket used by wake()/helloFrame().
+          if (this.injectedTransport === undefined && created instanceof WaystationV2Socket) {
+            this.socket = created;
+          }
+          this.bridge(this.inner);
+        }
+        if (generation !== this.connectGeneration) {
+          throw new Error("realtime connection was superseded");
+        }
+        await this.inner.connect();
+        if (generation !== this.connectGeneration) {
+          throw new Error("realtime connection was superseded");
+        }
+      } catch (error) {
+        // Invalidate any still-running preparation from this attempt so it
+        // cannot install a socket later, and release the single-flight slot.
+        if (generation === this.connectGeneration) this.connectGeneration += 1;
+        throw error;
       }
-      await this.inner.connect();
     })();
     this.connection = run;
     const clear = (): void => {
@@ -408,6 +488,11 @@ export class SharedV2Transport implements V2Transport {
   }
 
   disconnect(): void {
+    // Invalidate the single-flight connection promise: a pending connect must
+    // not be handed to a post-disconnect caller (it rejects on the socket's
+    // disconnected waiter) and a stale preparation must not install a socket.
+    this.connectGeneration += 1;
+    this.connection = null;
     this.inner?.disconnect();
   }
 
@@ -489,26 +574,30 @@ export class SharedV2Transport implements V2Transport {
 
   /* -------------------------------- internals ----------------------------- */
 
-  private async createSocket(): Promise<V2Transport> {
-    await this.options.beforeConnect?.();
-    const deviceId = (this.options.deviceId ?? "").trim() || (await this.deviceIdProvider());
-    const socket = new WaystationV2Socket({
-      url: this.options.url ?? DEFAULT_V2_REALTIME_URL,
-      deviceId,
-      ticket: this.options.ticket ?? "",
-      ...(this.options.hostId !== undefined && this.options.hostId !== ""
-        ? { hostId: this.options.hostId }
-        : {}),
-      ...(this.options.pingIntervalMs !== undefined ? { pingIntervalMs: this.options.pingIntervalMs } : {}),
-      ...(this.options.reconnectMinMs !== undefined ? { reconnectMinMs: this.options.reconnectMinMs } : {}),
-      ...(this.options.reconnectMaxMs !== undefined ? { reconnectMaxMs: this.options.reconnectMaxMs } : {}),
-      // Frames are fanned out through `onEvents` below; there is no second
-      // consumer, so the required constructor callback is a no-op.
-      onFrame: () => undefined,
-      ...(this.options.WebSocketImpl !== undefined ? { WebSocketImpl: this.options.WebSocketImpl } : {}),
-    });
-    this.socket = socket;
-    return socket;
+  private async createSocket(generation: number): Promise<V2Transport> {
+    const timeoutMs = this.options.connectPrepareTimeoutMs ?? V2_CONNECT_PREPARE_TIMEOUT_MS;
+    return runWithConnectTimeout(async () => {
+      const beforeConnect = this.options.beforeConnect;
+      if (beforeConnect !== undefined) await beforeConnect();
+      if (generation !== this.connectGeneration) throw new Error("realtime connection was superseded");
+      const deviceId = (this.options.deviceId ?? "").trim() || (await this.deviceIdProvider());
+      if (generation !== this.connectGeneration) throw new Error("realtime connection was superseded");
+      return new WaystationV2Socket({
+        url: this.options.url ?? DEFAULT_V2_REALTIME_URL,
+        deviceId,
+        ticket: this.options.ticket ?? "",
+        ...(this.options.hostId !== undefined && this.options.hostId !== ""
+          ? { hostId: this.options.hostId }
+          : {}),
+        ...(this.options.pingIntervalMs !== undefined ? { pingIntervalMs: this.options.pingIntervalMs } : {}),
+        ...(this.options.reconnectMinMs !== undefined ? { reconnectMinMs: this.options.reconnectMinMs } : {}),
+        ...(this.options.reconnectMaxMs !== undefined ? { reconnectMaxMs: this.options.reconnectMaxMs } : {}),
+        // Frames are fanned out through `onEvents` below; there is no second
+        // consumer, so the required constructor callback is a no-op.
+        onFrame: () => undefined,
+        ...(this.options.WebSocketImpl !== undefined ? { WebSocketImpl: this.options.WebSocketImpl } : {}),
+      });
+    }, timeoutMs, "realtime connect preparation");
   }
 
   private bridge(inner: V2Transport): void {
@@ -692,6 +781,11 @@ export class AwV2Client {
   /** Backoff state for reconnecting after a transient auth-verification failure. */
   private transientRecoveryAttempts = 0;
   private transientRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Outcome of the most recent auth recovery, for concurrent connect(). */
+  private lastRecoveryOutcome: "none" | "success" | "transient" | "terminal" = "none";
+  /** Backoff state for initial/pre-socket connect failures. */
+  private connectRetryAttempts = 0;
+  private connectRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private transportStateValue: V2ConnectionState = "offline";
   private transportStateDetail: string | undefined;
   private disposed = false;
@@ -714,6 +808,9 @@ export class AwV2Client {
       deviceIdProvider,
       ...(options.url !== undefined ? { url: options.url } : {}),
       ...(options.beforeConnect !== undefined ? { beforeConnect: options.beforeConnect } : {}),
+      ...(options.connectPrepareTimeoutMs !== undefined
+        ? { connectPrepareTimeoutMs: options.connectPrepareTimeoutMs }
+        : {}),
       ...(options.ticket !== undefined ? { ticket: options.ticket } : {}),
       ...(options.hostId !== undefined ? { hostId: options.hostId } : {}),
       ...(options.deviceId !== undefined ? { deviceId: options.deviceId } : {}),
@@ -743,19 +840,109 @@ export class AwV2Client {
 
   /* ------------------------------- connection ---------------------------- */
 
-  /** Establish the shared connection (idempotent, single-flight). */
-  connect(): Promise<void> {
+  /**
+   * Establish the shared connection (idempotent, single-flight).
+   *
+   * `retryNow` marks an explicit user retry: only then may a `connect()` that
+   * joined an auth recovery end in the transient-backoff state preempt the
+   * scheduled reconnect.
+   */
+  async connect(options: { retryNow?: boolean } = {}): Promise<void> {
+    // Serialize with an in-flight auth recovery: that recovery may be about to
+    // replace the socket or declare the session terminal. Letting a concurrent
+    // `connect()` (for example from `createSession()`) race its
+    // disconnect/reconnect is what could leave the transport offline with
+    // `closedByUser` set.
+    let joinedRecovery = false;
+    while (this.authRecoveryPromise !== null) {
+      if (this.disposed) throw new Error("v2 client disposed");
+      joinedRecovery = true;
+      const recovery = this.authRecoveryPromise;
+      try {
+        await recovery;
+      } catch {
+        // Recovery converts its own failures into terminal/transient state.
+      }
+    }
+    if (this.disposed) throw new Error("v2 client disposed");
+    if (joinedRecovery && this.terminalErrorValue !== null) {
+      const error = new Error(this.terminalErrorValue.message || "authentication required") as Error & { code?: string };
+      error.code = this.terminalErrorValue.code;
+      throw error;
+    }
+    if (joinedRecovery && this.lastRecoveryOutcome === "transient" && options.retryNow !== true) {
+      // The recovery ended transiently and armed its own backoff timer. Do not
+      // clear/reset it or bypass the scheduled reconnect; only an explicit
+      // retry may preempt the backoff.
+      const error = new Error("realtime reconnection is backing off") as Error & {
+        code?: string;
+        retryable?: boolean;
+      };
+      error.code = "reconnect_pending";
+      error.retryable = true;
+      throw error;
+    }
+    this.clearConnectRetry();
+    this.connectRetryAttempts = 0;
+    try {
+      await this.performConnect();
+    } catch (error) {
+      if (this.canScheduleConnectRetry()) this.scheduleConnectRetry();
+      throw error;
+    }
+  }
+
+  /** One transport open attempt, called by connect() and the retry timer. */
+  private async performConnect(): Promise<void> {
     // An explicit connect/retry clears a terminal auth/protocol state so a
     // subsequent success can restore the connection.
     const hadTerminal = this.terminalErrorValue !== null;
     this.terminalErrorValue = null;
     this.authRefreshAttempted = false;
+    this.lastRecoveryOutcome = "none";
     this.clearTransientRecovery();
     this.transientRecoveryAttempts = 0;
     // Drop the old socket/connection state before retrying after a terminal
     // rejection (the transport may still report `open` until closed).
     if (hadTerminal) this.transport.disconnect();
-    return this.transport.connect();
+    await this.transport.connect();
+  }
+
+  private canScheduleConnectRetry(): boolean {
+    return (
+      !this.disposed &&
+      this.terminalErrorValue === null &&
+      this.authRecoveryPromise === null &&
+      this.transientRecoveryTimer === null &&
+      this.lastRecoveryOutcome !== "transient"
+    );
+  }
+
+  /** Retry a failed initial/pre-socket connect with capped exponential backoff. */
+  private scheduleConnectRetry(): void {
+    if (!this.canScheduleConnectRetry() || this.connectRetryTimer !== null) return;
+    const attempt = this.connectRetryAttempts;
+    this.connectRetryAttempts += 1;
+    const delayMs = Math.min(1_000 * 2 ** Math.min(attempt, 5), 30_000);
+    this.connectRetryTimer = setTimeout(() => {
+      this.connectRetryTimer = null;
+      if (!this.canScheduleConnectRetry()) return;
+      void this.performConnect().then(
+        () => {
+          this.connectRetryAttempts = 0;
+        },
+        () => {
+          if (this.canScheduleConnectRetry()) this.scheduleConnectRetry();
+        },
+      );
+    }, delayMs);
+  }
+
+  private clearConnectRetry(): void {
+    if (this.connectRetryTimer !== null) {
+      clearTimeout(this.connectRetryTimer);
+      this.connectRetryTimer = null;
+    }
   }
 
   isOnline(): boolean {
@@ -834,6 +1021,7 @@ export class AwV2Client {
     if (this.disposed) return;
     this.disposed = true;
     this.clearTransientRecovery();
+    this.clearConnectRetry();
     for (const entry of [...this.sessions.values()]) entry.dispose();
     this.sessions.clear();
     this.rejectAllWaiters("v2 client disposed");
@@ -921,7 +1109,9 @@ export class AwV2Client {
    * before the command (cwd + initial-text prefix, then "the only new row").
    */
   async createSession(input: AwV2CreateSessionInput): Promise<AwV2CreatedSession> {
-    await this.connect();
+    // Creating a session is a user-initiated action: it may preempt an armed
+    // transient auth backoff instead of failing with reconnect_pending.
+    await this.connect({ retryNow: true });
     const knownIds = new Set<string>(input.knownSessionIds ?? []);
     for (const row of await this.refreshRows()) knownIds.add(row.id);
 
@@ -1028,6 +1218,8 @@ export class AwV2Client {
       this.authRefreshAttempted = false;
       this.transientRecoveryAttempts = 0;
       this.clearTransientRecovery();
+      this.connectRetryAttempts = 0;
+      this.clearConnectRetry();
       return;
     }
     if (frame.body.case === "error") {
@@ -1096,8 +1288,8 @@ export class AwV2Client {
       return;
     }
     if (state === "online") {
-      this.transientRecoveryAttempts = 0;
-      this.clearTransientRecovery();
+      this.connectRetryAttempts = 0;
+      this.clearConnectRetry();
     }
   }
 
@@ -1110,6 +1302,7 @@ export class AwV2Client {
   private triggerAuthRecovery(): void {
     if (this.disposed || this.authRecoveryPromise !== null || this.terminalErrorValue !== null) return;
     if (this.authRefreshAttempted) {
+      this.lastRecoveryOutcome = "terminal";
       this.failAuth({
         kind: "unauthorized",
         code: "unauthorized",
@@ -1118,36 +1311,71 @@ export class AwV2Client {
       return;
     }
     this.authRefreshAttempted = true;
+    this.lastRecoveryOutcome = "none";
     let transientFailure = false;
     const run = (async (): Promise<void> => {
+      const verifyController = typeof AbortController === "function" ? new AbortController() : null;
+      let verifyTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const ensureAuth = this.client.ensureAuth;
-        if (typeof ensureAuth === "function") await ensureAuth.call(this.client);
-        await this.client.me();
+        const verify = (async (): Promise<void> => {
+          const ensureAuth = this.client.ensureAuth;
+          if (typeof ensureAuth === "function") await ensureAuth.call(this.client);
+          await this.client.me(verifyController !== null ? { signal: verifyController.signal } : undefined);
+        })();
+        const deadline = new Promise<never>((_resolve, reject) => {
+          verifyTimer = setTimeout(() => {
+            try {
+              verifyController?.abort();
+            } catch {
+              // Already aborted.
+            }
+            reject(new Error("authentication verification timed out"));
+          }, V2_AUTH_RECOVERY_VERIFY_TIMEOUT_MS);
+        });
+        await Promise.race([verify, deadline]);
       } catch (error) {
         if (!this.disposed) {
           if (isAuthFailure(error)) {
+            this.lastRecoveryOutcome = "terminal";
             this.failAuthFromError(error);
           } else {
             // A network/5xx failure is not an auth verdict. Keep the session
             // state intact and put the socket back into its normal reconnect
             // loop (with backoff) so a later rejection can retry the refresh.
             transientFailure = true;
+            this.lastRecoveryOutcome = "transient";
             this.authRefreshAttempted = false;
             this.scheduleTransientReconnect();
           }
         }
         return;
+      } finally {
+        if (verifyTimer !== null) clearTimeout(verifyTimer);
       }
       if (this.disposed || this.terminalErrorValue !== null) return;
+      this.lastRecoveryOutcome = "success";
+      this.clearTransientRecovery();
+      this.transientRecoveryAttempts = 0;
       try {
         // Drop any half-open/terminal socket before opening a fresh
         // authenticated connection with the refreshed cookie.
         this.transport.disconnect();
         await this.transport.connect();
       } catch {
-        // The transport reports failure through its state; afterAuthRecovery
-        // decides whether the rejection is terminal.
+        if (this.disposed || this.terminalErrorValue !== null) return;
+        if (this.transportStateValue === "error" && this.transportStateDetail === V2_UNAUTHORIZED_DETAIL) {
+          // afterAuthRecovery decides whether this second rejection is terminal.
+          return;
+        }
+        // Auth verified but the reconnect itself failed (connect timeout or
+        // offline preparation). Arm the backoff chain so the socket cannot
+        // remain stranded; start at 1s since this attempt just failed.
+        this.lastRecoveryOutcome = "transient";
+        this.clearConnectRetry();
+        if (this.transientRecoveryTimer === null) {
+          if (this.transientRecoveryAttempts === 0) this.transientRecoveryAttempts = 1;
+          this.scheduleTransientReconnect();
+        }
       }
     })();
     this.authRecoveryPromise = run;
@@ -1165,20 +1393,42 @@ export class AwV2Client {
    */
   private scheduleTransientReconnect(): void {
     if (this.disposed || this.terminalErrorValue !== null || this.transientRecoveryTimer !== null) return;
+    // A recovery backoff owns reconnection now; an initial-connect retry timer
+    // must not compete with it.
+    this.clearConnectRetry();
+    this.connectRetryAttempts = 0;
+    // Drop the socket's terminal error state immediately so the connection
+    // badge reports offline (not unauthorized) while backoff waits. The timer
+    // below owns the next connect attempt.
+    try {
+      this.transport.disconnect();
+    } catch {
+      // Best effort; connect below replaces the socket.
+    }
     const attempt = this.transientRecoveryAttempts;
     this.transientRecoveryAttempts += 1;
     const delayMs = attempt === 0 ? 0 : Math.min(1_000 * 2 ** Math.min(attempt - 1, 5), 30_000);
     this.transientRecoveryTimer = setTimeout(() => {
       this.transientRecoveryTimer = null;
       if (this.disposed || this.terminalErrorValue !== null) return;
-      try {
-        this.transport.disconnect();
-      } catch {
-        // Best effort; connect below replaces the socket.
-      }
+      const outcomeAtConnect = this.lastRecoveryOutcome;
       void Promise.resolve()
         .then(() => this.transport.connect())
-        .catch(() => undefined);
+        .then(
+          () => undefined,
+          () => {
+            if (this.disposed || this.terminalErrorValue !== null) return;
+            // A new auth recovery, explicit connect or already-armed timer
+            // owns the next attempt; only a failed recovery reconnect under
+            // the same backoff state should reschedule here.
+            if (this.authRecoveryPromise !== null || this.transientRecoveryTimer !== null) return;
+            if (this.lastRecoveryOutcome !== outcomeAtConnect) return;
+            // The recovery reconnect itself failed (offline/prepare timeout
+            // before the socket could schedule its own retry): keep the
+            // backoff chain alive with the next attempt.
+            this.scheduleTransientReconnect();
+          },
+        );
     }, delayMs);
   }
 
@@ -1216,6 +1466,8 @@ export class AwV2Client {
   private markTerminal(error: AwV2TerminalError): void {
     if (this.disposed || this.terminalErrorValue !== null) return;
     this.terminalErrorValue = error;
+    this.clearTransientRecovery();
+    this.clearConnectRetry();
     this.transport.reportState(
       "error",
       error.kind === "unauthorized" ? V2_UNAUTHORIZED_DETAIL : V2_PROTOCOL_MISMATCH_DETAIL,

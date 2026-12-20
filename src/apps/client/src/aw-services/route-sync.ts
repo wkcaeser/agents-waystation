@@ -41,6 +41,9 @@ export interface RouteSyncHandle {
   dispose(): void
 }
 
+/** A selection change only counts as a user choice while it follows a gesture. */
+const USER_INTENT_WINDOW_MS = 2_000
+
 async function defaultFetchCanonical(sessionId: string): Promise<string | null> {
   if (typeof fetch !== 'function') return null
   const response = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
@@ -96,6 +99,42 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   let pendingRoute: string | null = null
   /** Selection observed when the pending route open started (restored/stale). */
   let pendingSelection: string | null = null
+  /** Gesture token captured when the pending route open started. */
+  let pendingIntentToken = 0
+  let userIntentToken = 0
+  let lastUserIntentAt = 0
+  const markUserIntent = (): void => {
+    userIntentToken += 1
+    lastUserIntentAt = Date.now()
+  }
+  /**
+   * Only a gesture on a session/workspace control inside the sidebar counts as
+   * selection intent. Main-pane file trees, composer anchors/clicks and global
+   * keypresses must not cancel an in-flight deep link just because a workspace
+   * restore lands within 2s.
+   */
+  const isSelectionIntentTarget = (event: Event, kind: string): boolean => {
+    const target = (event as { target?: unknown } | null | undefined)?.target
+    if (target === null || typeof target !== 'object') return false
+    const el = target as { closest?: (selector: string) => unknown; tagName?: unknown }
+    if (typeof el.closest !== 'function') return false
+    try {
+      const sidebar = el.closest('[data-slot^="sidebar"], aside')
+      if (sidebar === null) return false
+      if (kind === 'keydown') {
+        const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return false
+        if (el.closest('[contenteditable="true"]') !== null) return false
+      }
+      return (
+        el.closest(
+          '[data-row-key^="session:"], [data-row-key^="workspace:"], [role="treeitem"], button, [role="button"], [role="option"], a[href]',
+        ) !== null
+      )
+    } catch {
+      return false
+    }
+  }
   let workspaceWaiters: Array<(workspace: RouteWorkspaceLike | undefined) => void> = []
   const historyWrite = (method: 'push' | 'replace', pathname: string): boolean => {
     if (history === undefined) return false
@@ -125,6 +164,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     const token = ++openToken
     pendingRoute = sessionId
     pendingSelection = readSelection()
+    pendingIntentToken = userIntentToken
     void (async () => {
       const ws = await waitForWorkspace()
       if (disposed || token !== openToken) return
@@ -169,23 +209,33 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   const handleSelection = (initial: boolean): void => {
     if (disposed) return
     const next = readSelection()
-    if (next !== null && next.startsWith('draft:')) return
+    const isDraft = next !== null && next.startsWith('draft:')
     if (pendingRoute !== null) {
       // A deep link / route-driven open is in flight. Its own selection
-      // acknowledges it, and the selection that was already active when the
-      // open started is a restored/stale value that must not clobber it.
-      if (next === pendingRoute) {
+      // acknowledges it; a restored/stale selection that arrives while the
+      // stock workspace initialises must not cancel it. Only an explicit user
+      // gesture after the open started may supersede the route.
+      if (!isDraft && next === pendingRoute) {
         pendingRoute = null
         pendingSelection = null
         return
       }
-      if (next === null || next === pendingSelection) return
-      // The user picked a different session while the route open was still
-      // resolving (for example during the canonical-id fetch): the user's
-      // choice wins, so cancel the in-flight open and follow the selection.
+      const userChose =
+        userIntentToken !== pendingIntentToken && Date.now() - lastUserIntentAt <= USER_INTENT_WINDOW_MS
+      if (!userChose) return
+      // The user picked a different session (or started a draft) while the
+      // route open was still resolving: their choice wins, so cancel the
+      // in-flight open. A draft id is never written to the URL; remove a stale
+      // /s/<id> address instead so a reload does not reopen the deep link.
       pendingRoute = null
       pendingSelection = null
       openToken += 1
+      if (isDraft) {
+        if (parseSessionId(loc.pathname) !== null) historyWrite('replace', '/')
+        return
+      }
+    } else if (isDraft) {
+      return
     }
     const plan = planSessionRoute(loc.pathname, next)
     if (plan.method === 'none') return
@@ -274,6 +324,14 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   pendingRoute = initial !== null && initial !== '' ? initial : null
   pollWorkspace()
   window.addEventListener('popstate', onPopState)
+  const gestureEvents = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'click'] as const
+  const gestureListeners = gestureEvents.map((type) => {
+    const listener = (event: Event): void => {
+      if (isSelectionIntentTarget(event, type)) markUserIntent()
+    }
+    window.addEventListener(type, listener, true)
+    return { type, listener }
+  })
 
   return {
     dispose: () => {
@@ -281,6 +339,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       disposed = true
       pendingRoute = null
       pendingSelection = null
+      pendingIntentToken = 0
       openToken += 1
       if (pollTimer !== undefined) {
         clearTimeout(pollTimer)
@@ -288,6 +347,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       }
       for (const resolve of workspaceWaiters.splice(0)) resolve(undefined)
       window.removeEventListener('popstate', onPopState)
+      for (const entry of gestureListeners) window.removeEventListener(entry.type, entry.listener, true)
       try {
         unsubscribeSelection?.()
       } catch (error) {

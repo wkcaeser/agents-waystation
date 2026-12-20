@@ -138,6 +138,7 @@ export class WaystationV2Socket implements V2Transport {
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
+  private connectPromise: Promise<void> | null = null;
   private requestCounter = 0;
 
   constructor(options: V2SocketOptions) {
@@ -526,19 +527,41 @@ export class WaystationV2Socket implements V2Transport {
 
   private waitForConnect(): Promise<void> {
     if (this.state === "online") return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
+    if (this.connectPromise !== null) return this.connectPromise;
+    const promise = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.connectWaiter === null || this.connectWaiter.timer !== timer) return;
         this.connectWaiter = null;
+        this.connectPromise = null;
+        // A half-open/connecting socket that never opened must not stay as
+        // `this.ws` forever with no retry: drop it and let the socket's own
+        // reconnect loop own the next attempt.
+        const stale = this.ws;
+        this.ws = null;
+        this.authSent = false;
+        this.clearPing();
+        if (stale !== null) {
+          try {
+            stale.close(1000, "connect timeout");
+          } catch {
+            // Already closed.
+          }
+        }
+        this.setState("offline", "connect timeout");
+        this.scheduleReconnect();
         reject(new Error("realtime connect timeout"));
       }, 15_000);
       this.connectWaiter = { resolve, reject, timer };
     });
+    this.connectPromise = promise;
+    return promise;
   }
 
   private settleConnect(outcome: { resolve?: boolean; error?: Error }): void {
     const waiter = this.connectWaiter;
     if (waiter === null) return;
     this.connectWaiter = null;
+    this.connectPromise = null;
     clearTimeout(waiter.timer);
     if (outcome.error !== undefined) waiter.reject(outcome.error);
     else waiter.resolve();
