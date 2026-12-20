@@ -9,6 +9,13 @@ use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_opener::OpenerExt;
 
+mod trust;
+use trust::{
+    decide_connector_start, is_login_path, navigation_allowed, normalize_server_origin,
+    pairing_matches_server, trusted_content_origin, ConnectorBlockReason,
+    ConnectorStartDecision, ConnectorStartMode,
+};
+
 #[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
@@ -120,6 +127,21 @@ struct PreviousServerState(Mutex<Option<String>>);
 #[derive(Default)]
 struct ExitState(AtomicBool);
 
+/// A server origin the bundled Connect screen authorized for the current
+/// hand-off (sign-out clears the configured server, but the Connect screen's
+/// automatic resume still has to reach the saved server). Runtime-only and
+/// replaced/cleared by the shell; remote pages cannot set it.
+#[derive(Default)]
+struct NavigationTrustState(Mutex<Option<String>>);
+
+/// Shell-owned record of which server origin the local Connector token was
+/// paired with. State lives next to the settings file with user-only
+/// permissions.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PairingRecord {
+    server: String,
+}
+
 fn request_exit(app: &AppHandle) {
     app.state::<ExitState>().0.store(true, Ordering::SeqCst);
     app.exit(0);
@@ -214,14 +236,37 @@ fn load_settings(app: &AppHandle) -> Settings {
         .unwrap_or_default()
 }
 
-fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = settings_path(app)?;
+fn write_private_file(path: &std::path::Path, raw: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("create settings dir: {error}"))?;
     }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options
+            .open(path)
+            .map_err(|error| format!("open {}: {error}", path.display()))?;
+        // Tighten an already existing file as well; `mode` only applies when
+        // creating a new file.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("secure {}: {error}", path.display()))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|error| format!("write {}: {error}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, raw).map_err(|error| format!("write {}: {error}", path.display()))
+    }
+}
+
+fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let path = settings_path(app)?;
     let raw = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("encode settings: {error}"))?;
-    std::fs::write(&path, raw).map_err(|error| format!("write settings: {error}"))
+    write_private_file(&path, &raw).map_err(|error| format!("write settings: {error}"))
 }
 
 /// Windows login entries. The app uses the per-user Run key (no admin rights,
@@ -357,9 +402,29 @@ fn create_content(app: &AppHandle, server_url: &str) -> Result<(), String> {
     } else {
         browser_url(server_url)
     };
+    // Defense in depth: the content webview runs the remote Waystation client
+    // with the remote capability. Keep its top-level document on the
+    // user-configured server origin (or the bundled local pages); the local
+    // Connect screen can authorize the exact server it is handing off to.
+    let guard_app = app.clone();
+    let builder = WebviewBuilder::new("content", url).on_navigation(move |target| {
+        let configured = guard_app
+            .state::<SettingsState>()
+            .0
+            .lock()
+            .map(|settings| settings.server_url.clone())
+            .unwrap_or_default();
+        let authorized = guard_app
+            .state::<NavigationTrustState>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|trusted| trusted.clone());
+        navigation_allowed(&configured, authorized.as_deref(), target)
+    });
     window
         .add_child(
-            WebviewBuilder::new("content", url),
+            builder,
             LogicalPosition::new(0.0, TITLEBAR_HEIGHT),
             LogicalSize::new(width, (height - TITLEBAR_HEIGHT).max(1.0)),
         )
@@ -459,6 +524,7 @@ async fn open_connect(app: AppHandle) -> Result<(), String> {
         // `pick=1` stops the Connect screen from automatically resuming the
         // saved server, so the picker stays on screen; `change=1` makes the
         // screen offer a return to the previous workspace.
+        clear_navigation_trust(&app);
         let mut target = connect_page_url()?;
         target.set_query(Some("pick=1&change=1"));
         content
@@ -546,7 +612,22 @@ async fn start_connector(
     server_url: String,
     pair_code: String,
 ) -> Result<(), String> {
-    start_connector_impl(app, state.0.clone(), server_url, pair_code).await
+    let server = normalize_server_origin(&server_url)
+        .ok_or_else(|| "invalid server url".to_string())?;
+    if configured_server_origin(&app).as_deref() != Some(server.as_str()) {
+        return Err("server is not the configured server".to_string());
+    }
+    if pair_code.trim().is_empty()
+        && !pairing_matches_server(load_paired_server(&app).as_deref(), &server)
+    {
+        return Err(
+            "connector pairing belongs to another server; re-pair required".to_string(),
+        );
+    }
+    if !pair_code.trim().is_empty() {
+        save_paired_server(&app, &server)?;
+    }
+    start_connector_impl(app, state.0.clone(), server, pair_code).await
 }
 
 async fn start_connector_impl(
@@ -665,11 +746,10 @@ fn connector_state_path() -> Option<std::path::PathBuf> {
     )
 }
 
-/// Reports whether this machine already holds a Connector pairing, so the
-/// settings panel can explain a failed auto-start as "未配对" instead of a raw
-/// exit code.
-#[tauri::command]
-fn connector_paired() -> bool {
+/// True when the Connector sidecar's state file holds a non-empty token. The
+/// token alone says nothing about which server it belongs to; trust decisions
+/// also compare the shell-owned pairing record below.
+fn connector_token_present() -> bool {
     let Some(path) = connector_state_path() else {
         return false;
     };
@@ -686,25 +766,112 @@ fn connector_paired() -> bool {
         .unwrap_or(false)
 }
 
+fn pairing_record_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join("connector-pairing.json"))
+        .map_err(|error| format!("pairing state directory unavailable: {error}"))
+}
+
+fn load_paired_server(app: &AppHandle) -> Option<String> {
+    let path = pairing_record_path(app).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let record: PairingRecord = serde_json::from_str(&raw).ok()?;
+    let server = record.server.trim();
+    if server.is_empty() {
+        None
+    } else {
+        Some(server.to_string())
+    }
+}
+
+fn save_paired_server(app: &AppHandle, server: &str) -> Result<(), String> {
+    let origin =
+        normalize_server_origin(server).ok_or_else(|| "invalid server origin".to_string())?;
+    let raw = serde_json::to_string_pretty(&PairingRecord { server: origin })
+        .map_err(|error| format!("encode connector pairing: {error}"))?;
+    let path = pairing_record_path(app)?;
+    write_private_file(&path, &raw).map_err(|error| format!("write connector pairing: {error}"))
+}
+
+fn clear_navigation_trust(app: &AppHandle) {
+    if let Ok(mut trusted) = app.state::<NavigationTrustState>().0.lock() {
+        *trusted = None;
+    }
+}
+
+fn configured_server_origin(app: &AppHandle) -> Option<String> {
+    app.state::<SettingsState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|settings| normalize_server_origin(&settings.server_url))
+}
+
+/// Snapshot surfaced to the local settings window so it can explain why the
+/// Connector is not running (for example after the server was changed).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectorPairing {
+    configured_server: Option<String>,
+    paired_server: Option<String>,
+    paired: bool,
+    needs_repair: bool,
+}
+
+fn connector_pairing_info(app: &AppHandle) -> ConnectorPairing {
+    let configured = configured_server_origin(app);
+    let stored_pairing = load_paired_server(app);
+    let paired_server = stored_pairing
+        .as_deref()
+        .and_then(normalize_server_origin);
+    let has_token = connector_token_present();
+    let pairing_matches = configured
+        .as_deref()
+        .is_some_and(|configured| pairing_matches_server(paired_server.as_deref(), configured));
+    let paired = has_token && pairing_matches;
+    // A token with no shell record (older install) or a record/token tied to a
+    // different server both require the explicit reconnect action.
+    let needs_repair =
+        configured.is_some() && !pairing_matches && (has_token || stored_pairing.is_some());
+    ConnectorPairing {
+        configured_server: configured,
+        paired_server,
+        paired,
+        needs_repair,
+    }
+}
+
+/// Reports whether this machine holds a Connector pairing for the currently
+/// configured server, so the settings panel can explain a failed auto-start as
+/// "未配对" instead of a raw exit code.
+#[tauri::command]
+fn connector_paired(app: AppHandle) -> bool {
+    connector_pairing_info(&app).paired
+}
+
+#[tauri::command]
+fn connector_pairing(app: AppHandle) -> ConnectorPairing {
+    connector_pairing_info(&app)
+}
+
 #[cfg(desktop)]
-fn content_server(app: &AppHandle) -> Option<String> {
+fn content_workspace(app: &AppHandle) -> Option<(String, tauri::Url)> {
+    let configured = configured_server_origin(app)?;
     let webview = app.get_webview("content")?;
     let url = webview.url().ok()?;
-    if url.scheme() != "http" && url.scheme() != "https" {
+    if is_login_path(&url) {
         return None;
     }
-    let host = url.host_str()?;
-    if host == "tauri.localhost" {
-        return None;
-    }
-    let path = url.path();
-    if path.starts_with("/login") || path.starts_with("/register") || path.starts_with("/portal") {
-        return None;
-    }
-    Some(match url.port() {
-        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
-        None => format!("{}://{}", url.scheme(), host),
-    })
+    let origin = trusted_content_origin(&configured, &url)?;
+    Some((origin, url))
+}
+
+/// Origin of the content webview only when it matches the user-configured
+/// server and is on a workspace route (not login/register/portal).
+#[cfg(desktop)]
+fn content_server(app: &AppHandle) -> Option<String> {
+    content_workspace(app).map(|(origin, _)| origin)
 }
 
 #[cfg(desktop)]
@@ -763,7 +930,37 @@ fn stop_connector_now(app: &AppHandle) {
 }
 
 #[cfg(desktop)]
-async fn ensure_connector_running(app: &AppHandle, server: &str) -> Result<(), String> {
+fn fail_connector(shared: &Arc<Mutex<Connector>>, message: String) -> String {
+    if let Ok(mut connector) = shared.lock() {
+        if !matches!(
+            connector.status.status,
+            ConnectorPhase::Running | ConnectorPhase::Starting
+        ) {
+            connector.generation = connector.generation.wrapping_add(1);
+            connector.status = ConnectorStatus::error(message.clone());
+        }
+    }
+    message
+}
+
+fn connector_block_message(reason: ConnectorBlockReason) -> &'static str {
+    match reason {
+        ConnectorBlockReason::NoConfiguredServer => "no server configured",
+        ConnectorBlockReason::ContentOriginNotTrusted => {
+            "content is not on the configured server"
+        }
+        ConnectorBlockReason::PairingNeedsExplicitRepair => {
+            "connector pairing belongs to another server; re-pair required"
+        }
+    }
+}
+
+#[cfg(desktop)]
+async fn ensure_connector_running(
+    app: &AppHandle,
+    server: &str,
+    explicit: bool,
+) -> Result<(), String> {
     let shared = app.state::<ConnectorState>().0.clone();
     {
         let connector = shared.lock().map_err(|_| STATE_POISONED)?;
@@ -774,13 +971,58 @@ async fn ensure_connector_running(app: &AppHandle, server: &str) -> Result<(), S
             return Ok(());
         }
     }
-    let mut pair_code = String::new();
-    if !connector_paired() {
-        let cookie = cookie_header_for(app, server)
-            .ok_or_else(|| "no login cookie for the server".to_string())?;
-        pair_code = create_pairing_code(server, &cookie)?;
+    let Some(url) = app
+        .get_webview("content")
+        .and_then(|webview| webview.url().ok())
+    else {
+        return Err(fail_connector(
+            &shared,
+            "content webview unavailable".to_string(),
+        ));
+    };
+    if is_login_path(&url) {
+        return Err(fail_connector(&shared, "not logged in".to_string()));
     }
-    start_connector_impl(app.clone(), shared, server.to_string(), pair_code).await
+    let configured = configured_server_origin(app).unwrap_or_default();
+    let paired_server = load_paired_server(app);
+    let decision = decide_connector_start(
+        &configured,
+        &url,
+        connector_token_present(),
+        paired_server.as_deref(),
+        explicit,
+    );
+    match decision {
+        ConnectorStartDecision::Blocked(reason) => Err(fail_connector(
+            &shared,
+            connector_block_message(reason).to_string(),
+        )),
+        ConnectorStartDecision::Start(mode) => {
+            let mut pair_code = String::new();
+            if matches!(mode, ConnectorStartMode::Pair) {
+                let cookie = match cookie_header_for(app, server) {
+                    Some(cookie) => cookie,
+                    None => {
+                        return Err(fail_connector(
+                            &shared,
+                            "no login cookie for the server".to_string(),
+                        ))
+                    }
+                };
+                pair_code = match create_pairing_code(server, &cookie) {
+                    Ok(code) => code,
+                    Err(error) => return Err(fail_connector(&shared, error)),
+                };
+                // Remember which server this pairing belongs to before the
+                // sidecar persists its token. A failed pair leaves no token;
+                // the monitor may retry automatically for this same server.
+                if let Err(error) = save_paired_server(app, server) {
+                    return Err(fail_connector(&shared, error));
+                }
+            }
+            start_connector_impl(app.clone(), shared, server.to_string(), pair_code).await
+        }
+    }
 }
 
 /// Older builds registered a hidden login entry for the Connector. The
@@ -796,10 +1038,11 @@ fn remove_legacy_connector_entry() {
 }
 
 /// The Connector is only allowed to run while the app process is alive and the
-/// content webview sits on the logged-in workspace. A background thread watches
-/// that state, starts the Connector (pairing it on first use) and stops it on
-/// sign-out. Closing the window to the tray keeps the process (and therefore the
-/// Connector) running.
+/// content webview sits on the configured server's logged-in workspace. A
+/// background thread watches that state, starts the Connector (pairing it on
+/// first use) and stops it on sign-out or server change. Switching servers
+/// leaves an old pairing record behind, which blocks silent re-pairing until
+/// the user hits "重连" in the local settings.
 #[cfg(desktop)]
 fn spawn_connector_monitor(app: AppHandle) {
     std::thread::spawn(move || {
@@ -819,7 +1062,7 @@ fn spawn_connector_monitor(app: AppHandle) {
                     {
                         last_attempt = std::time::Instant::now();
                         if let Err(error) =
-                            tauri::async_runtime::block_on(ensure_connector_running(&app, &server))
+                            tauri::async_runtime::block_on(ensure_connector_running(&app, &server, false))
                         {
                             eprintln!("[connector] monitor: {error}");
                         }
@@ -843,9 +1086,9 @@ async fn connector_reconnect(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
         stop_connector_now(&app);
-        let server =
-            content_server(&app).ok_or_else(|| "not logged in".to_string())?;
-        return ensure_connector_running(&app, &server).await;
+        let server = content_server(&app)
+            .ok_or_else(|| "not logged in on the configured server".to_string())?;
+        return ensure_connector_running(&app, &server, true).await;
     }
     #[cfg(not(desktop))]
     {
@@ -920,10 +1163,31 @@ fn update_settings(
     state: State<'_, SettingsState>,
     settings: Settings,
 ) -> Result<Settings, String> {
-    apply_settings(&settings)?;
-    save_settings(&app, &settings)?;
-    *state.0.lock().map_err(|_| "settings state poisoned")? = settings.clone();
-    Ok(settings)
+    let existing = state
+        .0
+        .lock()
+        .map_err(|_| "settings state poisoned")?
+        .clone();
+    let mut next = settings;
+    // The local settings page only sends the launch toggles; never let that
+    // erase the remembered server origin (which is also the Connector trust
+    // root).
+    if next.server_url.trim().is_empty() {
+        next.server_url = existing.server_url.clone();
+    } else if normalize_server_origin(&next.server_url).is_none() {
+        return Err("invalid server url".to_string());
+    }
+    let server_changed =
+        normalize_server_origin(&existing.server_url) != normalize_server_origin(&next.server_url);
+    apply_settings(&next)?;
+    save_settings(&app, &next)?;
+    *state.0.lock().map_err(|_| "settings state poisoned")? = next.clone();
+    if server_changed {
+        clear_navigation_trust(&app);
+        #[cfg(desktop)]
+        stop_connector_now(&app);
+    }
+    Ok(next)
 }
 
 #[tauri::command]
@@ -1042,6 +1306,12 @@ async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
         let url = target
             .parse::<tauri::Url>()
             .map_err(|error| format!("invalid workspace URL: {error}"))?;
+        // The previous workspace can belong to a different server than the
+        // one in settings if the user saved another address; authorize the
+        // exact previous origin for this single hand-back.
+        if let Ok(mut trusted) = app.state::<NavigationTrustState>().0.lock() {
+            *trusted = normalize_server_origin(&target);
+        }
         let content =
             content_webview(&app).ok_or_else(|| "content webview unavailable".to_string())?;
         content
@@ -1059,20 +1329,51 @@ async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Persists the server origin chosen on the local Connect screen. This is the
+/// trust root for automatic Connector start/pairing and the content webview's
+/// navigation guard, so the value is validated and a changed server stops the
+/// currently running Connector immediately.
 #[tauri::command]
 fn remember_server(
     app: AppHandle,
     state: State<'_, SettingsState>,
     server_url: String,
 ) -> Result<(), String> {
+    let input = server_url.trim();
+    if input.is_empty() {
+        return Err("invalid server url".to_string());
+    }
+    let origin = normalize_server_origin(input).ok_or_else(|| "invalid server url".to_string())?;
     let mut settings = state
         .0
         .lock()
         .map_err(|_| "settings state poisoned")?
         .clone();
-    settings.server_url = server_url.trim().to_string();
+    let previous = normalize_server_origin(&settings.server_url);
+    settings.server_url = input.to_string();
     save_settings(&app, &settings)?;
     *state.0.lock().map_err(|_| "settings state poisoned")? = settings;
+    clear_navigation_trust(&app);
+    if previous.as_deref() != Some(origin.as_str()) {
+        #[cfg(desktop)]
+        stop_connector_now(&app);
+    }
+    Ok(())
+}
+
+/// Runtime-only navigation grant for the local Connect screen's hand-off.
+/// Never persisted; cleared whenever the configured server changes or the
+/// account is signed out.
+#[tauri::command]
+fn authorize_navigation(app: AppHandle, server_url: String) -> Result<(), String> {
+    let origin =
+        normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
+    let mut trusted = app
+        .state::<NavigationTrustState>()
+        .0
+        .lock()
+        .map_err(|_| "navigation trust state poisoned")?;
+    *trusted = Some(origin);
     Ok(())
 }
 
@@ -1131,6 +1432,9 @@ async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Resu
     settings.server_url.clear();
     save_settings(&app, &settings)?;
     *state.0.lock().map_err(|_| "settings state poisoned")? = settings;
+    clear_navigation_trust(&app);
+    #[cfg(desktop)]
+    stop_connector_now(&app);
     Ok(())
 }
 
@@ -1149,22 +1453,12 @@ fn persist_current_server(app: &AppHandle) {
             None => return,
         },
     };
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return;
-    }
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return;
-    }
-    let Some(host) = url.host_str() else {
+    let Some(origin) = trust::origin_of(&url) else {
         return;
     };
-    if host == "tauri.localhost" {
+    if origin.contains("tauri.localhost") {
         return;
     }
-    let origin = match url.port() {
-        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
-        None => format!("{}://{}", url.scheme(), host),
-    };
     let state = app.state::<SettingsState>();
     let loaded = state.0.lock().map(|settings| settings.clone());
     let Ok(mut settings) = loaded else {
@@ -1201,9 +1495,11 @@ pub fn run() {
         .manage(SettingsState::default())
         .manage(ExitState::default())
         .manage(PreviousServerState::default())
+        .manage(NavigationTrustState::default())
         .invoke_handler(tauri::generate_handler![
             start_connector,
             connector_paired,
+            connector_pairing,
             connector_reconnect,
             connector_harnesses,
             connector_status,
@@ -1214,6 +1510,7 @@ pub fn run() {
             close_settings,
             open_connect,
             remember_server,
+            authorize_navigation,
             logout_account,
             window_minimize,
             window_toggle_maximize,

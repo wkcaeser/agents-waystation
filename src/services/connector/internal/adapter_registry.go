@@ -265,10 +265,17 @@ func registerBuiltInAdapters() {
 				return r.runACPSendWithAdapter(ctx, cmd, acp, session, payload.Text, attachments)
 			}
 			result, err := r.runCodexResume(ctx, cmd.GetCommandId(), session, payload.Text, attachments)
+			if shouldFallbackSendToACP(acp, err) {
+				return r.runACPSendWithAdapter(ctx, cmd, acp, session, payload.Text, attachments)
+			}
 			return adapterRunResult(result, err)
 		},
 		Create: func(ctx context.Context, r *Runtime, cmd *Command, payload sessionCreatePayload, attachments []attachmentDescriptor) (string, []byte, error) {
+			acp := r.boundACPAdapterForKind("codex")
 			result, err := r.runCodexCreate(ctx, cmd.GetCommandId(), payload.Cwd, payload.InitialText, payload.Model, payload.ReasoningEffort, payload.PermissionMode, attachments)
+			if shouldFallbackCreateToACP(r.nativeHarnessForKind("codex"), payload, err, acp) {
+				return r.runACPCreateWithAdapter(ctx, cmd, acp, "codex", payload.Cwd, payload.InitialText, payload.Model, payload.ReasoningEffort, payload.PermissionMode, attachments)
+			}
 			return adapterRunResult(result, err)
 		},
 		Interrupt: func(ctx context.Context, r *Runtime, cmd *Command, session *ParsedSession) (bool, string, []byte, error) {
@@ -339,14 +346,21 @@ func registerBuiltInAdapters() {
 				requestID = cmd.GetCommandId()
 			}
 			result, err := r.runDSHResume(ctx, cmd.GetCommandId(), requestID, session, payload.Text, attachments)
+			if shouldFallbackSendToACP(acp, err) {
+				return r.runACPSendWithAdapter(ctx, cmd, acp, session, payload.Text, attachments)
+			}
 			return adapterRunResult(result, err)
 		},
 		Create: func(ctx context.Context, r *Runtime, cmd *Command, payload sessionCreatePayload, attachments []attachmentDescriptor) (string, []byte, error) {
+			acp := r.boundACPAdapterForKind("dsh")
 			requestID := strings.TrimSpace(cmd.GetClientMessageId())
 			if requestID == "" {
 				requestID = cmd.GetCommandId()
 			}
 			result, err := r.runDSHCreate(ctx, cmd.GetCommandId(), requestID, payload.Cwd, payload.InitialText, payload.Model, payload.ReasoningEffort, payload.PermissionMode, attachments)
+			if shouldFallbackCreateToACP(r.nativeHarnessForKind("dsh"), payload, err, acp) {
+				return r.runACPCreateWithAdapter(ctx, cmd, acp, "dsh", payload.Cwd, payload.InitialText, payload.Model, payload.ReasoningEffort, payload.PermissionMode, attachments)
+			}
 			return adapterRunResult(result, err)
 		},
 		// DSH question/approval notices are answered through the gateway

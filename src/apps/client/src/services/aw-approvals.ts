@@ -17,6 +17,8 @@
 //   4. explicit expired/cancelled/unsupported presentation (no silent vanish);
 //   5. Notice -> DSH `approval/request` bridge payload for the remote bus.
 
+import { t } from "../i18n";
+
 /** Lifecycle of one notice as presented to the client. */
 export type AwNoticeStatus = 'open' | 'resolved' | 'expired' | 'cancelled' | 'unknown';
 
@@ -471,16 +473,16 @@ export function noticeDecisionRoles(notice: AwNotice): AwNoticeDecisionRoles {
 export function noticeKindLabel(notice: Pick<AwNotice, 'kind'>): string {
   switch (notice.kind.trim().toLowerCase()) {
     case 'command_approval':
-      return '命令审批';
+      return t('命令审批', 'Command approval');
     case 'file_change_approval':
-      return '文件修改审批';
+      return t('文件修改审批', 'File change approval');
     case 'permissions':
     case 'permission':
-      return '权限请求';
+      return t('权限请求', 'Permission request');
     case 'question':
-      return '问题';
+      return t('问题', 'Question');
     default:
-      return notice.kind.trim() || '审批';
+      return notice.kind.trim() || t('审批', 'Approval');
   }
 }
 
@@ -513,29 +515,29 @@ export function classifyNoticeError(error: unknown): AwNoticeError {
   const code = rawCode.toLowerCase();
 
   if (status === 409 || code === '409' || code === 'revision_conflict' || code === 'conflict') {
-    return { code: 'revision_conflict', message: '审批已被其他设备更新，正在刷新最新状态…', retryable: true, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
+    return { code: 'revision_conflict', message: t('审批已被其他设备更新，正在刷新最新状态…', 'This approval was updated on another device. Refreshing the latest state…'), retryable: true, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
   }
   switch (code) {
     case 'notice_not_open':
-      return { code: 'not_open', message: '审批已被处理或状态已变化，请刷新会话确认。', retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'not_open', message: t('审批已被处理或状态已变化，请刷新会话确认。', 'This approval was already handled or changed state. Refresh the session to confirm.'), retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'notice_not_found':
-      return { code: 'not_found', message: '未找到该审批，可能已被清理。', retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'not_found', message: t('未找到该审批，可能已被清理。', 'This approval was not found; it may have been cleaned up.'), retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'invalid_option':
-      return { code: 'invalid_option', message: '该审批选项无效，请重新选择。', retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'invalid_option', message: t('该审批选项无效，请重新选择。', 'That approval option is invalid. Please choose again.'), retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'unsupported_capability':
-      return { code: 'unsupported_capability', message: '当前 Harness 不支持审批操作，卡片保持只读。', retryable: false, requiresRefresh: false, readonly: true, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'unsupported_capability', message: t('当前 Harness 不支持审批操作，卡片保持只读。', 'The current Harness does not support approvals; the card stays read-only.'), retryable: false, requiresRefresh: false, readonly: true, ...(detail !== '' ? { detail } : {}) };
     case 'command_expired':
-      return { code: 'expired', message: '审批响应已过期，请重新作答。', retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'expired', message: t('审批响应已过期，请重新作答。', 'The approval response expired. Please respond again.'), retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'result_unknown':
-      return { code: 'result_unknown', message: '审批结果未知，请刷新确认，避免重复提交。', retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'result_unknown', message: t('审批结果未知，请刷新确认，避免重复提交。', 'The approval result is unknown. Refresh to confirm and avoid submitting twice.'), retryable: false, requiresRefresh: true, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'connection_closed':
-      return { code: 'connection_closed', message: '连接已断开，暂时无法作答；请在重连后重试。', retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'connection_closed', message: t('连接已断开，暂时无法作答；请在重连后重试。', 'The connection is closed, so you cannot respond right now. Try again after reconnecting.'), retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
     case 'host_offline':
-      return { code: 'host_offline', message: 'Host 离线，审批暂时无法送达；恢复后可重新作答。', retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
+      return { code: 'host_offline', message: t('Host 离线，审批暂时无法送达；恢复后可重新作答。', 'The Host is offline, so the approval cannot be delivered right now. Respond again once it is back.'), retryable: true, requiresRefresh: false, readonly: false, ...(detail !== '' ? { detail } : {}) };
     default:
       return {
         code: 'unknown',
-        message: detail !== '' ? detail : '审批响应失败，请稍后重试。',
+        message: detail !== '' ? detail : t('审批响应失败，请稍后重试。', 'Failed to submit the approval response. Please try again later.'),
         retryable: true,
         requiresRefresh: false,
         readonly: false,
@@ -560,7 +562,12 @@ export async function decideNotice(input: DecideNoticeInput): Promise<DecideNoti
     return {
       kind: 'not-actionable',
       notice: input.notice,
-      message: status === 'expired' ? '审批已过期，无法作答。' : status === 'cancelled' ? '审批已取消，无法作答。' : '审批已处理，无法再次作答。',
+      message:
+        status === 'expired'
+          ? t('审批已过期，无法作答。', 'This approval has expired and can no longer be answered.')
+          : status === 'cancelled'
+            ? t('审批已取消，无法作答。', 'This approval was cancelled and can no longer be answered.')
+            : t('审批已处理，无法再次作答。', 'This approval was already handled and can no longer be answered.'),
     };
   }
 
@@ -583,17 +590,31 @@ export async function decideNotice(input: DecideNoticeInput): Promise<DecideNoti
     return { kind: 'error', notice: input.notice, error: first.error, attempts: 1 };
   }
   if (noticeEffectiveStatus(latest, now) !== 'open') {
-    return { kind: 'not-actionable', notice: latest, message: '审批已被其他设备处理，卡片已更新为最终状态。' };
+    return {
+      kind: 'not-actionable',
+      notice: latest,
+      message: t('审批已被其他设备处理，卡片已更新为最终状态。', 'Another device handled this approval; the card now shows the final state.'),
+    };
   }
   if (latest.revision === input.notice.revision) {
     // The server still reports the same revision: surface the conflict instead
     // of hammering the command channel with an identical payload.
-    return { kind: 'conflict', notice: latest, attempts: 1, message: '审批版本冲突，刷新后版本未变化，请稍后重试。' };
+    return {
+      kind: 'conflict',
+      notice: latest,
+      attempts: 1,
+      message: t('审批版本冲突，刷新后版本未变化，请稍后重试。', 'The approval revision conflicts and did not change after refresh. Please try again later.'),
+    };
   }
   input.onRetry?.({ fromRevision: input.notice.revision, toRevision: latest.revision });
   const second = await submitOnce(input, refreshed);
   if (second.kind === 'error' && second.error.code === 'revision_conflict') {
-    return { kind: 'conflict', notice: refreshed, attempts: 2, message: '审批版本再次冲突，请刷新会话后重试。' };
+    return {
+      kind: 'conflict',
+      notice: refreshed,
+      attempts: 2,
+      message: t('审批版本再次冲突，请刷新会话后重试。', 'The approval revision conflicted again. Refresh the session and try again.'),
+    };
   }
   return { ...second, attempts: 2 } as DecideNoticeOutcome;
 }
@@ -787,15 +808,15 @@ export function approvalCardState(
 export function approvalStateMessage(state: AwApprovalCardState): string {
   switch (state) {
     case 'resolved':
-      return '该审批已处理';
+      return t('该审批已处理', 'This approval has been handled');
     case 'expired':
-      return '该审批已过期';
+      return t('该审批已过期', 'This approval has expired');
     case 'cancelled':
-      return '该审批已取消';
+      return t('该审批已取消', 'This approval has been cancelled');
     case 'readonly':
-      return '当前 Harness 不支持审批操作（只读）';
+      return t('当前 Harness 不支持审批操作（只读）', 'The current Harness does not support approvals (read-only)');
     case 'pending':
-      return '正在提交…';
+      return t('正在提交…', 'Submitting…');
     default:
       return '';
   }

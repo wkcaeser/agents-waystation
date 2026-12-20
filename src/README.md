@@ -17,17 +17,18 @@ src/
 | --- | --- |
 | `src/services/server/cmd` | Operational binaries: `waystation-server` (with the `registration-code` subcommand), `dbadmin`, `eventadmin` and `v2probe` |
 | `src/services/server/cmd/waystation-server` | Server entry point |
-| `src/services/server/internal` | Config, auth, portal, REST handlers, WebSocket hub, session/event storage, queue, attachments, push, host metrics |
+| `src/services/server/internal` | Config, auth, portal, REST handlers, WebSocket hub, session/event storage, queue, attachments, push, host metrics, audit log |
 | `src/services/server/internal/migrations` | PostgreSQL migrations, embedded in the binary and applied at startup |
 | `src/services/connector/cmd/waystation-connector` | Connector entry point (`run`, `pair`, `doctor`, `status`, `service`, `self-uninstall`) |
-| `src/services/connector/internal` | Codex/Claude/DSH/ACP adapters, native session scanning, event synthesis, SQLite index and outbox, host metrics, file chunks |
+| `src/services/connector/internal` | Codex/Claude/DSH/ACP adapters, native session scanning, event synthesis, SQLite index and outbox, host metrics, file chunks, child-environment filtering and runtime status |
 | `src/packages/protocol/proto` | `waystation.v2` protobuf definitions |
 | `src/packages/protocol/gen` | Generated Go and TypeScript bindings (tracked) |
 | `src/packages/client-core` | Transport, resume and event-fold logic without React |
-| `src/apps/client/src` | `aw.services` integration layer and Waystation UI surfaces |
+| `src/apps/client/src` | `aw.services` entry (`aw-services.client.ts`), Waystation UI surfaces and client services under `src/apps/client/src/services/` |
+| `src/apps/client/src/aw-services/` | Focused modules composing the integration layer: routing/URL sync, slot lifecycle, push settings, accessibility, file preview, hosts, selection, approval/question UI and remote streams |
 | `src/apps/client/vendor/dsh` | Vendored DeepSeek Harness web shell and packages |
 | `src/apps/client/connect.html`, `shell.html`, `settings.html` | Shell-only Connect screen, frameless title bar and local settings |
-| `src/apps/shell-desktop/src-tauri` | Rust host, tray/window code and Connector sidecar supervision |
+| `src/apps/shell-desktop/src-tauri` | Rust host, tray/window code, Connector sidecar supervision, origin/pairing trust rules (`src/trust.rs`) and the content WebView navigation guard |
 
 The desktop app is a Tauri 2 shell that bundles the Go Connector as an
 `externalBin` sidecar and starts it from Rust. The Android app uses the same

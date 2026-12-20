@@ -676,3 +676,44 @@ func TestClampDraftTimestampsKeepsLivePublishesMonotonic(t *testing.T) {
 		}
 	}
 }
+
+// TestSessionPublishLockSerializesOnlyWithinOneSession verifies that a slow
+// publish for one session cannot block another session's publication.
+func TestSessionPublishLockSerializesOnlyWithinOneSession(t *testing.T) {
+	runtime := &Runtime{}
+	unlockFirst := runtime.lockSessionPublish("session-a")
+	gotOther := make(chan struct{})
+	go func() {
+		unlock := runtime.lockSessionPublish("session-b")
+		unlock()
+		close(gotOther)
+	}()
+	select {
+	case <-gotOther:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publishing session-b was blocked by session-a's lock")
+	}
+	gotSame := make(chan struct{})
+	go func() {
+		unlock := runtime.lockSessionPublish("session-a")
+		unlock()
+		close(gotSame)
+	}()
+	select {
+	case <-gotSame:
+		t.Fatal("same-session publish lock was not mutually exclusive")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unlockFirst()
+	select {
+	case <-gotSame:
+	case <-time.After(2 * time.Second):
+		t.Fatal("same-session waiter was not released")
+	}
+	runtime.publishMu.Lock()
+	remaining := len(runtime.publishLocks)
+	runtime.publishMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("publish lock map leaked entries: %d", remaining)
+	}
+}

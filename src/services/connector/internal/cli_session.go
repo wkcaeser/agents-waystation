@@ -219,6 +219,20 @@ func indexReadOnlyCheck(stateDir string) (outbox int, warnings []string, err err
 	return outbox, warnings, nil
 }
 
+// outboxStatsReadOnly returns the pending count and oldest creation time
+// without creating or writing the index.
+func outboxStatsReadOnly(stateDir string) (count int, oldestCreatedAtMS int64, ok bool) {
+	db, err := openIndexReadOnly(stateDir)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MIN(created_at_ms),0) FROM outbox`).Scan(&count, &oldestCreatedAtMS); err != nil {
+		return 0, 0, false
+	}
+	return count, oldestCreatedAtMS, true
+}
+
 func countOutboxRows(db *sql.DB) (int, bool) {
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&count); err != nil {

@@ -78,18 +78,73 @@ type rateLimitDecision struct {
 	RetryAfter time.Duration
 }
 
+const (
+	defaultRateLimitRedisTimeout    = 200 * time.Millisecond
+	defaultRateLimitBreakerCooldown = 5 * time.Second
+)
+
+// rateLimitRemoteStore is the Redis-backed fixed-window counter used by the
+// rate limiter. It is an interface so tests can inject slow/failing stores.
+type rateLimitRemoteStore interface {
+	Enabled() bool
+	IncrWindow(ctx context.Context, key string, window time.Duration) (int64, time.Duration, error)
+}
+
 type rateLimiter struct {
-	cache   *Cache
+	cache   rateLimitRemoteStore
 	enabled bool
 	memory  *memoryRateLimiter
 	now     func() time.Time
+	// redisTimeout bounds one Redis round trip; breakerCooldown is how long the
+	// in-memory fallback is used after a Redis failure before probing again.
+	redisTimeout    time.Duration
+	breakerCooldown time.Duration
+	breakerMu       sync.Mutex
+	breakerOpenTill time.Time
 }
 
 func newRateLimiter(cache *Cache, enabled bool) *rateLimiter {
-	return &rateLimiter{
-		cache: cache, enabled: enabled, memory: newMemoryRateLimiter(defaultRateLimitMemoryEntries),
-		now: time.Now,
+	limiter := &rateLimiter{
+		enabled: enabled, memory: newMemoryRateLimiter(defaultRateLimitMemoryEntries),
+		now: time.Now, redisTimeout: defaultRateLimitRedisTimeout,
+		breakerCooldown: defaultRateLimitBreakerCooldown,
 	}
+	if cache != nil {
+		limiter.cache = cache
+	}
+	return limiter
+}
+
+func (l *rateLimiter) currentTime() time.Time {
+	if l != nil && l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+// redisCircuitClosed reports whether a Redis attempt is allowed right now. Once
+// a call fails the breaker stays open for breakerCooldown, then permits a probe
+// so a recovered Redis is used again.
+func (l *rateLimiter) redisCircuitClosed() bool {
+	l.breakerMu.Lock()
+	defer l.breakerMu.Unlock()
+	return l.breakerOpenTill.IsZero() || !l.currentTime().Before(l.breakerOpenTill)
+}
+
+func (l *rateLimiter) markRedisFailure() {
+	cooldown := l.breakerCooldown
+	if cooldown <= 0 {
+		cooldown = defaultRateLimitBreakerCooldown
+	}
+	l.breakerMu.Lock()
+	l.breakerOpenTill = l.currentTime().Add(cooldown)
+	l.breakerMu.Unlock()
+}
+
+func (l *rateLimiter) markRedisSuccess() {
+	l.breakerMu.Lock()
+	l.breakerOpenTill = time.Time{}
+	l.breakerMu.Unlock()
 }
 
 // allow uses Redis when available and a bounded in-memory fallback otherwise.
@@ -100,16 +155,28 @@ func (l *rateLimiter) allow(ctx context.Context, scope, key string, rule rateLim
 		return rateLimitDecision{Allowed: true, Limit: rule.Limit}
 	}
 	redisKey := "rl:" + scope + ":" + key
-	if l.cache != nil && l.cache.Enabled() {
-		count, retryAfter, err := l.cache.IncrWindow(ctx, redisKey, rule.Window)
+	if l.cache != nil && l.cache.Enabled() && l.redisCircuitClosed() {
+		timeout := l.redisTimeout
+		if timeout <= 0 {
+			timeout = defaultRateLimitRedisTimeout
+		}
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		count, retryAfter, err := l.cache.IncrWindow(callCtx, redisKey, rule.Window)
+		cancel()
 		if err == nil {
+			l.markRedisSuccess()
 			return rateLimitDecisionFor(count, retryAfter, rule)
+		}
+		// A caller-cancelled request is not evidence that Redis is down; only
+		// trip the breaker when the parent context is still alive.
+		if ctx.Err() == nil {
+			l.markRedisFailure()
 		}
 	}
 	retryAfter := rule.Window
 	count := int64(0)
 	if l.memory != nil {
-		count, retryAfter = l.memory.incr(redisKey, rule.Window, l.now())
+		count, retryAfter = l.memory.incr(redisKey, rule.Window, l.currentTime())
 	}
 	return rateLimitDecisionFor(count, retryAfter, rule)
 }

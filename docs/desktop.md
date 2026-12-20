@@ -63,6 +63,14 @@ which is what the `externalBin` entry in `tauri.conf.json` expects.
   `--host-kind desktop`. When this machine is not paired yet it mints a pairing
   code through the logged-in server session and passes it as `--pair-code`; the
   Connector then persists its token in `~/.waystation/connector`.
+- Automatic start requires the content WebView to sit on the configured
+  server's origin. A stored token is reused only when the shell-owned pairing
+  record `connector-pairing.json` (mode `0600`, in the app config directory)
+  names the same server; a fresh machine with no token or record may pair
+  automatically on that origin. A token with no record, or a record for a
+  different server, blocks auto-start and shows the pairing as needing repair.
+  Changing the server stops the Connector and requires an explicit
+  reconnect/re-pair, so a token from one server is never presented to another.
 - The Connector runs only while the app process is alive and the content view
   is on a logged-in workspace. Signing out stops it; hiding the window to the
   tray keeps it running.
@@ -184,21 +192,28 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
 
 ## Local data and security
 
-- The remote web client runs with a deliberately minimal Tauri capability
-  (`core:default`, `notification:default`, and `opener:allow-open-url` scoped to
-  `http://` and `https://` URLs); shell execution stays local to the bundled
-  Connector. External http(s) links go through the Tauri opener plugin's
-  `open_url` command, and the WebView does not navigate to external sites. The
-  local Connect screen still uses the `open_external` app command for browser
-  hand-offs such as Google sign-in.
+- The remote web client runs with a deliberately minimal Tauri capability: only
+  the `opener:allow-open-url` grant, scoped to `http://` and `https://` URLs.
+  `core:default` and `notification:default` are not granted to the remote page;
+  shell execution stays local to the bundled Connector. External http(s) links
+  go through the Tauri opener plugin's `open_url` command, and the WebView does
+  not navigate to external sites. The local Connect screen still uses the
+  `open_external` app command for browser hand-offs such as Google sign-in.
 - The remote page's Tauri IPC globals are hidden after a private invoke
   reference is captured, so the server-served client cannot call the rest of
   the shell API. The installed desktop package must contain this remote
   capability and the opener plugin.
+- The content WebView is navigation-guarded: top-level http(s) navigation is
+  allowed only to the configured server origin, an origin the local Connect
+  screen explicitly authorized for the current hand-off, or bundled local
+  pages; custom and external schemes are not top-level navigations. External
+  links still leave through the opener plugin.
 - The Connector state directory contains its bearer token. Keep it readable only
   by the user who runs the app.
 - The local settings file holds the last server origin and launch preferences,
-  not the Connector token or the account session.
+  not the Connector token or the account session; settings and the pairing
+  record are written mode `0600`. The Connector token stays in its own
+  `state.json`.
 - The server URL is user-supplied. Prefer HTTPS outside loopback/LAN and verify
   the certificate normally.
 
@@ -214,6 +229,9 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
   connected.
 - One app instance per user: a second launch raises the existing window instead
   of starting another process.
+- Changing the server stops the bundled Connector and requires an explicit
+  reconnect/re-pair; an existing token is reused only for the server recorded
+  in `connector-pairing.json`.
 - The bundled UI is Chinese-first (`zh-CN`); English coverage is partial.
 - There is no auto-update channel in this version.
 

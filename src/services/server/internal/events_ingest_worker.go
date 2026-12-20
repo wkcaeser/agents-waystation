@@ -22,7 +22,7 @@ const (
 	ingestQueueSize      = 32
 	ingestCoalesceWindow = 50 * time.Millisecond
 	ingestCoalesceEvents = 200
-	ingestWorkerIdle     = 5 * time.Minute
+	ingestWorkerIdle     = 5 * time.Minute // default; tests may shorten per server
 )
 
 type ingestJob struct {
@@ -35,9 +35,7 @@ type ingestQueue struct {
 	ch chan ingestJob
 }
 
-func (s *Server) ingestQueueFor(sessionID string) *ingestQueue {
-	s.ingestMu.Lock()
-	defer s.ingestMu.Unlock()
+func (s *Server) ingestQueueLocked(sessionID string) *ingestQueue {
 	if s.ingestQueues == nil {
 		s.ingestQueues = map[string]*ingestQueue{}
 	}
@@ -51,27 +49,40 @@ func (s *Server) ingestQueueFor(sessionID string) *ingestQueue {
 }
 
 // enqueueIngest hands one live batch to the session worker. A full queue is a
-// retryable rejection: the connector's outbox replays the batch.
+// retryable rejection: the connector's outbox replays the batch. The queue
+// lookup, send and retirement decision all share ingestMu: the worker can no
+// longer observe an empty queue, retire it and exit while a producer is about
+// to send into the retired channel.
 func (s *Server) enqueueIngest(conn *connectorConnV2, frame *waystationv2.ConnectorFrame, batch *waystationv2.EventBatch) {
 	sessionID := strings.TrimSpace(batch.GetSessionId())
-	queue := s.ingestQueueFor(sessionID)
+	s.ingestMu.Lock()
+	queue := s.ingestQueueLocked(sessionID)
 	select {
 	case queue.ch <- ingestJob{conn: conn, frame: frame, batch: batch}:
+		s.ingestMu.Unlock()
 	default:
+		s.ingestMu.Unlock()
 		conn.ack(frame.GetBatchId(), "rejected", "server_busy", "ingest queue is full; retry", 0)
 	}
 }
 
 func (s *Server) ingestWorker(sessionID string, queue *ingestQueue) {
-	idle := time.NewTimer(ingestWorkerIdle)
+	idleTimeout := s.ingestIdle
+	if idleTimeout <= 0 {
+		idleTimeout = ingestWorkerIdle
+	}
+	idle := time.NewTimer(idleTimeout)
 	defer idle.Stop()
 	for {
 		select {
 		case <-s.ingestCtx.Done():
 			return
 		case <-idle.C:
-			s.retireIngestQueue(sessionID, queue)
-			return
+			if s.retireIngestQueue(sessionID, queue) {
+				return
+			}
+			// Work arrived while we were retiring; keep the worker alive.
+			idle.Reset(idleTimeout)
 		case first := <-queue.ch:
 			if !s.waitPriming(s.ingestCtx, sessionID) {
 				return
@@ -104,20 +115,27 @@ func (s *Server) ingestWorker(sessionID string, queue *ingestQueue) {
 				default:
 				}
 			}
-			idle.Reset(ingestWorkerIdle)
+			idle.Reset(idleTimeout)
 		}
 	}
 }
 
-// retireIngestQueue drops the worker when it has been idle long enough. A
-// concurrent enqueue either finds the old queue (still in the map) or recreates
-// one after deletion; both are safe.
-func (s *Server) retireIngestQueue(sessionID string, queue *ingestQueue) {
+// retireIngestQueue drops the worker when it has been idle long enough. It
+// returns true when the worker may exit: either the queue was retired, or a
+// newer queue already replaced it. If a producer appended work before the
+// retirement lock, the queue stays registered and the worker keeps going.
+func (s *Server) retireIngestQueue(sessionID string, queue *ingestQueue) bool {
 	s.ingestMu.Lock()
 	defer s.ingestMu.Unlock()
-	if current := s.ingestQueues[sessionID]; current == queue && len(queue.ch) == 0 {
-		delete(s.ingestQueues, sessionID)
+	current := s.ingestQueues[sessionID]
+	if current != queue {
+		return true
 	}
+	if len(queue.ch) > 0 {
+		return false
+	}
+	delete(s.ingestQueues, sessionID)
+	return true
 }
 
 // ingestCombined commits every coalesced batch under one session write lock and
@@ -144,8 +162,7 @@ func (s *Server) ingestCombined(ctx context.Context, sessionID string, jobs []in
 			atNativeStart = true
 		}
 	}
-	lock := s.store.SessionWriteMu(sessionID)
-	lock.Lock()
+	unlock := s.store.LockSessionWrite(sessionID)
 	result, err := s.store.IngestSessionEvents(ctx, conn.hostID, sessionID, events, lastOrdinal, atNativeStart)
 	if err == nil {
 		if len(result.Written) > 0 {
@@ -157,7 +174,7 @@ func (s *Server) ingestCombined(ctx context.Context, sessionID string, jobs []in
 			s.publishV2RuntimeAfterEvents(ctx, sessionID, result.Written)
 		}
 	}
-	lock.Unlock()
+	unlock()
 
 	if err != nil {
 		code, message := ingestErrorCode(err)

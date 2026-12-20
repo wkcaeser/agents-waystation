@@ -1,6 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { RuntimeStatusFrameSchema } from "@waystation/protocol-bindings/v2/common";
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import {
   NoOpenSessionError,
   ProtocolMismatch,
@@ -512,3 +512,128 @@ async function openSnapshotWithQueue(
   rig.transport.deliver(fx.snapshotFrame(SID, log, { queue }));
   return promise;
 }
+
+describe("SessionSyncController view cache and transient coalescing", () => {
+  it("caches the folded view model until a fold input changes", async () => {
+    const rig = createRig({ autoAck: false });
+    const log = makeLog(11, 2);
+    await openSnapshot(rig, log.slice(0, 4), true);
+
+    const first = rig.controller.viewModel();
+    expect(rig.controller.viewModel()).toBe(first);
+    // Reading/acking does not change the fold input.
+    rig.controller.markRead();
+    expect(rig.controller.viewModel()).toBe(first);
+
+    rig.transport.deliver(fx.eventsFrame(SID, log.slice(4, 6)));
+    const second = rig.controller.viewModel();
+    expect(second).not.toBe(first);
+    expect(second.latestSeq).toBe(Number(log[5]!.seq));
+    expect(rig.controller.viewModel()).toBe(second);
+
+    rig.controller.addOptimisticUserMessage(SID, { clientMessageId: "cm-cache", text: "pending" });
+    const third = rig.controller.viewModel();
+    expect(third).not.toBe(second);
+    expect(rig.controller.viewModel()).toBe(third);
+
+    rig.controller.removeOptimisticUserMessage("cm-cache");
+    const fourth = rig.controller.viewModel();
+    expect(fourth).not.toBe(third);
+    expect(rig.controller.viewModel()).toBe(fourth);
+  });
+
+  it("coalesces transient deltas and flushes immediately on durable events (fake timers)", async () => {
+    vi.useFakeTimers();
+    try {
+      const rig = createRig({ autoAck: false, transientEmitMs: 33 });
+      const base = [
+        fx.turnStartEvent(1, 0, { turnId: "t1" }),
+        fx.userMessageEvent(2, "go", { turnId: "t1", rpcId: "rpc-1" }),
+        fx.stepStartEvent(3, 0, 0, { turnId: "t1", stepId: "s1" }),
+      ];
+      const opening = rig.controller.openSession(SID);
+      await vi.advanceTimersByTimeAsync(0);
+      rig.transport.deliver(
+        fx.snapshotFrame(SID, base, {
+          fromSeq: base[0]!.seq,
+          toSeq: base[base.length - 1]!.seq,
+          hasOlder: true,
+        }),
+      );
+      await opening;
+
+      let emits = 0;
+      rig.controller.subscribe(() => {
+        emits += 1;
+      });
+      rig.transport.deliver(
+        fx.transientDeltaFrame(SID, [
+          fx.assistantDeltaEvent(1, "hel", { turnId: "t1", stepId: "s1", messageId: "m1" }),
+        ]),
+      );
+      rig.transport.deliver(
+        fx.transientDeltaFrame(SID, [
+          fx.assistantDeltaEvent(2, "lo", { turnId: "t1", stepId: "s1", messageId: "m1" }),
+        ]),
+      );
+      // The view reflects both chunks immediately, but subscribers wait for
+      // the coalescing window instead of folding once per delta.
+      expect(rig.controller.viewModel().turns[0]!.assistantMessages[0]!.text).toBe("hello");
+      expect(emits).toBe(0);
+      await vi.advanceTimersByTimeAsync(32);
+      expect(emits).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(emits).toBe(1);
+      expect(rig.controller.viewModel().turns[0]!.assistantMessages[0]!.text).toBe("hello");
+
+      // A durable checkpoint flushes the pending transient overlay immediately
+      // and cancels the scheduled emission (no duplicate notification).
+      rig.transport.deliver(
+        fx.transientDeltaFrame(SID, [
+          fx.assistantDeltaEvent(3, "!", { turnId: "t1", stepId: "s1", messageId: "m1" }),
+        ]),
+      );
+      rig.transport.deliver(
+        fx.eventsFrame(SID, [
+          fx.assistantMessageEvent(4, "hello!", { turnId: "t1", stepId: "s1", messageId: "m1" }),
+        ]),
+      );
+      expect(emits).toBe(2);
+      expect(rig.controller.viewModel().turns[0]!.assistantMessages[0]!.text).toBe("hello!");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(emits).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending transient emission on close", async () => {
+    vi.useFakeTimers();
+    try {
+      const rig = createRig({ autoAck: false, transientEmitMs: 33 });
+      const base = [fx.turnStartEvent(1, 0, { turnId: "t1" })];
+      const opening = rig.controller.openSession(SID);
+      await vi.advanceTimersByTimeAsync(0);
+      rig.transport.deliver(
+        fx.snapshotFrame(SID, base, { fromSeq: 1n, toSeq: 1n, hasOlder: true }),
+      );
+      await opening;
+      let emits = 0;
+      rig.controller.subscribe(() => {
+        emits += 1;
+      });
+      rig.transport.deliver(
+        fx.transientDeltaFrame(SID, [
+          fx.assistantDeltaEvent(0, "x", { turnId: "t1", stepId: "s1", messageId: "m1" }),
+        ]),
+      );
+      expect(emits).toBe(0);
+      rig.controller.closeSession();
+      expect(emits).toBe(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(emits).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

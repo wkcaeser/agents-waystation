@@ -23,7 +23,7 @@ VERSION_FILE = ROOT / "version.json"
 TAURI_CONF = ROOT / "src/apps/shell-desktop/src-tauri/tauri.conf.json"
 CARGO_TOML = ROOT / "src/apps/shell-desktop/src-tauri/Cargo.toml"
 CONNECTOR_VERSION = ROOT / "src/services/connector/internal/version.go"
-CLIENT_SERVICES = ROOT / "src/apps/client/src/aw-services.client.ts"
+CLIENT_BRAND = ROOT / "src/apps/client/src/aw-services/brand.ts"
 
 
 def load_version(root: Path = ROOT) -> dict:
@@ -59,10 +59,14 @@ def read_connector_version(root: Path = ROOT) -> str:
 
 
 def read_client_version(root: Path = ROOT) -> str:
-    text = (root / "src/apps/client/src/aw-services.client.ts").read_text(encoding="utf-8")
-    match = re.search(r"^const BRAND_VERSION\s*=\s*'([^']+)'\s*$", text, re.MULTILINE)
+    path = root / "src/apps/client/src/aw-services/brand.ts"
+    if not path.is_file():
+        # Older trees kept the brand constant in the plugin entry file.
+        path = root / "src/apps/client/src/aw-services.client.ts"
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r"^(?:export\s+)?const BRAND_VERSION\s*=\s*'([^']+)'\s*$", text, re.MULTILINE)
     if not match:
-        raise ValueError("client aw-services.client.ts: missing BRAND_VERSION")
+        raise ValueError("client aw-services/brand.ts: missing BRAND_VERSION")
     return match.group(1)
 
 
@@ -73,7 +77,7 @@ def check(root: Path = ROOT) -> list[str]:
         ("tauri.conf.json", read_tauri_version),
         ("Cargo.toml", read_cargo_version),
         ("connector internal/version.go", read_connector_version),
-        ("client aw-services.client.ts", read_client_version),
+        ("client aw-services/brand.ts", read_client_version),
     ]
     for label, read in readers:
         value = read(root)

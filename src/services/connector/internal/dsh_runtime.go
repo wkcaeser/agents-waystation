@@ -30,21 +30,30 @@ func (r *Runtime) dshApprovalPolicySupported() bool {
 }
 
 func (r *Runtime) runDSHResume(ctx context.Context, commandID, requestID string, session *ParsedSession, prompt string, descriptors []attachmentDescriptor) (codexRunResult, error) {
-	// A session selected through DSH Web is owned by the DSH Web session
-	// controller; the headless CLI (and the Desktop Bridge) would be a second
-	// writer. Send through the same controller that holds the write handle.
-	if r.dshWeb != nil && r.dshWebOwns(session.SessionID) && r.dshWebAvailable(ctx) {
-		return r.runDSHWebResume(ctx, commandID, requestID, session, prompt, descriptors)
+	// A session owned by DSH Web must stay with that writer. If DSH Web is
+	// transiently unavailable, fail closed with a retryable queue error
+	// instead of falling through to the headless CLI or Desktop Bridge, either
+	// of which would create a second writer on the same native session.
+	if r.dshWebOwns(session.SessionID) {
+		if r.dshWeb != nil && r.dshWebAvailable(ctx) {
+			return r.runDSHWebResume(ctx, commandID, requestID, session, prompt, descriptors)
+		}
+		return codexRunResult{}, &commandError{
+			Code: "session_busy",
+			Err:  errors.New("DSH Web owns this session but is temporarily unavailable; the prompt was not sent to another writer and can be retried"),
+		}
 	}
 	// An explicitly configured Desktop Bridge owns every DSH prompt. Falling
 	// back to headless on a transient bridge failure would race the DSH
 	// Desktop writer on the same native session, so this path fails closed.
 	if r.dshBridge != nil {
-		return r.runDSHBridgeResume(ctx, commandID, session, prompt, descriptors)
+		return r.runDSHBridgeResume(ctx, commandID, requestID, session, prompt, descriptors)
 	}
 	// With DSH Web available, use its session controller for every prompt:
 	// it is the only DSH transport that can change model/effort, and it keeps
-	// one writer per native session.
+	// one writer per native session. runDSHWebResume persists Web ownership
+	// before sending so a later outage fails closed instead of switching
+	// transports.
 	if r.dshWeb != nil && r.dshWebAvailable(ctx) {
 		return r.runDSHWebResume(ctx, commandID, requestID, session, prompt, descriptors)
 	}
@@ -140,7 +149,7 @@ func (r *Runtime) runDSHResume(ctx context.Context, commandID, requestID string,
 
 func (r *Runtime) runDSHCreate(ctx context.Context, commandID, requestID, cwd, prompt, model, reasoningEffort, permissionMode string, descriptors []attachmentDescriptor) (codexRunResult, error) {
 	if r.dshBridge != nil {
-		return r.runDSHBridgeCreate(ctx, commandID, cwd, prompt, model, reasoningEffort, permissionMode, descriptors)
+		return r.runDSHBridgeCreate(ctx, commandID, requestID, cwd, prompt, model, reasoningEffort, permissionMode, descriptors)
 	}
 	// Attachments are only verified on the DSH Web session controller; a
 	// headless one-shot cannot carry images. The model catalog probe decides

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +143,91 @@ func endpointHost(endpoint string) string {
 	return rest
 }
 
+const pushAllowedHostsEnv = "WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS"
+
+// defaultPushEndpointHostPatterns are the browser push services supported out
+// of the box. A leading "*." matches any subdomain (not the bare domain).
+var defaultPushEndpointHostPatterns = []string{
+	"fcm.googleapis.com",
+	"updates.push.services.mozilla.com",
+	"*.push.services.mozilla.com",
+	"web.push.apple.com",
+	"*.push.apple.com",
+	"*.notify.windows.com",
+}
+
+// pushEndpointHostPatterns returns the default service patterns plus any
+// comma-separated overrides from WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS.
+func pushEndpointHostPatterns() []string {
+	patterns := append([]string(nil), defaultPushEndpointHostPatterns...)
+	for _, raw := range strings.Split(os.Getenv(pushAllowedHostsEnv), ",") {
+		if pattern := strings.ToLower(strings.TrimSpace(raw)); pattern != "" {
+			patterns = append(patterns, pattern)
+		}
+	}
+	return patterns
+}
+
+func pushEndpointHostAllowed(host string, patterns []string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	for _, raw := range patterns {
+		pattern := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if pattern == "" {
+			continue
+		}
+		if strings.HasPrefix(pattern, "*.") {
+			suffix := pattern[1:] // ".example.com"
+			if len(suffix) > 1 && strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+				return true
+			}
+			continue
+		}
+		if host == pattern {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePushEndpoint rejects subscription endpoints that could be used for
+// SSRF or to address internal services: only https URLs on an allowed public
+// push-service host are accepted. IP literals and local/private names are
+// rejected before the allowlist is consulted.
+func validatePushEndpoint(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("endpoint is required")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("endpoint is not a valid URL")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return errors.New("push endpoint must use https")
+	}
+	if parsed.User != nil {
+		return errors.New("push endpoint must not contain credentials")
+	}
+	hostname := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if hostname == "" {
+		return errors.New("push endpoint host is required")
+	}
+	if net.ParseIP(hostname) != nil {
+		return errors.New("push endpoint must not be an IP address")
+	}
+	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") ||
+		strings.HasSuffix(hostname, ".local") || strings.HasSuffix(hostname, ".internal") {
+		return errors.New("push endpoint must be a public host")
+	}
+	if !pushEndpointHostAllowed(hostname, pushEndpointHostPatterns()) {
+		return errors.New("push endpoint host is not an allowed push service")
+	}
+	return nil
+}
+
 func (s *Server) handlePushConfig(w http.ResponseWriter, _ *http.Request, _ User) {
 	if s.push == nil || !s.push.enabledForClient() {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
@@ -164,10 +252,17 @@ func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request, use
 		writeError(w, http.StatusBadRequest, "invalid_request", "endpoint and keys are required", false, "")
 		return
 	}
+	if err := validatePushEndpoint(request.Endpoint); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), false, "")
+		return
+	}
 	if err := s.store.UpsertPushSubscription(r.Context(), user.ID, request.Endpoint, request.Keys.P256dh, request.Keys.Auth); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not save push subscription", true, "")
 		return
 	}
+	// Never audit the push endpoint or its encryption keys: they identify the
+	// browser subscription and are credential material.
+	s.audit(r.Context(), user.ID, auditActionPushSubscribe, "push_subscription", "", nil, r)
 	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
 }
 
@@ -191,5 +286,6 @@ func (s *Server) handlePushUnsubscribe(w http.ResponseWriter, r *http.Request, u
 		writeError(w, http.StatusInternalServerError, "internal", "could not delete push subscription", true, "")
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionPushUnsubscribe, "push_subscription", "", nil, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

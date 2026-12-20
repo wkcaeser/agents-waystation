@@ -1,10 +1,22 @@
 #!/usr/bin/env node
-// Allow self-hosted servers reachable over plain HTTP (LAN / 127.0.0.1) in the
-// generated Android project. Tauri's template defines
-// `manifestPlaceholders["usesCleartextTraffic"]` in build.gradle.kts (false for
-// release); the manifest only carries the placeholder, so patch the Gradle
-// placeholder instead of hard-coding an attribute.
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+// Harden the generated Android project: disable cleartext HTTP by default and
+// permit it only for loopback hosts (localhost / 127.0.0.1) via a generated
+// network security config. Non-loopback servers must use HTTPS; connect.html
+// enforces the same rule and Android's cleartext policy backs it up.
+//
+// Tauri's template defines `manifestPlaceholders["usesCleartextTraffic"]` in
+// build.gradle.kts (false for release) and the manifest only carries the
+// placeholder. Patch the placeholder to false and also set the attributes
+// explicitly on <application> so a template change cannot silently re-enable
+// cleartext for every host.
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const androidRoot = process.argv[2] ?? "src/apps/shell-desktop/src-tauri/gen/android";
@@ -22,13 +34,84 @@ if (!existsSync(gradle)) {
   process.exit(1);
 }
 const before = readFileSync(gradle, "utf8");
-const after = before.replace(/(manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*")(false|true)(")/g, '$1true$3');
-if (after === before && !before.includes('manifestPlaceholders["usesCleartextTraffic"] = "true"')) {
+const after = before.replace(
+  /(manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*")(false|true)(")/g,
+  "$1false$3",
+);
+if (after === before && !before.includes('manifestPlaceholders["usesCleartextTraffic"] = "false"')) {
   console.error("android-patch-manifest: cleartext placeholder not found in build.gradle.kts");
   process.exit(1);
 }
 writeFileSync(gradle, after);
-console.log(`android-patch-manifest: enabled cleartext traffic in ${gradle}`);
+console.log(`android-patch-manifest: disabled cleartext traffic in ${gradle}`);
+
+// Android Network Security Config: deny cleartext globally, allow it only for
+// loopback so `http://127.0.0.1:8080` and `http://localhost:8080` still work for
+// local testing. A LAN server must be reached over HTTPS.
+const networkConfig = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
+`;
+const resXmlDir = join(androidRoot, "app/src/main/res/xml");
+mkdirSync(resXmlDir, { recursive: true });
+const networkConfigPath = join(resXmlDir, "network_security_config.xml");
+if (!existsSync(networkConfigPath) || readFileSync(networkConfigPath, "utf8") !== networkConfig) {
+  writeFileSync(networkConfigPath, networkConfig);
+  console.log(`android-patch-manifest: wrote loopback-only cleartext policy to ${networkConfigPath}`);
+}
+
+function setAttributeOnApplication(xml, name, value) {
+  const application = /<application\b[^>]*>/.exec(xml);
+  if (!application) return { xml, found: false };
+  const tag = application[0];
+  const attribute = new RegExp(`\\s${name}="[^"]*"`);
+  let next = tag;
+  if (attribute.test(next)) {
+    next = next.replace(attribute, ` ${name}="${value}"`);
+  } else {
+    const selfClosing = next.endsWith("/>");
+    const base = selfClosing ? next.slice(0, -2) : next.slice(0, -1);
+    next = `${base} ${name}="${value}"${selfClosing ? "/>" : ">"}`;
+  }
+  if (next === tag) return { xml, found: true };
+  return {
+    xml: xml.slice(0, application.index) + next + xml.slice(application.index + tag.length),
+    found: true,
+  };
+}
+
+// The manifest attributes back up the Gradle placeholder and the generated
+// network security config. Keep both literal so a future Tauri template update
+// cannot reintroduce app-wide cleartext.
+const cleartextManifestPath = join(androidRoot, "app/src/main/AndroidManifest.xml");
+if (existsSync(cleartextManifestPath)) {
+  let manifestXml = readFileSync(cleartextManifestPath, "utf8");
+  let patched = setAttributeOnApplication(manifestXml, "android:usesCleartextTraffic", "false");
+  if (!patched.found) {
+    console.warn("android-patch-manifest: <application> not found; cleartext attributes not applied");
+  } else {
+    manifestXml = patched.xml;
+    patched = setAttributeOnApplication(
+      manifestXml,
+      "android:networkSecurityConfig",
+      "@xml/network_security_config",
+    );
+    manifestXml = patched.xml;
+    if (patched.found) {
+      writeFileSync(cleartextManifestPath, manifestXml);
+      console.log(
+        `android-patch-manifest: applied networkSecurityConfig and usesCleartextTraffic=false in ${cleartextManifestPath}`,
+      );
+    }
+  }
+} else {
+  console.warn("android-patch-manifest: AndroidManifest.xml not found; cleartext attributes not applied");
+}
 
 // The Tauri Android template enables edge-to-edge in MainActivity but does not
 // inset the WebView, which leaves the app under the status bar. Apply the system

@@ -20,12 +20,14 @@ file preview in the web client.
    the request fails with `404 not_found` or `502 file_download_failed`.
 3. The Connector accepts only an absolute path, and only when the cleaned path
    is inside one of its configured `--workspace-root` values (or, when
-   `sessionId` is supplied, the scanned session's working directory). It
-   rejects a path outside those roots with `file_forbidden`, a missing or
-   non-regular file with `file_not_found`/`file_read_failed`, and an offset past
-   the end of the file with `file_range`. Each request opens the file and seeks
-   to an offset, so the file is sent in chunks of at most 1 MiB without reading
-   it from the beginning on every chunk.
+   `sessionId` is supplied, the scanned session's working directory). The open
+   goes through `os.OpenRoot`, so a symlink or path traversal that resolves
+   outside the selected root is rejected even when the lexical path looked
+   allowed. It rejects a path outside those roots with `file_forbidden`, a
+   missing or non-regular file with `file_not_found`/`file_read_failed`, and an
+   offset past the end of the file with `file_range`. Each request opens the
+   file and seeks to an offset, so the file is sent in chunks of at most 1 MiB
+   without reading it from the beginning on every chunk.
 4. The Server writes the chunk metadata and bytes to the response with
    `Content-Disposition: attachment`, the Connector-detected content type (or
    `application/octet-stream`), `X-Content-Type-Options: nosniff`, and
@@ -34,10 +36,13 @@ file preview in the web client.
 A single download is capped at 256 MiB, and each chunk request times out after
 25 seconds.
 
-The Connector's containment check is lexical after cleaning the absolute path:
-symlinks inside an allowed root are followed when the file is opened, so keep
-workspace roots free of links that escape the intended tree. The same workspace
-root check applies to the batch stat used by the session file list below.
+Open and stat both use `os.OpenRoot`: a symlink inside an allowed root that
+resolves outside it is rejected instead of being followed out of the tree. The
+batch stat request used by the session file list below carries no session id in
+the protocol, so it is bounded to the configured workspace roots only; a file
+that exists only because it was resolved through the session's working
+directory can still be downloaded (the download request carries `sessionId`)
+but may be dropped from the filtered session file list.
 
 ## Clients
 
@@ -102,10 +107,13 @@ The list is built from every Harness kind, not from one vendor's naming:
 A non-shell tool that only reads a path is not listed: an entry needs a
 file-write, edit or patch payload. A shell command with a concrete path-like
 token is listed whether it writes or reads the file. Before returning, the
-Server asks the Host's Connector to stat the candidates and keeps only files that
-still exist and changed during the session (a one-hour grace before the session
-start is allowed). That stat request is bounded to the Connector's workspace
-roots; if the request itself is unavailable, the unfiltered list is returned.
+Server asks the Host's Connector to stat the candidates and keeps only files
+that still exist and changed during the session (a one-hour grace before the
+session start is allowed). That stat request is bounded to the Connector's
+workspace roots (not the session working directory, because the protocol
+request has no session id), uses the same symlink-safe containment as
+downloads, and returns the unfiltered list if the request itself is
+unavailable.
 
 The derived list is stored in the `session_files` table, so it survives the
 event window evicting the `tool/call` events that produced it. It is deleted

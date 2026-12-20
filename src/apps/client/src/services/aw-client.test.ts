@@ -31,7 +31,7 @@ type RouteHandler = (init: RequestInit) => FakeResponse | Promise<FakeResponse>;
 class FakeServer {
   /** Answer overrides keyed by "<METHOD> <path>" or bare path. */
   readonly routes = new Map<string, RouteHandler>();
-  readonly requests: Array<{ path: string; method: string }> = [];
+  readonly requests: Array<{ path: string; method: string; search: string }> = [];
   sessions: unknown[] = [
     {
       id: SESSION_ID,
@@ -69,7 +69,7 @@ class FakeServer {
   fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(String(input), "http://localhost");
     const method = (init.method ?? "GET").toUpperCase();
-    this.requests.push({ path: url.pathname, method });
+    this.requests.push({ path: url.pathname, method, search: url.search });
     const override = this.routes.get(`${method} ${url.pathname}`) ?? this.routes.get(url.pathname);
     const response = override ? await override(init) : this.defaultRoute(method, url.pathname, init);
     const status = response.status ?? 200;
@@ -350,5 +350,110 @@ describe("assets", () => {
       assetId: "asset-1",
       url: "/api/v1/assets/asset-1?sig=x",
     });
+  });
+});
+
+describe("session search", () => {
+  it("searches with an encoded query, maps rows/snippets and exposes nextCursor", async () => {
+    const { server, client } = rig();
+    server.routes.set("GET /api/v1/sessions", () => ({
+      body: {
+        sessions: [
+          {
+            id: "sess-2",
+            hostId: HOST_ID,
+            harnessId: HARNESS_ID,
+            harnessKind: "dsh",
+            title: "Fix flaky",
+            cwd: "/work/repo",
+            updatedAt: "2026-11-12T10:00:00Z",
+            snippet: "matched excerpt",
+          },
+        ],
+        nextCursor: "cursor-2",
+      },
+    }));
+    const page = await client.searchSessions!("Fix flaky/2", { limit: 5, cursor: "cur/1" });
+    expect(page.rows[0]).toMatchObject({
+      id: "sess-2",
+      title: "Fix flaky",
+      cwd: "/work/repo",
+      hostName: "WK-HOME",
+      snippet: "matched excerpt",
+      capabilities: { create: true, send: true, approve: true },
+    });
+    expect(page.hasMore).toBe(true);
+    expect(page.nextCursor).toBe("cursor-2");
+    const request = server.requests.find((entry) => entry.path === "/api/v1/sessions");
+    expect(request?.search).toBe("?query=Fix+flaky%2F2&limit=5&cursor=cur%2F1");
+  });
+
+  it("skips the network for empty queries and pre-aborted signals", async () => {
+    const { server, client } = rig();
+    await expect(client.searchSessions!("   ")).resolves.toEqual({ rows: [], hasMore: false });
+    expect(server.requests.filter((entry) => entry.path === "/api/v1/sessions")).toHaveLength(0);
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(client.searchSessions!("fix", { signal: controller.signal })).rejects.toMatchObject({
+      code: "aborted",
+      status: 0,
+    });
+    expect(server.requests.filter((entry) => entry.path === "/api/v1/sessions")).toHaveLength(0);
+  });
+
+  it("maps an in-flight abort to an aborted AwRequestError", async () => {
+    const { server, client } = rig();
+    server.routes.set(
+      "GET /api/v1/sessions",
+      (init) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener(
+            "abort",
+            () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            { once: true },
+          );
+        }),
+    );
+    const controller = new AbortController();
+    const pending = client.searchSessions!("fix", { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "aborted", status: 0 });
+  });
+
+  it("surfaces search HTTP failures as typed AwRequestError", async () => {
+    const { server, client } = rig();
+    server.routes.set("GET /api/v1/sessions", () => ({
+      status: 500,
+      body: { error: { code: "search_failed", message: "search unavailable", retryable: true } },
+    }));
+    await expect(client.searchSessions!("fix")).rejects.toMatchObject({
+      code: "search_failed",
+      status: 500,
+      message: "search unavailable",
+    });
+  });
+
+  it("reports hasMore for a full page and listSessions tolerates nextCursor without auto-paging", async () => {
+    const { server, client } = rig();
+    server.routes.set("GET /api/v1/sessions", () => ({
+      body: { sessions: server.sessions, nextCursor: "next-page" },
+    }));
+    const page = await client.searchSessions!("fix", { limit: 1 });
+    expect(page.hasMore).toBe(true);
+    expect(page.nextCursor).toBe("next-page");
+    // listSessions keeps returning the first page and never follows nextCursor.
+    const before = server.requests.filter((entry) => entry.path === "/api/v1/sessions").length;
+    const rows = await client.listSessions();
+    expect(rows).toHaveLength(1);
+    expect(server.requests.filter((entry) => entry.path === "/api/v1/sessions")).toHaveLength(before + 1);
+
+    server.routes.set("GET /api/v1/sessions", () => ({ body: { sessions: server.sessions } }));
+    const fullPage = await (async () => {
+      const { client: fresh } = rig();
+      return fresh.searchSessions!("fix", { limit: 1 });
+    })();
+    expect(fullPage.rows).toHaveLength(1);
+    expect(fullPage.hasMore).toBe(true);
   });
 });

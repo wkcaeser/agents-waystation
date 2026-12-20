@@ -77,6 +77,110 @@ jobs:
       - name: Build client
         run: pnpm --filter @waystation/client build
 
+  race:
+    name: Go race tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: waystation_test
+          POSTGRES_USER: waystation
+          POSTGRES_PASSWORD: waystation_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U waystation -d waystation_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/server/go.sum
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+
+      - name: Go race tests
+        env:
+          # The race detector needs cgo and a C toolchain (present on ubuntu-latest).
+          CGO_ENABLED: "1"
+          # Dedicated service container for this job; DB-backed server tests
+          # create and drop their own uniquely named schemas.
+          WAYSTATION_TEST_DB_URL: postgresql://waystation:waystation_test_password@127.0.0.1:5432/waystation_test?sslmode=disable
+        run: make test-race
+
+  boot-audit:
+    name: client boot audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.15.0"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Build client
+        # Production build: the first-screen gzip budget gate is enforced here.
+        run: pnpm --filter @waystation/client build
+
+      - name: Boot audit (desktop)
+        run: node scripts/aw-boot-audit.mjs --dist src/apps/client/dist --port 18222 --out /tmp/aw-boot-audit-desktop --timeout 20000
+
+      - name: Boot audit (phone)
+        run: node scripts/aw-boot-audit.mjs --dist src/apps/client/dist --port 18223 --out /tmp/aw-boot-audit-phone --viewport 390x844 --timeout 20000
+
+      - name: Upload boot audit reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-audit-reports
+          path: |
+            /tmp/aw-boot-audit-desktop
+            /tmp/aw-boot-audit-phone
+          if-no-files-found: ignore
+
+  vendor-replay:
+    name: vendor mirror + patch replay (network)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Mirror pristine DSH from npm, replay patches, verify final tree
+        # Separate job: network-dependent (pinned npm release), read-only on the
+        # checkout; mirrors into a temp dir and compares with INTEGRITY.json.
+        # The offline integrity check runs in the `check` job via `make check`.
+        run: make check-vendor-replay
+
   docker-smoke:
     name: docker / compose smoke
     runs-on: ubuntu-latest

@@ -37,13 +37,13 @@ flowchart TD
 
 | Feature | Current design and limits |
 | --- | --- |
-| Account and access | Sign-in and verification, account-owned Host pairing, and owner-scoped session, command and file access. See [security](security.md) and the [API](api.md). |
+| Account and access | Sign-in and verification, account-owned Host pairing, owner-scoped session, command and file access, and a best-effort user-scoped audit trail. See [security](security.md) and the [API](api.md). |
 | Hosts and Harnesses | Native stores and bound execution drivers report merged capabilities and per-Host model catalogs. Host details expose resource telemetry where the Connector can collect it. See [Harness model](#harness-model-native-stores-and-drivers) and [monitoring](monitoring.md). |
-| Sessions and transcript | Connectors discover native sessions; the Server owns the shared ordered event window and read state; clients synchronize over WTP v2. See the components below and the [API](api.md). |
-| Agent commands and collaboration | The host runs admitted prompts, handles approvals/questions, and supports steering where advertised. The Server holds the durable queue and dispatches to the owning Connector. See [queue behavior](queue.md). |
-| Assets and host files | Attachments are stored by the Server; host file requests are relayed to the Connector within authorized paths. The client previews and downloads supported resources. See [files](files.md). |
-| Web and native clients | The hosted Web build adapts DSH rendering to AW services; desktop and Android load the hosted client through their shells. See the [client feature inventory](DSH_WEB_FEATURES.md) and [DSH Web upgrade checklist](DSH_WEB_UPGRADE_CHECKLIST.md). |
-| Deployment and operations | Each deployment runs one Server, PostgreSQL, optional Redis, and any number of paired Connectors. See [configuration](configuration.md) and [operations](operations.md). |
+| Sessions and transcript | Connectors discover native sessions; the Server owns the shared ordered event window and read state, lists them with keyset pagination, and searches metadata only; clients synchronize over WTP v2. See the components below and the [API](api.md). |
+| Agent commands and collaboration | The host runs admitted prompts, handles approvals/questions, and supports steering where advertised. The Server holds the durable queue and dispatches to the owning Connector with truthful failure reporting. See [queue behavior](queue.md). |
+| Assets and host files | Attachments are stored by the Server; host file requests are relayed to the Connector within authorized paths, with symlink-safe root containment. The client previews and downloads supported resources. See [files](files.md). |
+| Web and native clients | The hosted Web build adapts DSH rendering to AW services; desktop and Android load the hosted client through guarded shells. Browser push, session search, `/s/<id>` URL sync and the AW-owned settings live in the client. See the [client feature inventory](DSH_WEB_FEATURES.md) and [DSH Web upgrade checklist](DSH_WEB_UPGRADE_CHECKLIST.md). |
+| Deployment and operations | Each deployment runs one Server, PostgreSQL, optional Redis, and any number of paired Connectors. Migrations are checksummed, and the build verifies the vendored DSH tree. See [configuration](configuration.md) and [operations](operations.md). |
 
 ## Components
 
@@ -82,19 +82,36 @@ viewer/controller only.
   registration and account portal, and the built web client at the origin root.
 - One multiplexed WTP v2 WebSocket at `/api/v1/realtime` for browsers and
   `/api/v1/connector/ws` for Connectors, both using the `waystation.v2`
-  subprotocol.
+  subprotocol. Browser requests authenticate with the cookie or a ticket/access
+  token; Connectors send their paired token only as `Authorization: Bearer`
+  (query-string tokens are rejected). Access tokens are rejected after their
+  device is revoked.
 - PostgreSQL is the source of truth for accounts, hosts, sessions, the retained
   event window, read state, queue rows, commands, attachment metadata, the
-  session file index and the latest host metrics snapshot. Redis is optional and
-  never owns durable facts.
+  session file index, the append-only audit log and the latest host metrics
+  snapshot. Redis is optional and never owns durable facts.
 - Assigns a per-session contiguous `seq`, validates and persists connector
-  events, fans them out to subscribers, materializes an empty window on open,
-  and detects and re-materializes damaged windows from the native session.
+  events, fans them out to subscribers without blocking ingest, materializes an
+  empty window on open, and detects and re-materializes damaged windows from the
+  native session. A subscription buffers live broadcasts while its initial
+  snapshot/replay is in flight and closes on overflow so the client resyncs;
+  session-log writes for one session are ordered by a per-session lock held
+  across commit and broadcast.
 - Dispatches commands (`session.create`, `session.send` in queue or steer mode,
   `session.interrupt`, `notice.respond` and `selection.update`) to the Connector
-  that owns the host, including durable queue dispatch.
+  that owns the host, including durable queue dispatch. A command is marked
+  dispatched only after the frame is accepted by the Connector writer; otherwise
+  the queue row reverts and the result is reported truthfully.
+- Serves `GET /api/v1/sessions` with keyset pagination (`limit` default 100,
+  maximum 200, opaque `cursor`) and metadata-only search (`query`, alias `q`),
+  and `GET /api/v1/audit` with a user-scoped, action-filterable audit timeline.
+- Applies embedded migrations under a PostgreSQL advisory lock, verifying a
+  SHA-256 checksum for every already-applied migration and refusing to start on
+  a mismatch.
 - Serves the static client from `WAYSTATION_WEB_DIR`; no separate web server is
-  required for a single-node deployment.
+  required for a single-node deployment. Static responses carry
+  `X-Content-Type-Options`, `Referrer-Policy` and a non-script CSP pinning
+  framing, base and object sources.
 
 ### Connector (`src/services/connector`)
 
@@ -121,9 +138,29 @@ viewer/controller only.
 - Executes commands and reports command results, runtime state and notices.
 - Keeps a local SQLite index for incremental scanning and a durable outbox for
   offline resilience. The Server remains the only writer of the shared timeline;
-  the native session on the Host remains the system of record.
+  the native session on the Host remains the system of record. The index is
+  pruned hourly (old terminal command results, notice revisions, published-event
+  dedupe rows and missing-session caches); dropping published-event rows can
+  cause a later replay, which the Server deduplicates by event id.
 - Samples host resources and serves on-demand file chunks over the same
   authenticated WebSocket; no inbound port is opened on the controlled machine.
+- File access goes through `os.OpenRoot` containment: workspace roots and a
+  download's session working directory are roots, and symlink or traversal
+  escapes are rejected. The batch file stat protocol request carries no session
+  id, so it is bounded to workspace roots only.
+- Spawned agent and ACP processes receive a filtered environment with every
+  `WAYSTATION_*` variable removed, so control-plane tokens and pairing codes are
+  not visible to agents.
+- Writes a runtime-owned `status.json` (mode 0600) with connection, scan,
+  watcher and outbox health for `status` and `doctor`. `doctor` also checks DSH
+  Web, the Desktop Bridge, ACP configuration, watcher health, outbox age and
+  known-but-unsupported DSH session formats.
+- DSH uses one writer at a time. Once DSH Web owns a session, that ownership is
+  persisted and a Web outage fails the send closed instead of falling back to
+  the CLI or Desktop Bridge. The Desktop Bridge has no cancel RPC, so DSH does
+  not advertise `interrupt` while a bridge is configured; an accepted bridge
+  turn stays pending until the native session settles or a 30-minute timeout,
+  and Stop returns a truthful unsupported error.
 
 ### Web client (`src/apps/client`)
 
@@ -136,7 +173,27 @@ viewer/controller only.
   deferred "Load earlier" consumption, pending-submission attachments, session
   status and reading, streaming remote events, session-scoped Cordis contexts,
   hosts, approvals, queue, attachments, account, model/permission selection and
-  host monitoring.
+  host monitoring. The entry module is a small composition layer; the service
+  implementation lives in focused modules under
+  `src/apps/client/src/aw-services/`, and slot registration prefers the stock
+  `slots.inject` lifecycle (with a bounded retry fallback, a 15-second watchdog
+  and teardown) instead of long retry timers.
+- The account settings dialog hosts the Web Push enable/disable control
+  (unsupported, denied, server-disabled, enabled, disabled and error states).
+  Session search calls `GET /api/v1/sessions` with abort handling and a short
+  page cache; the active session synchronizes with `/s/<id>` through
+  `pushState`/`replaceState`/`popstate` and canonicalizes legacy aliases.
+  Dialogs trap focus, close on Escape and restore focus; file paths and host
+  rows are keyboard operable.
+- Fatal authentication and protocol errors stop the reconnect loop; one
+  single-flight auth refresh runs per 401 cycle, a terminal unauthorized
+  response redirects to login, and a protocol mismatch is terminal. Transient
+  1008 closes (rate limits, slow consumers) still reconnect with backoff.
+- The streaming pipeline caches folded view models, coalesces transient deltas
+  to 33 ms, and identifies entries by content hash instead of stringifying the
+  whole window. Earlier history is bounded to 50,000 retained events by default
+  (`UNLIMITED_EARLIER_EVENTS` opts out), and service-layer user strings have
+  Chinese and English variants.
 - The client opens `dsh-resource://file/...` resources, file-mention buttons and
   inline file paths in its own authenticated file preview backed by
   `/api/file`, resolving relative paths against the session workspace and
@@ -159,13 +216,26 @@ viewer/controller only.
 - `src/apps/shell-desktop` is a Tauri 2 project used for the Windows/macOS
   desktop app. Its bundle declares the Go Connector as an `externalBin` sidecar,
   and the Rust host starts and supervises it (`start_connector` in
-  `src-tauri/src/lib.rs`). A monitor thread starts the Connector once the
-  content WebView is on a signed-in server and stops it on sign-out; closing the
-  window to the tray keeps it running. The local settings page has a
-  **本机 Connector** pane for status and reconnects.
+  `src-tauri/src/lib.rs`). The content WebView's top-level navigation is guarded
+  to the configured server origin, an origin explicitly authorized by the
+  packaged Connect screen, or local app pages; external http(s) links are not
+  navigated inside the WebView. A monitor thread starts the Connector only when
+  the content WebView is on the configured server's signed-in workspace. A
+  stored token is reused only when the shell-owned pairing record
+  (`connector-pairing.json`, mode 0600) names that server; a fresh machine may
+  pair automatically on that origin, while a token without a matching record
+  or a record for another server blocks auto-start until an explicit
+  reconnect/re-pair. The monitor stops the Connector on sign-out; changing the
+  server stops the Connector and requires an explicit reconnect/re-pair. The local settings page
+  has a **本机 Connector** pane for status and reconnects; settings and pairing
+  files are written 0600.
 - The Android build uses the same Tauri project but sets `externalBin` to an
   empty list: it has no Connector sidecar and is a viewer/controller. It starts
   on a local Connect screen and then loads the configured Server's web client.
+  Android's generated manifest and network security config disable cleartext
+  traffic by default, allowing `http://` only for loopback hosts; the Connect
+  screen rejects non-loopback `http://`, requires HTTPS for LAN servers and
+  defaults bare LAN hosts to https.
 - Both shells are optional. A browser is a complete client.
 
 ## Harness model: Native Stores and drivers
@@ -218,8 +288,10 @@ The Connector applies these rules before publishing a scan snapshot:
    - creation uses the native driver. Claude creation can fall back to a bound
      ACP driver only for pre-delivery unavailable/unsupported failures, and not
      when the request carries a model/reasoning/permission selection the ACP
-     driver cannot honor. DSH creation uses the DSH Web controller when the
-     request carries selection or attachments (or headless control is
+     driver cannot honor. Codex and DSH creation can fall back to a bound ACP
+     driver under the same pre-delivery rule, preserving the native capability
+     set for fallback decisions. DSH creation uses the DSH Web controller when
+     the request carries selection or attachments (or headless control is
      unavailable), otherwise the native CLI;
    - history and event projection prefer the native file parser;
    - a session whose dialect is `acp`, a session with an ACP-owned active
@@ -263,9 +335,26 @@ attachments and session creation when the request needs a model/effort
 selection or attachments (or headless control is unavailable), and answers the
 event-stream waterfalls that surface approval and question notices. A stable
 client message id is passed as the prompt `requestId`, DSH Web's native dedupe
-key, so a redelivered queue prompt does not start a second turn. When configured, the opt-in DSH Desktop bridge owns DSH prompts instead
-of the CLI; a configured bridge that fails does not silently fall back to a
-second writer.
+key, so a redelivered queue prompt does not start a second turn. UUID request
+ids are kept verbatim; other stable ids (for example queue `req_...` ids) map
+to a deterministic UUIDv5 instead of a fresh random UUID. DSH Web ownership is
+persisted before the prompt is sent, and a Web-owned session fails closed when
+DSH Web is temporarily unavailable instead of falling back to the CLI or
+bridge. When configured, the opt-in DSH Desktop bridge owns DSH prompts for
+sessions not already owned by DSH Web instead of the CLI; a configured bridge
+that fails does not silently fall back to a second writer. The bridge uses the
+stable client message id as the dedupe key
+where available, has no cancel RPC (so DSH does not advertise `interrupt` while
+the bridge is configured, and an accepted bridge turn stays pending until the
+native session settles or a 30-minute timeout), and Stop returns a truthful
+unsupported error.
+
+DSH event ids derive from the native turn and item identity, so a rescan or a
+reordered cache does not change the identity of an already-published event.
+The scanner recognizes `session.vN.jsonl` and `session.vN.jsonl.zstd`; known
+versions it cannot parse (for example a future v5) are reported by `doctor`
+instead of being treated as missing, and scan/walk errors keep the previous
+session state rather than fabricating missing rows.
 
 Session identity is the canonical Harness id plus the native session id, and is
 deterministic. There is no per-session owner race table or duplicate sidebar
@@ -301,7 +390,8 @@ had history under the ACP session id. Migration is additive and explicit:
 Browser clients connect to `GET /api/v1/realtime` with the `waystation.v2`
 subprotocol and authenticate with the first frame (`auth`), using the session
 cookie or a ticket/access token. Connectors connect to
-`GET /api/v1/connector/ws` with their paired token.
+`GET /api/v1/connector/ws` with their paired token in the `Authorization:
+Bearer` header; query-string tokens are not accepted.
 
 Client frames: `auth`, `subscribe`, `unsubscribe`, `ack`, `fetch`, `command`,
 `ping`.
@@ -327,6 +417,27 @@ A Connector advertises its own capabilities in `hello`: `steer`,
 `host.metrics.v1` and `host.metrics.details.v1`, plus the optional section
 capabilities `host.metrics.docker`, `host.metrics.gpu.nvidia`,
 `host.metrics.gpu.ascend` and `host.metrics.gpu.dcu`.
+
+### Subscribe ordering and backpressure
+
+- A subscription is registered inactive while its initial snapshot or replay is
+  read and sent. Live broadcasts append to a bounded pending buffer (256 frames
+  or 2 MiB) without waiting on the socket, so a slow subscriber cannot stall
+  ingest; an overflow closes that socket with a policy-violation status so the
+  client reconnects and resyncs rather than silently skipping events.
+- The subscribe handler sends the snapshot/replay and its non-timeline
+  `runtime`/`queue` frames first, then atomically activates the subscription and
+  flushes pending frames in order. Events at or below the snapshot/replay
+  watermark are filtered, so a live broadcast cannot duplicate or overtake
+  initial content.
+- Outbound event frames are chunked to both the event-count chunk and the
+  byte budget derived from `WAYSTATION_MAX_FRAME_BYTES`.
+- Every session-log writer (Connector ingest, server state events, window
+  reset/repair and GC drop) takes a per-session lock from a reference-counted
+  registry; the lock is held across commit and broadcast so subscribers observe
+  strictly increasing seq. `WindowForClient` reads the session, coverage, turn
+  index and events in one repeatable-read transaction, and the ingest worker
+  cannot retire a queue while a producer is enqueueing into it.
 
 ## Conversation event model
 
@@ -405,6 +516,7 @@ PostgreSQL tables created by the embedded migrations:
 | Area | Tables |
 | --- | --- |
 | Accounts and auth | `users`, `devices`, `auth_refresh_tokens`, `email_verifications`, `oauth_identities`, `oauth_link_challenges`, `registration_codes` |
+| Audit | `audit_events` (append-only, user-scoped reads; no retention job yet) |
 | Hosts and pairing | `connectors`, `pairing_codes`, `harnesses` |
 | Sessions and events | `agent_sessions`, `session_events`, `session_turn_index`, `session_event_coverage`, `session_runtime`, `session_view_sync`, `session_files`, `session_aliases` |
 | Queue | `session_queue`, `session_queue_assets` |
@@ -413,7 +525,15 @@ PostgreSQL tables created by the embedded migrations:
 
 Redis is used only for presence TTLs and rate-limit counters. Losing Redis never
 loses user data; the Server falls back to its bounded in-memory rate limiter and
-remains ready.
+remains ready. Redis rate-limit calls time out after 200 ms and a 5-second
+circuit breaker sends traffic to the in-memory fallback after a failure.
+
+Applied migrations are recorded in `schema_migrations` with a SHA-256 checksum
+of the embedded SQL. Startup takes a PostgreSQL advisory lock, backfills
+legacy rows without checksums, and refuses to start if an applied migration's
+checksum no longer matches the embedded file. Migration scripts are split with
+a PostgreSQL-aware splitter (quoted strings/identifiers, comments and
+dollar-quoted bodies).
 
 Attachments are stored on local disk under `WAYSTATION_ASSET_DIR` with
 content-addressed keys and signed URLs. A shared volume would be required if the
@@ -431,19 +551,46 @@ de-duplication are in-process. The Server therefore assumes a single instance:
 
 Back up PostgreSQL and the asset directory together. See
 [Operations](operations.md) for backup, upgrade and reverse-proxy guidance.
+The audit log is stored in PostgreSQL, so a database backup includes it; there
+is no separate audit retention or export job.
 
 ## Security boundaries
 
 - The Server never runs agent processes; the Connector does, with the
   permissions of its OS user.
 - Connector file access is limited to configured workspace roots and the
-  selected session's working directory.
-- Browser sessions use HttpOnly cookies; access and refresh tokens are signed,
-  and refresh/connector tokens are stored hashed.
+  selected session's working directory, enforced with symlink-safe `os.Root`
+  containment. The batch file stat request has no session id and uses workspace
+  roots only.
+- Browser sessions use HttpOnly cookies; access tokens are signed JWTs, and
+  refresh/connector tokens are stored hashed. Access tokens are rejected after
+  their device is revoked.
+- Portal login/registration share the API rate limits, and rate limiting never
+  lets a slow or down Redis stall requests: calls are bounded to 200 ms and fall
+  back to memory after a failure.
+- Connector WebSockets authenticate only with `Authorization: Bearer`; push
+  subscription endpoints must be https on an allowlisted push-service host;
+  static responses carry `nosniff`, a referrer policy and a non-script CSP.
+- The desktop content WebView is navigated only within the configured (or
+  Connect-authorized) server origin and local pages, its remote Tauri capability
+  grants only scoped `opener:allow-open-url`, and the shell only starts the
+  Connector when the content origin matches the configured server; a stored
+  token is reused only when the shell-owned pairing record names the same
+  server. Settings and pairing files are 0600.
+- The Android build disables cleartext traffic except for loopback, and the
+  Connect screen requires HTTPS for non-loopback servers.
+- Child agent and ACP processes get a filtered environment without
+  `WAYSTATION_*` variables, so control-plane credentials are not exposed to
+  prompts or tools.
 - The Connector's state directory contains its bearer token (`state.json`, mode
-  0600) and must be protected like any credential.
+  0600), its runtime status (`status.json`, mode 0600) and its local index; they
+  must be protected like any credential.
 - The login portal and the client are same-origin. A separately hosted client
   must be added to `WAYSTATION_ALLOWED_ORIGINS`.
+- A best-effort audit log records authentication, pairing, Host, queue, asset,
+  file-download, push, session-archive and WebSocket-command actions with
+  user-scoped reads. It is not complete security telemetry, has no retention or
+  admin-wide API yet, and failed-login rows (null user) are not listable.
 - The production Docker deployment mounts the Docker socket **writable** into
   the in-stack Connector so it can remove its own container during host removal.
   That is a root-equivalent privilege on the host; see
@@ -456,6 +603,15 @@ Back up PostgreSQL and the asset directory together. See
 - Unifying the native session formats of different harnesses.
 - Object storage for attachments (local disk only).
 - Multi-replica Server deployments.
+- Full-text transcript search: session search covers titles, working
+  directories, native session ids and harness/host metadata only.
+- Audit-log retention, export or an administrator-wide audit view; there is no
+  audit retention job.
+- A cancellation RPC for the DSH Desktop Bridge, so Stop is unsupported for a
+  bridge-owned DSH turn.
+- A session-scoped working directory on the host-file batch stat request; the
+  request carries no session id and stays bounded to workspace roots (downloads
+  still honor the selected session's working directory).
 
 ## Related documentation
 

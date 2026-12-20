@@ -173,7 +173,7 @@ func (s *Server) failCommandForAttachments(ctx context.Context, command Command,
 		code, message = attachmentErr.code, attachmentErr.message
 	}
 	s.requestLogger(ctx).Warn("fail command with unresolved attachments", "command_id", command.ID, "session_id", command.SessionID, "code", code, "error", cause)
-	updated, err := s.store.ApplyCommandResult(ctx, command.ID, commandFailed, nil, commandErrorJSON(code, message))
+	updated, err := s.store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandFailed, nil, commandErrorJSON(code, message))
 	if err != nil {
 		return Command{}, err
 	}

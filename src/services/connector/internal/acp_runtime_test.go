@@ -28,7 +28,7 @@ func newACPFakeRuntime(t *testing.T, scenario string) (*Runtime, *ACPAdapter, st
 		"agents": []map[string]any{{
 			"name": "pi", "displayName": "Pi runtime", "command": []string{executable, "-test.run=^$"},
 			"cwd": root,
-			"env": map[string]string{"WAYSTATION_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": scenario},
+			"env": map[string]string{"AW_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": scenario},
 		}},
 	}
 	data, err := json.Marshal(config)

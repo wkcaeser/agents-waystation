@@ -11,6 +11,127 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-20
+
+A control-plane hardening refactor tightened delivery truthfulness, concurrency,
+authentication and client reliability without changing the WTP v2 wire shape.
+
+- **Realtime delivery and ordering.** Browser subscriptions now buffer live
+  broadcasts in a bounded pending queue (256 frames or 2 MiB) while the initial
+  snapshot or replay is sent, activate atomically, and flush the buffered frames
+  in order after the snapshot/runtime/queue frames; an overflow closes the
+  socket so the client reconnects and resyncs instead of silently missing
+  events. Event frames are split to a byte budget. Session-log writers take a
+  per-session write lock from a reference-counted registry instead of sharing a
+  fixed stripe table, hold it across commit and broadcast, and window reads run
+  in one repeatable-read transaction; reset and drop take the same lock, the
+  ingest worker's idle-retirement race is closed, and server state events are
+  ordered with ingest. Noisy fetch logging moved to debug.
+- **Truthful command delivery.** A Connector writer that cannot accept a frame
+  now reports failure, so commands are not marked dispatched and queue rows
+  revert to queued instead of disappearing. Command results are applied only
+  for the reporting Connector's Host and user; host-file stat waiters are
+  always cleaned up; a failed subscribe releases priming.
+- **Authentication, rate limits and transport hardening.** Portal login and
+  registration form posts now share the API's per-IP rate-limit scopes, the
+  Connector WebSocket accepts only `Authorization: Bearer` (the legacy
+  `?token=` query form is gone), and access JWTs are rejected once their claimed
+  device is revoked on both REST and WebSocket paths. Redis rate-limit calls
+  time out after 200 ms and open a 5-second circuit breaker that falls back to
+  the bounded in-memory limiter. Static responses send `X-Content-Type-Options:
+  nosniff`, a `Referrer-Policy`, and a non-script CSP (`frame-ancestors`,
+  `base-uri`, `object-src` all `'none'`). Push subscriptions validate that the
+  endpoint is an https URL on an allowlisted push-service host (configurable
+  with `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS`). The queue-depth metric is one
+  unlabeled gauge instead of a per-session series.
+- **Migrations.** `Migrate` now holds a PostgreSQL advisory lock, records a
+  SHA-256 checksum for every applied migration in `schema_migrations`, backfills
+  legacy rows, and refuses to start when an applied migration's checksum no
+  longer matches the embedded file. Migration scripts are split by a
+  PostgreSQL-aware splitter that respects quoted strings/identifiers, comments
+  and dollar-quoted bodies.
+- **Sessions API.** `GET /api/v1/sessions` accepts `query` (alias `q`), `limit`
+  (default 100, maximum 200) and an opaque `cursor`, returns
+  `{sessions, nextCursor?}` with keyset pagination, and searches titles, working
+  directories, native session ids and harness/host metadata. Archived sessions
+  and disabled harnesses stay excluded; transcripts are not searched.
+- **Audit log.** Migration `025_audit_events.sql` adds `audit_events`, and the
+  Server writes best-effort audit rows for authentication, pairing, Host, queue,
+  asset, file download, push, session archive and WebSocket command actions.
+  `GET /api/v1/audit` lists only the signed-in user's events, optionally
+  filtered by exact action, newest first with a cursor. There is no retention
+  job yet; failed-login rows carry a null user id and are not exposed by the
+  user-scoped API.
+- **Connector DSH and delivery correctness.** DSH Web ownership is persisted
+  before a prompt and a Web-owned session now fails closed instead of falling
+  back to the headless CLI or Desktop Bridge when Web is temporarily
+  unavailable. Because the Desktop Bridge has no cancel RPC, DSH no longer
+  advertises `interrupt` while a bridge owns prompts; an accepted bridge turn
+  stays pending until the native session settles or a 30-minute timeout, and
+  Stop returns a truthful unsupported error. Non-UUID DSH Web request ids map
+  deterministically to UUIDv5, the Bridge prefers the stable client message id,
+  and the outbox retries retryable rejections with bounded exponential backoff
+  while preserving per-session order. Child agent processes inherit a filtered
+  environment with every `WAYSTATION_*` variable removed.
+- **Connector files, lifecycle and caching.** Host file open/stat go through
+  `os.OpenRoot` containment, so symlink and traversal escapes are rejected;
+  the batch stat uses workspace roots only because its protocol request carries
+  no session id (downloads still honor the session working directory). Session
+  snapshots are copy-on-write, publication locks are per session, `Close`
+  cancels active runs and stops ACP, notices and tracked background work, the
+  DSH watcher recognizes `session.vN.jsonl(.zstd)`, scan errors no longer
+  fabricate missing sessions, unsupported DSH versions are reported by
+  `doctor`, and DSH event ids use native turn/item identity. The local SQLite
+  cache is pruned hourly, `status.json` (0600) records connection, scan,
+  watcher and outbox health, `doctor` checks DSH Web/Bridge/ACP/watcher/outbox,
+  and an optional `--notice-max-wait` / `WAYSTATION_NOTICE_MAX_WAIT` caps
+  no-TTL approval/question notices. Capability routing preserves the native
+  capability set for Claude/Codex/DSH ACP fallbacks. Published-event pruning
+  can cause a later replay, which the Server deduplicates by event id.
+- **Web client.** `aw-services.client.ts` was split into a small entry module
+  and focused modules under `src/apps/client/src/aw-services/`; slot
+  registration uses the stock `slots.inject` lifecycle with a bounded watchdog
+  and teardown instead of long retry timers. The browser push enable/disable
+  control is now reachable from the account settings dialog, active sessions
+  synchronize with `/s/<id>` (`pushState`/`replaceState`/`popstate`, including
+  alias canonicalization), dialogs trap focus and restore it on Escape, file
+  paths and host rows are keyboard operable, and session search uses the new
+  REST search endpoint with abort handling and a short page cache. Fatal auth
+  and protocol errors stop reconnect loops, single-flight refresh handles one
+  401 cycle, terminal unauthorized redirects to login, and a protocol mismatch
+  is terminal; transient 1008 closes still reconnect. Streaming work caches
+  folded view models, coalesces transient deltas to 33 ms, hashes entry
+  signatures instead of stringifying whole windows, and bounds retained earlier
+  history at 50,000 events by default (`UNLIMITED_EARLIER_EVENTS` opts out);
+  service-layer user strings are bilingual, and `?bootAudit=1` waits for the
+  `aw.services` context.
+- **Native shells and Android.** The desktop content WebView guards top-level
+  navigation to the configured/authorized server origin or local pages, and the
+  remote Tauri capability is reduced to the scoped `opener:allow-open-url` grant
+  (the `core:default` and `notification:default` grants are removed). Connector
+  auto-start/pairing requires the content origin to match the configured server
+  and uses a shell-owned `connector-pairing.json` (0600) record so a stored
+  token is reused only for the server that issued it; changing the server stops
+  the Connector and requires an explicit reconnect or re-pair, and
+  settings/pairing files are written 0600. Android rejects
+  cleartext by default through a generated `network_security_config` that
+  permits `http://` only for `localhost`/`127.0.0.1` and sets
+  `usesCleartextTraffic=false`; the Connect screen rejects non-loopback
+  `http://`, requires HTTPS for LAN servers and defaults bare LAN hosts to
+  https. LAN `http://` deployments must move to TLS or a tunnel.
+- **Build, vendor integrity and CI.** Production client builds exit non-zero
+  when first-screen gzip exceeds 2 MB unless `--allow-budget-overrun` is
+  passed; `--dev` only warns. The vendored DSH final tree is recorded in
+  `vendor/dsh/INTEGRITY.json` and verified offline before every build by
+  `scripts/check-vendor-integrity.mjs` (and `make check-vendor`), while
+  `make check-vendor-replay` re-mirrors npm and replays patches into a temporary
+  directory. The Makefile adds `test-race`, `check-vendor`,
+  `check-vendor-replay` and `check-boot`; `make check` includes vendor
+  integrity and budget-gate tests. CI adds race tests (PostgreSQL), a
+  desktop/phone Playwright boot audit and the vendor replay job; the new
+  `e2e.yml` runs the full Playwright suite only on manual dispatch on the
+  self-hosted `waystation-e2e` runner.
+
 ## 0.1.1 preview — 2026-12-20 refresh
 
 ### 2026-12-20

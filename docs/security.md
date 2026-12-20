@@ -25,7 +25,7 @@ review the source before exposing an instance to the public internet.
 | Credential | Form | Server-side storage | Lifetime |
 | --- | --- | --- | --- |
 | Password | Argon2id hash, minimum 8 characters | Argon2id hash only | Until changed |
-| Access token | Signed JWT (HS256) in the `HttpOnly` `ws_session` cookie | Not stored | 15 min (`WAYSTATION_ACCESS_TTL`) |
+| Access token | Signed JWT (HS256) in the `HttpOnly` `ws_session` cookie or `Authorization: Bearer` | Not stored; device revocation is checked on each use | 15 min (`WAYSTATION_ACCESS_TTL`) |
 | Refresh token | Opaque 256-bit random value in the `HttpOnly` `ws_refresh` cookie | SHA-256 hash, grouped in a rotation family | 30 days (`WAYSTATION_REFRESH_TTL`) |
 | Connector token | Opaque 256-bit random bearer value | SHA-256 hash in `connectors.token_hash` | Until re-pairing or Host removal |
 | Pairing code | 8 characters from an unambiguous alphabet | SHA-256 hash, single use | 10 minutes |
@@ -45,15 +45,18 @@ Details:
 - Refresh tokens **rotate**. Reusing a just-rotated token inside a 30-second
   grace window is treated as a concurrent tab; reuse outside it, or without an
   active family member, is treated as replay and revokes the whole token family.
+- Every access token carries the device id it was issued for. REST requests and
+  the realtime WebSocket reject a token whose device row is missing or revoked;
+  tokens without a device claim (legacy tokens) remain accepted.
 - Logout revokes the refresh family and clears both cookies.
 - Pairing codes are one-time, expire after 10 minutes, are bound to the account
   that minted them, and require a verified email. They are hashed at rest, so a
   lost code is re-minted rather than recovered.
 - Connector tokens are sent in the `Authorization` header by the Connector and
-  are never accepted for user API routes. The Connector WebSocket still accepts
-  a legacy `?token=` query fallback, so protect proxy access logs for
-  `/api/v1/connector/ws` and never paste a Connector URL containing a token into
-  an issue or chat.
+  are never accepted for user API routes. The Connector WebSocket accepts only
+  `Authorization: Bearer`; the legacy `?token=` query fallback was removed, so
+  proxy access logs no longer record the token from that path. Never paste a
+  Connector URL containing a token into an issue or chat.
 
 ### Google sign-in
 
@@ -92,10 +95,14 @@ Details:
   Session file listings and downloads likewise select a Host from the
   authenticated account. The Connector serves a file only when the cleaned path
   is inside a configured workspace root (or the selected session's working
-  directory); the check is lexical and follows symlinks when opening the file.
-  Downloads are read-only and capped at 256 MiB.
+  directory), and opens it through `os.OpenRoot` containment so symlinks that
+  resolve outside the root and traversal escapes are rejected. Downloads are
+  read-only and capped at 256 MiB.
 - There is no administrator account, impersonation or cross-account read path.
   Restoring, migrating or deleting accounts is a database/CLI operation.
+- `GET /api/v1/audit` is scoped to the signed-in account: it can only return
+  that user's rows, never failed/unauthenticated rows (null user) and never
+  another user's timeline. There is no administrator-wide view.
 
 ## Registration and abuse limits
 
@@ -118,8 +125,12 @@ Fixed-window rate limits protect login (10/min per IP), registration
 verification (20/min), email resend (3/10 min), pairing-code creation (5/min),
 Connector pairing (10/min), asset upload (30/min), WebSocket connect (30/min)
 and commands (120/min per user), plus queue operations (30/min per session and
-60/min per user). Redis is used when configured; otherwise the counters live in
-memory per process.
+60/min per user). The server-rendered portal's `POST /portal/login` and
+`POST /portal/register` share the same per-IP scopes and counters as the JSON
+auth routes, so the portal cannot multiply the guessing budget. Redis is used
+when configured; each Redis rate-limit call is bounded to 200 ms, and a failure
+opens a 5-second circuit breaker that falls back to the bounded in-memory
+counter. Otherwise the counters live in memory per process.
 
 ## Transport and origin checks
 
@@ -140,15 +151,22 @@ memory per process.
   that overwrites the header, otherwise clients could spoof their address.
 - The `Host` header must be preserved by the proxy; login and origin checks
   compare it.
+- Static client responses carry `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin` and a non-script
+  `Content-Security-Policy` (`frame-ancestors 'none'; base-uri 'none';
+  object-src 'none'`). The CSP deliberately does not set `script-src`, because
+  the boot HTML uses an inline bootstrap and bundled scripts. Asset content
+  responses use a separate sandboxed `default-src 'none'; sandbox` policy.
 
 ### Packaged shells and external links
 
 - The desktop and Android shells load the server's web client into a content
-  WebView. That remote page gets the minimal shell capability (`core:default`,
-  `notification:default`, and `opener:allow-open-url`), with the opener scope
-  limited to `http://*` and `https://*` URLs. Before boot, the client hides the
-  Tauri IPC globals after retaining a private invoke reference. The installed
-  shell package must include that remote capability and the opener plugin.
+  WebView. That remote page gets only the scoped `opener:allow-open-url`
+  capability for `http://*` and `https://*` URLs; `core:default` and
+  `notification:default` are not granted to remote pages. Before boot, the
+  client hides the Tauri IPC globals after retaining a private invoke reference.
+  The installed shell package must include that remote capability and the opener
+  plugin.
 - The remote client opens external links with the opener plugin's `open_url`
   command; `open_url` is the only external-link command the remote ACL permits,
   and the remote page does not use the `open_external` app command. Neither path
@@ -157,6 +175,25 @@ memory per process.
   screen still use `open_external` for browser hand-offs such as Google sign-in,
   and that command validates the http(s) scheme. In a plain browser, external
   `http(s)` links open in a new tab or window.
+- The desktop shell also guards the content WebView's top-level navigation:
+  http(s) targets must match the configured server origin or an origin the
+  local Connect screen explicitly authorized for the current hand-off. Bundled
+  local pages and `about:blank` stay reachable; other schemes are refused as
+  top-level navigations.
+- The desktop shell starts the Connector only while the content WebView sits on
+  the configured server origin. A stored token is reused only when the
+  shell-owned `connector-pairing.json` record (mode 0600) names that same
+  server; a fresh machine with no token or record may pair automatically on
+  that origin. A token without a matching record, or a record for another
+  server, blocks auto-start and requires an explicit reconnect/re-pair.
+  Changing the server stops the Connector; the settings and pairing files are
+  written mode 0600.
+- The Android build disables cleartext traffic by default
+  (`android:usesCleartextTraffic="false"` plus a generated
+  `network_security_config` whose only cleartext allowance is `localhost` and
+  `127.0.0.1`). The Connect screen rejects non-loopback `http://` addresses,
+  requires HTTPS for LAN servers and defaults bare LAN hostnames to https.
+  Legacy LAN `http://` deployments must move to TLS or a tunnel.
 
 ## Attachments and file access
 
@@ -178,22 +215,31 @@ memory per process.
   bytes.
 - Host file downloads are read-only and bounded to the Connector's workspace
   roots (or the requested session's working directory), as described in
-  [Host files](files.md). The containment check is lexical after path cleaning:
-  a symlink inside an allowed root is followed when the file is opened, so
-  workspace roots and the directories beneath them must not contain links that
-  escape the intended tree.
+  [Host files](files.md). Open and stat use `os.Root` containment, so a symlink
+  inside an allowed root that resolves outside it is rejected. The batch stat
+  request carries no session id, so it is bounded to workspace roots only;
+  downloads honor the selected session's working directory.
 
 ## Connector-host security
 
 - The state directory (default `~/.waystation/connector`, or
   `/var/lib/waystation-connector` for a Linux system unit) contains
-  `state.json` with the bearer token. It is created `0600` inside a `0700`
-  directory; protect it like any credential and run the Connector as a
-  dedicated, least-privileged user.
+  `state.json` with the bearer token and `status.json` with runtime health. Both
+  are atomic `0600` files inside a `0700` directory; protect them like
+  credentials and run the Connector as a dedicated, least-privileged user.
 - The Connector executes agent commands as **argv arrays**, never through a
   shell. Working directories and file access are constrained to
   `--workspace-root` values; ACP agent configs are also rejected if their `cwd`
   escapes those roots.
+- Spawned agent and ACP processes get a filtered environment with every
+  `WAYSTATION_*` variable removed, so the Connector token, pairing code and
+  other control-plane settings are not readable by prompts or tools.
+- DSH session ownership is single-writer. Once DSH Web owns a session, a Web
+  outage fails the send closed instead of falling back to the CLI or Desktop
+  Bridge. The Desktop Bridge exposes no turn cancellation, so DSH does not
+  advertise `interrupt` while a bridge is configured; Stop returns a truthful
+  unsupported error, and an accepted bridge turn stays pending until the native
+  session settles or a 30-minute timeout.
 - Approvals arrive from the server and are answered by a signed-in user; review
   them before allowing tool execution, especially for a Host or device you do
   not recognize.
@@ -205,8 +251,8 @@ memory per process.
   remote uninstall.
 - Native agent credentials (`~/.codex`, `~/.claude`, `~/.dsh`, Anthropic/DeepSeek
   API keys) are read by the agent CLIs, not stored by the server. The Connector
-  passes its environment to those CLIs, so treat the Connector's environment as
-  sensitive.
+  passes a filtered environment (all `WAYSTATION_*` removed) to those CLIs, but
+  still treat the Connector's remaining environment as sensitive.
 
 ## Web Push
 
@@ -214,6 +260,17 @@ memory per process.
   produced only when the account has no online browser and include a session
   title plus command status, so the browser push service (and the phone's lock
   screen) can reveal limited session metadata.
+- `POST /api/v1/push/subscriptions` accepts only an `https://` endpoint on an
+  allowlisted public push-service host. The defaults are `fcm.googleapis.com`,
+  `updates.push.services.mozilla.com`, `*.push.services.mozilla.com`,
+  `web.push.apple.com`, `*.push.apple.com` and `*.notify.windows.com`;
+  `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` appends comma-separated host or
+  `*.suffix` patterns. URLs with credentials, IP literals, `localhost`/`.local`/
+  `.internal` names and unknown hosts are rejected with `400 invalid_request`,
+  which prevents using a subscription as an SSRF probe.
+- The browser UI can enable and disable push from the account settings dialog
+  and reports unsupported, permission-denied, server-disabled, enabled,
+  disabled and error states.
 - When `WAYSTATION_VAPID_PUBLIC_KEY`/`PRIVATE_KEY` are unset, the server
   generates ephemeral keys and logs a warning; existing subscriptions stop
   working after a restart. Pin a key pair for a long-lived instance.
@@ -231,15 +288,33 @@ memory per process.
   secret is required to validate existing access tokens and attachment URLs.
   Protect backups as sensitive data.
 
+## Audit log
+
+- `audit_events` is an append-only table written best-effort for authentication,
+  registration/pairing, Host rename/delete, queue mutations and steering, asset
+  upload/delete, Host file downloads, push subscribe/unsubscribe, session
+  archive/unarchive and newly accepted realtime commands. A failed audit write is
+  logged and does not change the business response.
+- Rows store the action, a small resource reference, a sanitized metadata object
+  (identifiers, counts and safe names), the client IP and user agent, and the
+  timestamp. Prompt text, message content, passwords, tokens, pairing codes,
+  email addresses, file paths and push endpoints/keys are never written.
+- `GET /api/v1/audit` returns only the signed-in user's rows, newest first,
+  optionally filtered by exact action, with cursor pagination. Rows without a
+  user id (for example failed password logins) are stored but are not returned
+  by this API. There is no administrator-wide view, export or retention job yet.
+
 ## Known limitations
 
-- No admin role, no per-user permissions, no sharing, no MFA and no audit log.
-  Server logs are operational (startup, auth failures, Connector lifecycle,
-  queue/GC warnings); they are not a security audit trail.
+- No admin role, no per-user permissions, no sharing and no MFA. The audit log
+  is best-effort and user-scoped: it has no retention job, no export, no
+  administrator-wide view, and failed-login rows are not listable through the
+  API. Server logs remain operational, not a complete security audit trail.
 - Single server instance only; no HA or multi-replica support.
-- Host file path containment is lexical rather than symlink-resolved; a symlink
-  inside an allowed workspace root can point outside it. Keep workspace roots
-  narrow and free of such links.
+- Session search covers session metadata only (title, working directory, native
+  session id and harness/host metadata), not transcript content.
+- The DSH Desktop Bridge has no cancellation RPC; Stop is unsupported while the
+  bridge owns a DSH prompt.
 - Google is the only external identity provider.
 - No encryption at rest beyond what the host provides; attachments are local
   disk only, and object storage is not implemented.
@@ -271,14 +346,16 @@ memory per process.
    `X-Forwarded-For`.
 10. Back up the database, assets and secret; test a restore.
 11. Run the Connector as a dedicated user with minimal `--workspace-root`s;
-    protect its state directory, keep those roots free of links escaping them,
-    and review approvals.
+    protect its state directory and review approvals.
 12. Mount the Docker socket for a containerized Connector only when you need
     self-uninstall; otherwise refuse it with
     `WAYSTATION_CONNECTOR_SELF_UNINSTALL=0` (and consider not mounting the
     socket at all for a custom deployment).
 13. Keep host disks encrypted if session content or repository data is
     sensitive.
+14. Set `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` only for additional push
+    services you operate; keep TLS on any non-loopback deployment, including
+    Android LAN servers.
 
 ## Reporting a vulnerability
 

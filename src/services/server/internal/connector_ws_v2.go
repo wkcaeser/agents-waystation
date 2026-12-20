@@ -265,9 +265,8 @@ func (s *Server) handleConnectorEventsV2(ctx context.Context, c *connectorConnV2
 // reports whether it was accepted.
 func (s *Server) ingestConnectorBatch(ctx context.Context, c *connectorConnV2, frame *waystationv2.ConnectorFrame, batch *waystationv2.EventBatch, materialization bool) (IngestResult, bool) {
 	sessionID := strings.TrimSpace(batch.GetSessionId())
-	lock := s.store.SessionWriteMu(sessionID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.store.LockSessionWrite(sessionID)
+	defer unlock()
 	result, err := s.store.IngestSessionEventsWithStart(ctx, c.hostID, sessionID, batch.GetEvents(), batch.GetLatestSourceOrdinal(), batch.GetAtNativeStart(), batch.GetMaterialization())
 	if err != nil {
 		code, message := "internal", "could not persist events"
@@ -409,7 +408,7 @@ func (s *Server) handleConnectorCommandResultV2(ctx context.Context, c *connecto
 	if result.GetErrorCode() != "" {
 		errorJSON, _ = json.Marshal(map[string]any{"code": result.GetErrorCode(), "message": result.GetErrorMessage()})
 	}
-	updated, err := s.store.ApplyCommandResult(ctx, result.GetCommandId(), result.GetState(), resultJSON, errorJSON)
+	updated, err := s.store.ApplyCommandResult(ctx, c.hostID, c.userID, result.GetCommandId(), result.GetState(), resultJSON, errorJSON)
 	if err != nil {
 		s.requestLogger(ctx).Warn("update v2 command result", "command_id", result.GetCommandId(), "error", err)
 		retryable := !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalidState)
@@ -490,7 +489,9 @@ func (s *Server) hostCapabilities(hostID string) []string {
 }
 
 // sendCommandToConnector routes one canonical command to the host's online v2
-// connector. It returns false when the host is offline.
+// connector. It returns false when the host is offline or when the frame could
+// not be handed to the connector writer (for example a full/broken socket), so
+// callers never mark a command dispatched that was not actually queued.
 func (s *Server) sendCommandToConnector(ctx context.Context, hostID string, cmd *waystationv2.ConnectorCommand) bool {
 	if s == nil || cmd == nil {
 		return false
@@ -499,9 +500,8 @@ func (s *Server) sendCommandToConnector(ctx context.Context, hostID string, cmd 
 	if connector == nil {
 		return false
 	}
-	connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: cmd.GetCommandId(),
+	return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: cmd.GetCommandId(),
 		Body: &waystationv2.ServerToConnectorFrame_Command{Command: cmd}})
-	return true
 }
 
 // redispatchPendingV2 expires stale commands, reconciles queue dispatches and

@@ -47,8 +47,8 @@ func newFakeACPAdapter(t *testing.T, scenario string, opts ACPAdapterOptions) (*
 	adapter, err := NewACPAdapter(ACPAgentConfig{
 		Name: "pi", DisplayName: "Pi test", Command: []string{executable, "-test.run=^$"},
 		Cwd: root, Env: map[string]string{
-			"WAYSTATION_ACP_FAKE_SERVER": "1",
-			"ACP_FAKE_SCENARIO":          scenario,
+			"AW_ACP_FAKE_SERVER": "1",
+			"ACP_FAKE_SCENARIO":  scenario,
 		},
 	}, opts)
 	if err != nil {

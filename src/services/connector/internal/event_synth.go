@@ -80,7 +80,17 @@ type SynthItem struct {
 	// E1 output) set this; harnesses that emit reasoning+text blocks for one
 	// model step leave it false.
 	SeparateMessage bool
-	ToolCall        SynthToolCallInfo
+	// NativeIdentity is a stable upstream identity for this item (for example
+	// a DSH native event/item id). When set, user/unknown event keys derive
+	// from it instead of the positional ordinal, so inserting an earlier
+	// native item does not shift later event ids. Ordinal still controls order.
+	NativeIdentity string
+	// TurnKey names the native turn for SynthTurnStart/SynthTurnEnd (for
+	// example the DSH native turn number). When set, turn/step ids are derived
+	// from it instead of the positional turn counter, so inserting an earlier
+	// turn leaves later turn/step ids stable.
+	TurnKey  string
+	ToolCall SynthToolCallInfo
 	// TurnReason / TurnError carry a native turn/end outcome for SynthTurnEnd.
 	TurnReason string
 	TurnError  string
@@ -201,10 +211,18 @@ func (b *conversationBuilder) currentAssistantKey() string {
 }
 
 func (b *conversationBuilder) beginTurn(ts int64, ordinal string) {
+	b.beginTurnWithKey(ts, ordinal, "")
+}
+
+func (b *conversationBuilder) beginTurnWithKey(ts int64, ordinal, nativeTurnKey string) {
 	b.closeTurn(TurnReasonCompleted, "", b.lastOrdinal)
 	b.turnIndex++
 	b.stepIndex = 0
-	b.turnKey = fmt.Sprintf("turn:%d", b.turnIndex)
+	if key := strings.TrimSpace(nativeTurnKey); key != "" {
+		b.turnKey = key
+	} else {
+		b.turnKey = fmt.Sprintf("turn:%d", b.turnIndex)
+	}
 	b.turnOpen = true
 	b.lastOrdinal = ordinal
 	b.lastTS = b.time(ts)
@@ -286,7 +304,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		if b.turnOpen {
 			b.closeTurn(TurnReasonCompleted, "", b.lastOrdinal)
 		}
-		b.beginTurn(ts, ordinal)
+		b.beginTurnWithKey(ts, ordinal, item.TurnKey)
 		b.explicitTurn = true
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
@@ -316,7 +334,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		if len(chunks) == 0 {
 			chunks = [][]*waystationv2.ContentBlock{blocks}
 		}
-		baseKey := firstNonEmpty(item.Ordinal, ordinal, fmt.Sprintf("turn:%d", b.turnIndex))
+		baseKey := firstNonEmpty(item.NativeIdentity, item.Ordinal, ordinal, fmt.Sprintf("turn:%d", b.turnIndex))
 		for index, chunk := range chunks {
 			partKey := baseKey
 			if len(chunks) > 1 {
@@ -398,7 +416,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		}
 		b.appendEvent(NewUnknownNativeEvent(
 			b.harnessKind, b.sessionID,
-			firstNonEmpty(item.Ordinal, ordinal, stableOrdinal(int64(len(b.drafts)))),
+			firstNonEmpty(item.NativeIdentity, item.Ordinal, ordinal, stableOrdinal(int64(len(b.drafts)))),
 			item.NativeType, raw, b.ord(ordinal, 80), ts,
 		), b.ord(ordinal, 80))
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)

@@ -92,20 +92,35 @@ start from an empty database, remove the volume explicitly.
 3. `node scripts/check-connect-oauth.mjs` — Connect page PKCE/Google hand-off
    regression checks (start URL, deep-link callback exchange, state/expiry
    rejection, cold-start storage and old-server fallback).
-4. Version consistency — `python3 scripts/version.py --check` and
+4. Vendor integrity — `make check-vendor` recomputes every file hash under
+   `src/apps/client/vendor/dsh/{packages,web-shell}` and compares it with
+   `vendor/dsh/INTEGRITY.json`. Never hand-edit the mirrored tree; change a
+   recorded patch and regenerate.
+5. First-screen budget gate — `node scripts/test-build-budget.mjs` checks the
+   production build's 2 MB gzip gate and `--allow-budget-overrun` behavior.
+6. Version consistency — `python3 scripts/version.py --check` and
    `python3 scripts/test_version.py` compare `version.json` with every mirrored
    manifest (see [Release process](#release-process)).
-5. Protocol drift — `buf lint`, `buf generate`, and `git diff --exit-code` on
+7. Protocol drift — `buf lint`, `buf generate`, and `git diff --exit-code` on
    `src/packages/protocol/gen`. Stale generated bindings fail the check; run
    `make protocol` and commit the result.
-6. Go — `go test` and `go vet` for `src/services/server` and
+8. Go — `go test` and `go vet` for `src/services/server` and
    `src/services/connector`.
-7. TypeScript — typecheck for `@waystation/protocol-bindings`,
+9. TypeScript — typecheck for `@waystation/protocol-bindings`,
    `@waystation/client-core`, and `@waystation/client`; Vitest for
    `client-core` and the client.
 
-`make test` runs only steps 6 and 7 (Go tests/vet, TypeScript typecheck and
+`make test` runs only steps 8 and 9 (Go tests/vet, TypeScript typecheck and
 tests) when you want a faster inner loop. It does not replace `make check`.
+
+Useful focused checks:
+
+| Target | Effect |
+| --- | --- |
+| `make test-race` | Go suites with the race detector; set `WAYSTATION_TEST_DB_URL` so database tests run |
+| `make check-vendor` | Offline verification of the vendored DSH tree against `INTEGRITY.json` |
+| `make check-vendor-replay` | Mirror the pinned DSH release from npm into a temp directory, replay patches and verify (network; no repo writes) |
+| `make check-boot` | Production client build plus the Playwright boot audit (needs Chromium) |
 
 Database-backed Go tests use `WAYSTATION_TEST_DB_URL`; without it they skip the
 database parts, which still counts as a pass. Start `make db-up` and export the
@@ -140,8 +155,10 @@ load-earlier and phone-width queue failures) can reach the test database.
 
 See [e2e/README.md](e2e/README.md) for the ports, seeded sessions, and the
 additional `make chaos`, `make audit`, `make e2e-perf`, and `make e2e-soak`
-targets. **Public CI does not run Playwright** — no browser suite runs on a
-pull request — so run it locally when your change affects the client, realtime
+targets. **Public pull-request CI does not run the full Playwright E2E suite**
+(it does run the offline boot audit); the full suite is available through the
+manual `e2e.yml` workflow on the self-hosted `waystation-e2e` runner or
+locally. Run it locally when your change affects the client, realtime
 transport, or the host queue, and say in the PR that you did.
 
 ### Protocol changes
@@ -159,7 +176,16 @@ transport, or the host queue, and say in the PR that you did.
 
 - Add or update unit tests for every behavior change. A bug fix needs a test
   that fails before the fix.
+- Client changes should cover the relevant search, push-settings, routing/URL
+  sync, slot-lifecycle, accessibility and connection-fatal paths as
+  appropriate; reusable tests live next to the modules under
+  `src/apps/client/src`.
+- Database concurrency, subscription ordering, delivery and migration changes
+  should be checked with `make test-race` as well as the normal suite.
 - Realtime, queue, or client changes must run the integration stack above.
+- Changes under `src/apps/client/vendor/dsh` must be expressed as patches and
+  verified with `make check-vendor`; use `make check-vendor-replay` before
+  adopting a new DSH release.
 - Mocks are not verification. State honestly which operating systems, devices,
   shells, and real harnesses you exercised, and which you did not (see the PR
   template's "not verified" line).

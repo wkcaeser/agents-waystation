@@ -49,32 +49,38 @@ type Server struct {
 	rateLimiter           *rateLimiter
 	rateLimits            rateLimitRules
 	logger                *slog.Logger
-	started               time.Time
-	runtimeMu             sync.RWMutex
-	runtime               map[string]*waystationv2.RuntimeStatusFrame
-	push                  *pushService
-	gateway               *gatewayRuntime
-	queueCancel           context.CancelFunc
-	queueWaitersMu        sync.Mutex
-	queueWaiters          map[string]chan Command
-	queueCleanupMu        sync.Mutex
-	lastQueueCleanup      time.Time
-	eventGCCancel         context.CancelFunc
-	eventGCMu             sync.Mutex
-	lastEventGC           time.Time
-	lastAttachmentGC      time.Time
-	primingMu             sync.Mutex
-	priming               map[string]*primingState
-	historyMu             sync.Mutex
-	historyRequests       map[string]chan *waystationv2.HistoryPageFrame
-	readMu                sync.Mutex
-	readCache             map[string]readMark
-	ingestMu              sync.Mutex
-	ingestQueues          map[string]*ingestQueue
-	ingestCtx             context.Context
-	ingestCancel          context.CancelFunc
-	uninstallMu           sync.Mutex
-	uninstallWaiters      map[string]chan bool
+	// auditSink overrides the audit store writer in tests; nil means write
+	// through the Store. Audit failures are always logged and swallowed.
+	auditSink        func(context.Context, AuditEvent) error
+	started          time.Time
+	runtimeMu        sync.RWMutex
+	runtime          map[string]*waystationv2.RuntimeStatusFrame
+	push             *pushService
+	gateway          *gatewayRuntime
+	queueCancel      context.CancelFunc
+	queueWaitersMu   sync.Mutex
+	queueWaiters     map[string]chan Command
+	queueDepthMu     sync.Mutex
+	queueDepth       map[string]int
+	queueCleanupMu   sync.Mutex
+	lastQueueCleanup time.Time
+	eventGCCancel    context.CancelFunc
+	eventGCMu        sync.Mutex
+	lastEventGC      time.Time
+	lastAttachmentGC time.Time
+	primingMu        sync.Mutex
+	priming          map[string]*primingState
+	historyMu        sync.Mutex
+	historyRequests  map[string]chan *waystationv2.HistoryPageFrame
+	readMu           sync.Mutex
+	readCache        map[string]readMark
+	ingestMu         sync.Mutex
+	ingestQueues     map[string]*ingestQueue
+	ingestIdle       time.Duration
+	ingestCtx        context.Context
+	ingestCancel     context.CancelFunc
+	uninstallMu      sync.Mutex
+	uninstallWaiters map[string]chan bool
 }
 
 // readMark coalesces read-cursor writes: a client that is reading sends one
@@ -106,6 +112,7 @@ func NewServer(cfg Config, store *Store, cache *Cache, logger *slog.Logger) *Ser
 		logger:                logger, started: time.Now().UTC(),
 		runtime:          map[string]*waystationv2.RuntimeStatusFrame{},
 		queueWaiters:     map[string]chan Command{},
+		queueDepth:       map[string]int{},
 		priming:          map[string]*primingState{},
 		historyRequests:  map[string]chan *waystationv2.HistoryPageFrame{},
 		readCache:        map[string]readMark{},
@@ -128,6 +135,7 @@ func NewServer(cfg Config, store *Store, cache *Cache, logger *slog.Logger) *Ser
 	s.hostFile = newHostFileService()
 	s.push = newPushService(cfg, store, logger)
 	s.gateway = newGatewayRuntime(s)
+	s.hubV2.frameByteBudget = s.v2FrameByteBudget()
 	// The windowed log keeps only the newest complete turns; the store needs the
 	// configured window size before the first ingest. Some auth/metrics tests
 	// construct a Server without a store.
@@ -214,6 +222,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/push/subscriptions", s.requireUser(s.handlePushUnsubscribe))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/archive", s.requireUser(s.handleArchive))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/unarchive", s.requireUser(s.handleUnarchive))
+	mux.HandleFunc("GET /api/v1/audit", s.requireUser(s.handleAuditList))
 	mux.HandleFunc("POST /api/v1/assets", s.requireUser(s.limitUser(rateLimitScopeAssetUpload, s.rateLimits.AssetUpload)(s.handleAssetUpload)))
 	mux.HandleFunc("POST /api/v1/connector/assets", s.requireConnector(s.limitConnector(rateLimitScopeAssetUpload, s.rateLimits.AssetUpload)(s.handleConnectorAssetUpload)))
 	mux.HandleFunc("GET /api/v1/assets/{id}", s.requireUser(s.handleAssetMetadata))
@@ -349,6 +358,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user = s.finishRegistration(r.Context(), user)
+	s.audit(r.Context(), user.ID, auditActionRegister, "user", user.ID, map[string]any{"via": "api"}, r)
 	s.issueAuth(w, r, user, device, http.StatusCreated)
 }
 
@@ -360,6 +370,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := s.store.GetUserByEmail(r.Context(), req.Email)
 	if err != nil || user.PasswordHash == "" || !s.hasher.Verify(user.PasswordHash, req.Password) {
+		s.audit(r.Context(), "", auditActionLoginFailed, "user", "", nil, r)
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "email or password is incorrect", false, "")
 		return
 	}
@@ -368,6 +379,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not register viewer device", false, "")
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionLogin, "user", user.ID, map[string]any{"via": "password"}, r)
 	s.issueAuth(w, r, user, device, http.StatusOK)
 }
 
@@ -454,6 +466,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	userID := s.auditLogoutUserID(r.Context(), r)
 	if refreshToken := refreshTokenFromRequest(r); refreshToken != "" {
 		if err := s.store.RevokeRefreshFamily(r.Context(), refreshToken); err != nil {
 			s.requestLogger(r.Context()).Error("revoke refresh family", "error", err)
@@ -462,6 +475,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
 	s.clearAuthCookies(w)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -691,13 +705,16 @@ func logEmailVerificationFailure(logger *slog.Logger, stage, userID string, err 
 
 func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	status := "success"
-	if err := s.store.VerifyEmail(r.Context(), r.URL.Query().Get("token")); err != nil {
+	userID, err := s.store.VerifyEmailUser(r.Context(), r.URL.Query().Get("token"))
+	if err != nil {
 		if !errors.Is(err, ErrUnauthorized) {
 			s.requestLogger(r.Context()).Error("verify email", "error", err)
 			status = "error"
 		} else {
 			status = "invalid"
 		}
+	} else if userID != "" {
+		s.audit(r.Context(), userID, auditActionEmailVerified, "user", userID, nil, r)
 	}
 	target, err := verificationResultURL(s.cfg.PublicURL, status)
 	if err != nil {
@@ -794,7 +811,31 @@ func (s *Server) userFromRequest(r *http.Request) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
+	if err := s.verifyAccessDevice(r.Context(), claims); err != nil {
+		return User{}, err
+	}
 	return s.store.GetUserByID(r.Context(), claims.UserID)
+}
+
+// verifyAccessDevice binds an access token to its claimed device and rejects
+// tokens whose device row has been revoked. Tokens without a device claim
+// (pre-device legacy tokens) remain accepted; every token issued by login or
+// refresh carries the device id.
+func (s *Server) verifyAccessDevice(ctx context.Context, claims Claims) error {
+	if strings.TrimSpace(claims.DeviceID) == "" {
+		return nil
+	}
+	device, err := s.store.GetDevice(ctx, claims.UserID, claims.DeviceID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrUnauthorized
+		}
+		return err
+	}
+	if device.RevokedAt != nil {
+		return ErrUnauthorized
+	}
+	return nil
 }
 
 func (s *Server) deviceFromRequest(r *http.Request, userID string) (Device, error) {
@@ -815,6 +856,9 @@ func (s *Server) handlePairingCode(w http.ResponseWriter, r *http.Request, user 
 		writeError(w, http.StatusInternalServerError, "internal", "could not create pairing code", false, "")
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionPairingCodeCreate, "pairing_code", "", map[string]any{
+		"expiresInSeconds": int(s.cfg.PairingTTL.Seconds()),
+	}, r)
 	writeJSON(w, http.StatusCreated, map[string]any{"code": code, "expiresIn": int(s.cfg.PairingTTL.Seconds())})
 }
 
@@ -847,6 +891,9 @@ func (s *Server) handleConnectorPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", "could not pair connector", false, "")
 		return
 	}
+	s.audit(r.Context(), device.UserID, auditActionConnectorPair, "host", device.ID, map[string]any{
+		"connectorId": connector.ID, "hostKind": device.HostKind,
+	}, r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"connectorId": connector.ID, "deviceId": device.ID, "userId": device.UserID,
 		"token": token, "hostKind": device.HostKind,
@@ -866,9 +913,18 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request, user User) 
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, user User) {
-	hostID := r.URL.Query().Get("hostId")
-	limit := 100
-	sessions, err := s.store.ListSessions(r.Context(), user.ID, hostID, limit)
+	query := r.URL.Query()
+	hostID := query.Get("hostId")
+	search := strings.TrimSpace(query.Get("query"))
+	if search == "" {
+		search = strings.TrimSpace(query.Get("q"))
+	}
+	limit := parseListLimit(query.Get("limit"), defaultSessionListLimit, maxSessionListLimit)
+	sessions, nextCursor, err := s.store.ListSessions(r.Context(), user.ID, hostID, search, limit, query.Get("cursor"))
+	if errors.Is(err, ErrInvalidCursor) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "cursor is invalid", false, "")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not load sessions", false, "")
 		return
@@ -876,7 +932,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request, user Use
 	for index := range sessions {
 		sessions[index].Runtime = s.runtimeStatusView(sessions[index].ID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+	body := map[string]any{"sessions": sessions}
+	if nextCursor != "" {
+		body["nextCursor"] = nextCursor
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // handleSessionRead advances the shared read cursor for one session. The body
@@ -977,6 +1037,11 @@ func (s *Server) setArchived(w http.ResponseWriter, r *http.Request, user User, 
 		writeError(w, http.StatusNotFound, "session_not_found", "session does not exist", false, "")
 		return
 	}
+	action := auditActionSessionUnarchive
+	if archived {
+		action = auditActionSessionArchive
+	}
+	s.audit(r.Context(), user.ID, action, "session", id, nil, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "archived": archived})
 }
 
@@ -1168,6 +1233,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	s.clearOAuthLinkCookie(w)
 	s.setAuthCookies(w, r, accessToken, refreshToken)
 	s.triggerRefreshTokenCleanup()
+	s.audit(r.Context(), user.ID, auditActionLogin, "user", user.ID, map[string]any{"provider": "google", "via": "web"}, r)
 	http.Redirect(w, r, strings.TrimRight(s.cfg.PublicURL, "/")+"/", http.StatusFound)
 }
 
@@ -1211,6 +1277,7 @@ func (s *Server) handleGoogleLink(w http.ResponseWriter, r *http.Request, user U
 		writeError(w, http.StatusInternalServerError, "internal", "could not link Google account", true, "")
 	default:
 		s.clearOAuthCookies(w)
+		s.audit(r.Context(), user.ID, auditActionGoogleLink, "user", user.ID, map[string]any{"provider": "google", "via": "api"}, r)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": publicUser(linked)})
 	}
 }
@@ -1259,6 +1326,12 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Non-breaking browser hardening for the static client. The CSP only pins
+	// framing/base/object sources and deliberately omits script-src so the
+	// bootstrapping inline script and bundled assets keep working.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
 	dir := s.cfg.WebDir
 	if _, err := os.Stat(filepath.Join(dir, "index.html")); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"service": "agents-waystation", "api": "/api/v1/meta", "web": "not built", "startedAt": s.started})

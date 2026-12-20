@@ -106,9 +106,8 @@ func ev2TurnEvents(turnNumber int, tsBase int64, complete bool) []*waystationv2.
 
 func ev2Ingest(t *testing.T, store *Store, hostID, sessionID string, events []*waystationv2.ConversationEvent, atNativeStart bool) IngestResult {
 	t.Helper()
-	lock := store.SessionWriteMu(sessionID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := store.LockSessionWrite(sessionID)
+	defer unlock()
 	result, err := store.IngestSessionEvents(context.Background(), hostID, sessionID, events, "", atNativeStart)
 	if err != nil {
 		t.Fatalf("ingest events: %v", err)
@@ -198,10 +197,9 @@ func TestIngestSessionEventsRejectsInvalidEventWithoutWriting(t *testing.T) {
 	store, _, hostID, sessionID := ev2TestFixture(t)
 	ctx := context.Background()
 	bad := ev2TurnStart("ev-bad", "turn-1", 0, 0) // ts <= 0
-	lock := store.SessionWriteMu(sessionID)
-	lock.Lock()
+	unlock := store.LockSessionWrite(sessionID)
 	_, err := store.IngestSessionEvents(ctx, hostID, sessionID, []*waystationv2.ConversationEvent{bad}, "", false)
-	lock.Unlock()
+	unlock()
 	if !errors.Is(err, ErrEventInvalid) {
 		t.Fatalf("error = %v, want ErrEventInvalid", err)
 	}
@@ -213,10 +211,9 @@ func TestIngestSessionEventsRejectsInvalidEventWithoutWriting(t *testing.T) {
 
 func TestIngestSessionEventsRejectsForeignHost(t *testing.T) {
 	store, _, _, sessionID := ev2TestFixture(t)
-	lock := store.SessionWriteMu(sessionID)
-	lock.Lock()
+	unlock := store.LockSessionWrite(sessionID)
 	_, err := store.IngestSessionEvents(context.Background(), "another-host", sessionID, ev2TurnEvents(1, 1_700_000_000_000, true), "", false)
-	lock.Unlock()
+	unlock()
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("error = %v, want ErrNotFound", err)
 	}

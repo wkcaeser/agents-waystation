@@ -9,6 +9,16 @@ production code paths.
 The suite does not start or stop the stack itself. `scripts/e2e-stack.sh` owns
 the processes, and the tests only talk to them.
 
+The full suite is **not part of pull-request CI**. The manual
+`.github/workflows/e2e.yml` workflow runs it with `workflow_dispatch` on the
+self-hosted runner labeled `waystation-e2e`, either for a focused `specs` list
+(default) or the complete suite (`full: true`). That runner needs Docker with
+Compose, Node/pnpm, Go, the `codex` and `claude` CLIs, and an installed
+DeepSeek Harness with initialized `profiles/web` and `profiles/headless`
+`node_modules`. Public CI runs the offline client boot audit
+(`scripts/aw-boot-audit.mjs`) against a mock API instead; that does not replace
+this suite.
+
 ## Prerequisites
 
 - Go, Node.js 22+, pnpm and the Playwright Chromium browser installed
@@ -105,6 +115,11 @@ maintainer-run checks for a release or a risky change, not part of public CI:
 | `make e2e-perf` | Seeds ~10,000 events and measures cold first paint |
 | `make e2e-soak` | Repeated disconnect/reconnect cycles |
 | `make drill-rollback` | Backs up the test database, restores it into a scratch database and verifies readiness |
+
+`make check-boot` builds the production client and runs the Playwright boot
+audit at a desktop viewport; it needs Chromium but not the integration stack.
+The full stack suite needs real DSH, Codex and Claude installations, which is
+why it stays on the dedicated self-hosted runner and the manual workflow.
 
 ## Troubleshooting
 

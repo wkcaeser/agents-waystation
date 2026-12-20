@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestDSHWebWaitRetryable(t *testing.T) {
@@ -615,5 +617,48 @@ func TestRuntimeTerminalStateKeepsOpenDSHTurnRunning(t *testing.T) {
 	state, reason = runtime.runtimeWithOpenNativeTurn("ses-dsh", "error", "command_result_unknown")
 	if state != "error" || reason != "command_result_unknown" {
 		t.Fatalf("stale terminal state = %s/%s, want error/command_result_unknown", state, reason)
+	}
+}
+
+// TestDSHWebPromptRequestIDStableForStableClientIDs guards idempotency for
+// non-UUID request ids (for example queue rows like "req_..."). A retry with
+// the same stable client message id must map to the same deterministic UUIDv5
+// requestId instead of a fresh random UUID that queues a duplicate DSH turn.
+func TestDSHWebPromptRequestIDStableForStableClientIDs(t *testing.T) {
+	if got := dshWebPromptRequestID("6f1f5a86-3c6d-4a26-9a31-5c1f9d3b7e42"); got != "6f1f5a86-3c6d-4a26-9a31-5c1f9d3b7e42" {
+		t.Fatalf("UUID request id changed: %q", got)
+	}
+	first := dshWebPromptRequestID("req_queue_item_1")
+	second := dshWebPromptRequestID("req_queue_item_1")
+	if first != second {
+		t.Fatalf("stable request id is not deterministic: %q vs %q", first, second)
+	}
+	if _, err := uuid.Parse(first); err != nil {
+		t.Fatalf("derived request id %q is not a UUID: %v", first, err)
+	}
+	if other := dshWebPromptRequestID("req_queue_item_2"); other == first {
+		t.Fatalf("different client ids mapped to the same request id %q", first)
+	}
+	if empty := dshWebPromptRequestID(""); empty == "" {
+		t.Fatal("empty request id should generate a UUID")
+	}
+
+	fake, _, cfg := newDSHWebFake(t)
+	runtime := dshWebTestRuntime(t, cfg)
+	for index := 0; index < 2; index++ {
+		if err := runtime.dshWeb.prompt(context.Background(), "session-native-1", "hello", "req_queue_item_1", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	prompts := fake.payloads["session/prompt"]
+	if len(prompts) != 2 {
+		t.Fatalf("prompt calls = %d, want 2", len(prompts))
+	}
+	firstID := prompts[0]["args"].(map[string]any)["request"].(map[string]any)["requestId"]
+	secondID := prompts[1]["args"].(map[string]any)["request"].(map[string]any)["requestId"]
+	if firstID != secondID || firstID != first {
+		t.Fatalf("retry requestIds = %v, %v; want identical %q", firstID, secondID, first)
 	}
 }

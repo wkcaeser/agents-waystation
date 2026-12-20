@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,10 @@ type noticeEntry struct {
 	respond   NoticeResponder
 	resolving bool
 	timer     *time.Timer
+	// expiryReason is appended to the Body when the notice expires on a
+	// configured wall-clock wait so clients and responders see why.
+	expiryReason string
+	terminalAt   time.Time
 }
 
 // NoticeManager is the connector-side authority for live Notice state. It is
@@ -106,6 +111,11 @@ type noticeRevisionStore interface {
 	SaveNoticeRevision(noticeID string, revision int64) error
 }
 
+// defaultNoticeMaxEntries bounds the in-memory notice map. Open notices are
+// never evicted; terminal (resolved/expired/cancelled) entries are pruned
+// oldest-first once the map grows beyond this cap.
+const defaultNoticeMaxEntries = 512
+
 type NoticeManager struct {
 	mu        sync.Mutex
 	entries   map[string]*noticeEntry
@@ -113,10 +123,61 @@ type NoticeManager struct {
 	now       func() time.Time
 	emit      func(NoticeSnapshot)
 	revisions noticeRevisionStore
+	// maxWait, when > 0, caps how long a NoNoticeTTL approval/question stays
+	// open. The default 0 preserves the historical "wait until answered" rule.
+	maxWait    time.Duration
+	maxEntries int
 }
 
 func NewNoticeManager() *NoticeManager {
-	return &NoticeManager{entries: map[string]*noticeEntry{}, now: time.Now}
+	return &NoticeManager{entries: map[string]*noticeEntry{}, now: time.Now, maxEntries: defaultNoticeMaxEntries}
+}
+
+// SetMaxWait configures an optional upper bound for notices opened with
+// NoNoticeTTL. When the bound elapses the notice expires with an explicit
+// reason and the adapter responder is invoked with TimedOut so the native turn
+// or approval can recover. Zero leaves the historical no-timeout behavior.
+func (m *NoticeManager) SetMaxWait(wait time.Duration) {
+	m.mu.Lock()
+	m.maxWait = wait
+	m.mu.Unlock()
+}
+
+// pruneTerminalLocked evicts the oldest terminal entries until the map is
+// within maxEntries. Open notices are never evicted. Caller holds m.mu.
+func (m *NoticeManager) pruneTerminalLocked() {
+	limit := m.maxEntries
+	if limit <= 0 {
+		limit = defaultNoticeMaxEntries
+	}
+	if len(m.entries) <= limit {
+		return
+	}
+	type candidate struct {
+		id string
+		at time.Time
+	}
+	candidates := make([]candidate, 0, len(m.entries)-limit)
+	for id, entry := range m.entries {
+		if entry == nil || entry.snapshot.Status == NoticeStatusOpen || entry.resolving {
+			continue
+		}
+		candidates = append(candidates, candidate{id: id, at: entry.terminalAt})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].at.Equal(candidates[j].at) {
+			return candidates[i].id < candidates[j].id
+		}
+		return candidates[i].at.Before(candidates[j].at)
+	})
+	remove := len(m.entries) - limit
+	for _, item := range candidates {
+		if remove <= 0 {
+			break
+		}
+		delete(m.entries, item.id)
+		remove--
+	}
 }
 
 // SetRevisionStore installs the durable revision store (the Connector index).
@@ -174,8 +235,14 @@ func (m *NoticeManager) Open(open NoticeOpen) (NoticeSnapshot, error) {
 	if ttl == 0 {
 		ttl = DefaultNoticeTTL
 	}
-
 	m.mu.Lock()
+	expiryReason := ""
+	if ttl < 0 && m.maxWait > 0 {
+		// An approval/question with no harness TTL expires after the
+		// operator-configured maximum wait, with an explicit reason.
+		ttl = m.maxWait
+		expiryReason = fmt.Sprintf("expired after %s without a response (notice max wait)", m.maxWait)
+	}
 	if existing := m.entries[noticeID]; existing != nil {
 		snapshot := existing.snapshot
 		m.mu.Unlock()
@@ -199,8 +266,9 @@ func (m *NoticeManager) Open(open NoticeOpen) (NoticeSnapshot, error) {
 		Details: cloneNoticeDetails(open.Details), CreatedAt: formatNoticeTime(now),
 		ExpiresAt: expiresAt, SessionID: open.SessionID, order: m.nextOrder,
 	}
-	entry := &noticeEntry{snapshot: snapshot, respond: open.Respond}
+	entry := &noticeEntry{snapshot: snapshot, respond: open.Respond, expiryReason: expiryReason}
 	m.entries[noticeID] = entry
+	m.pruneTerminalLocked()
 	m.saveRevisionLocked(noticeID, revision)
 	if ttl > 0 {
 		entry.timer = time.AfterFunc(ttl, func() { m.expire(noticeID) })
@@ -294,7 +362,9 @@ func (m *NoticeManager) Respond(ctx context.Context, sessionID, noticeID string,
 	m.saveRevisionLocked(entry.snapshot.NoticeID, entry.snapshot.Revision)
 	entry.snapshot.ResolvedOptionID = optionID
 	entry.snapshot.ResolvedAt = formatNoticeTime(now)
+	entry.terminalAt = now
 	resolved := entry.snapshot
+	m.pruneTerminalLocked()
 	emitter := m.emit
 	m.mu.Unlock()
 
@@ -345,12 +415,14 @@ func (m *NoticeManager) cancel(noticeID, reason string) {
 	}
 	entry.resolving = true
 	entry.snapshot.Status = NoticeStatusCancelled
+	entry.terminalAt = m.now()
 	m.bumpRevisionLocked(entry)
 	if strings.TrimSpace(reason) != "" {
 		entry.snapshot.Body = strings.TrimSpace(entry.snapshot.Body + "\n\n" + reason)
 	}
 	snapshot := entry.snapshot
 	responder := entry.respond
+	m.pruneTerminalLocked()
 	emitter := m.emit
 	m.mu.Unlock()
 
@@ -379,9 +451,18 @@ func (m *NoticeManager) expire(noticeID string) {
 	entry.resolving = true
 	entry.timer = nil
 	entry.snapshot.Status = NoticeStatusExpired
+	entry.terminalAt = m.now()
 	m.bumpRevisionLocked(entry)
+	if strings.TrimSpace(entry.expiryReason) != "" {
+		entry.snapshot.Body = strings.TrimSpace(entry.snapshot.Body + "\n\n" + entry.expiryReason)
+		if entry.snapshot.Details == nil {
+			entry.snapshot.Details = map[string]any{}
+		}
+		entry.snapshot.Details["expiryReason"] = entry.expiryReason
+	}
 	snapshot := entry.snapshot
 	responder := entry.respond
+	m.pruneTerminalLocked()
 	emitter := m.emit
 	m.mu.Unlock()
 

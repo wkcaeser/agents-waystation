@@ -2,10 +2,11 @@
 // writes, reconnect re-subscription and frame dispatch. The fake WebSocket
 // decodes the real protobuf frames so assertions cover the wire format.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { ClientFrameSchema, type ClientFrame } from "@waystation/protocol-bindings/v2/sync";
 import { ServerFrameSchema, type ServerFrame } from "@waystation/protocol-bindings/v2/sync";
+import { ErrorFrameSchema } from "@waystation/protocol-bindings/v2/common";
 import { WaystationV2Socket } from "./socket";
 
 type SocketHandler = {
@@ -96,12 +97,26 @@ function newSocket(overrides: Partial<ConstructorParameters<typeof WaystationV2S
   });
 }
 
+function errorFrame(code: string, message = "error", retryable = false): ServerFrame {
+  return create(ServerFrameSchema, {
+    body: {
+      case: "error",
+      value: create(ErrorFrameSchema, { code, message, retryable, requestId: "req-1" }),
+    },
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 beforeEach(() => {
   installFakes();
   FakeWebSocket.instances = [];
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   restoreFakes();
 });
 
@@ -180,15 +195,101 @@ describe("WaystationV2Socket", () => {
   });
 
   it("surfaces an unauthorized close", async () => {
-    const states: string[] = [];
-    const socket = newSocket({ onState: (state) => states.push(state) });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const states: Array<[string, string | undefined]> = [];
+    const socket = newSocket({ onState: (state, detail) => states.push([state, detail]) });
     void socket.connect();
     const ws = FakeWebSocket.instances[0]!;
     ws.accept();
     ws.drop(1008, "auth frame required");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(states).toContain("online");
-    expect(states).toContain("error");
+    await sleep(30);
+    expect(states.map(([state]) => state)).toContain("online");
+    expect(states.map(([state]) => state)).toContain("error");
+    expect(socket.fatalError()).toMatchObject({ kind: "unauthorized", code: "close_1008" });
+    // A policy close whose reason is authentication must not spin reconnects.
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("stops reconnecting on an unauthorized error frame", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const states: Array<[string, string | undefined]> = [];
+    const fatal: unknown[] = [];
+    const socket = newSocket({
+      onState: (state, detail) => states.push([state, detail]),
+      onFatalError: (error) => fatal.push(error),
+    });
+    void socket.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.accept();
+    ws.emit(errorFrame("unauthorized", "authentication failed"));
+    ws.drop(1008, "authentication required");
+    await sleep(30);
+    expect(fatal).toEqual([{ kind: "unauthorized", code: "unauthorized", message: "authentication failed" }]);
+    expect(socket.fatalError()).toEqual(fatal[0]);
+    expect(states.at(-1)).toEqual(["error", "unauthorized"]);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("treats a protocol mismatch error frame and close as terminal", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const states: Array<[string, string | undefined]> = [];
+    const socket = newSocket({ onState: (state, detail) => states.push([state, detail]) });
+    void socket.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.accept();
+    ws.emit(errorFrame("protocol_mismatch", "this server speaks waystation v2"));
+    ws.drop(1008, "protocol mismatch");
+    await sleep(30);
+    expect(socket.fatalError()).toEqual({
+      kind: "protocol_mismatch",
+      code: "protocol_mismatch",
+      message: "this server speaks waystation v2",
+    });
+    expect(states.at(-1)).toEqual(["error", "protocol_mismatch"]);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("reconnects after transient 1008 closes (slow consumer and rate limit)", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const socket = newSocket();
+    void socket.connect();
+    const first = FakeWebSocket.instances[0]!;
+    first.accept();
+    first.drop(1008, "slow consumer");
+    await sleep(30);
+    expect(socket.fatalError()).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    const second = FakeWebSocket.instances[1]!;
+    second.accept();
+    // A retryable rate-limit error frame is not terminal; the Server may still
+    // follow it with a 1008 close, which must reconnect with backoff.
+    second.emit(errorFrame("rate_limited", "too many commands; retry later", true));
+    expect(socket.fatalError()).toBeNull();
+    second.drop(1008, "command rate limit exceeded");
+    await sleep(30);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    expect(socket.fatalError()).toBeNull();
+  });
+
+  it("clears the terminal state on an explicit connect retry", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const socket = newSocket();
+    void socket.connect();
+    const first = FakeWebSocket.instances[0]!;
+    first.accept();
+    first.emit(errorFrame("protocol_mismatch", "mismatch"));
+    expect(socket.fatalError()?.kind).toBe("protocol_mismatch");
+    await sleep(20);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    const retry = socket.connect();
+    const second = FakeWebSocket.instances[1]!;
+    expect(second).toBeDefined();
+    second.accept();
+    await retry;
+    expect(socket.fatalError()).toBeNull();
+    expect(socket.isOpen()).toBe(true);
   });
 
   it("writes commands, fetches and acks when authenticated", () => {

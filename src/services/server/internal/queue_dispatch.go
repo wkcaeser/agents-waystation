@@ -280,9 +280,7 @@ func (s *Server) broadcastQueueSnapshot(ctx context.Context, sessionID, cause st
 	if err != nil {
 		return
 	}
-	if s.metrics != nil {
-		s.metrics.QueueDepth.WithLabelValues(sessionID).Set(float64(len(snapshot.Items)))
-	}
+	s.recordQueueDepth(sessionID, len(snapshot.Items))
 	queuePB := queueSnapshotToPB(snapshot)
 	// Eventize the queue mutation into the session log so it survives reconnects
 	// and replays like any other state; the frame below stays as a compatibility
@@ -303,10 +301,33 @@ func (s *Server) queueSnapshotFor(ctx context.Context, userID, sessionID string)
 	if err != nil {
 		return nil
 	}
-	if s.metrics != nil {
-		s.metrics.QueueDepth.WithLabelValues(sessionID).Set(float64(len(snapshot.Items)))
-	}
+	s.recordQueueDepth(sessionID, len(snapshot.Items))
 	return queueSnapshotToPB(snapshot)
+}
+
+// recordQueueDepth updates the unlabeled queue-depth gauge from one session's
+// visible queue snapshot. Per-session counts are aggregated internally and
+// zero entries are removed, so the exported series has bounded cardinality
+// (no session_id label).
+func (s *Server) recordQueueDepth(sessionID string, depth int) {
+	if s == nil || s.metrics == nil || sessionID == "" {
+		return
+	}
+	s.queueDepthMu.Lock()
+	if s.queueDepth == nil {
+		s.queueDepth = map[string]int{}
+	}
+	if depth > 0 {
+		s.queueDepth[sessionID] = depth
+	} else {
+		delete(s.queueDepth, sessionID)
+	}
+	total := 0
+	for _, value := range s.queueDepth {
+		total += value
+	}
+	s.metrics.QueueDepth.Set(float64(total))
+	s.queueDepthMu.Unlock()
 }
 
 /* ---- steer waiters ---- */

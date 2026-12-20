@@ -653,6 +653,18 @@
           }
           try {
             await boot()
+            // `?bootAudit=1`: the boot audit samples the Cordis entry graph as
+            // soon as __AW_BOOT_READY__ is true. aw.services publishes the
+            // audit context (__AW_CTX__) from its plugin apply, which can run
+            // a moment after the shell module onload fires; wait for it so the
+            // audit does not sample a half-booted graph (bounded for real
+            // failures, which still surface through the audit's error list).
+            if (new URLSearchParams(location.search).get('bootAudit') === '1') {
+              const deadline = Date.now() + 20000
+              while (window.__AW_CTX__ === undefined && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50))
+              }
+            }
             window.__AW_BOOT_READY__ = true
           } catch (error) {
             showFatal('Waystation 客户端加载失败', String((error && error.stack) || error))

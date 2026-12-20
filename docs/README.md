@@ -27,11 +27,27 @@ task you are trying to finish.
   repointed on the Connect screen. Android Google sign-in returns to the app
   through a PKCE deep link (`waystation://oauth/callback`), and Android file
   downloads use the system save-as picker.
+- **Security and audit.** Access tokens stop working when their device is
+  revoked; the portal's login/registration forms share the API rate limits;
+  Connector WebSockets accept only an Authorization bearer token; push
+  endpoints must be https on an allowlisted push-service host. The Server
+  records best-effort, user-scoped audit events (no retention job or admin-wide
+  view yet, and failed-login rows are not listable). The desktop content WebView
+  is navigation-guarded and its remote Tauri capability is only the scoped
+  `opener:allow-open-url` grant; Android disables cleartext except for loopback.
 - **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
   browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
-  `scripts/vendor-dsh.mjs` re-mirrors that tree and applies the recorded patches;
-  the first-screen gzip budget is 2 MB and `scripts/aw-boot-audit.mjs` checks a
-  built client's boot entries and mounts. AW adapts the DSH 0.3 session contract
+  `scripts/vendor-dsh.mjs` re-mirrors that tree, applies the recorded patches
+  and writes `vendor/dsh/INTEGRITY.json`; every build verifies that manifest
+  offline, and the production build fails when the first-screen gzip total
+  exceeds 2 MB unless `--allow-budget-overrun` is passed.
+  `scripts/aw-boot-audit.mjs` checks a built client's boot entries and mounts.
+  The entry module `aw-services.client.ts` composes focused modules under
+  `src/apps/client/src/aw-services/`, and slot registration prefers the stock
+  lifecycle with a bounded watchdog and teardown. The client provides browser
+  push settings in the account dialog, session search over REST, `/s/<id>` URL
+  sync with alias canonicalization, keyboard-accessible dialogs and rows, and
+  terminal auth/protocol handling that stops reconnect loops. AW adapts the DSH 0.3 session contract
   (history loading and deferred `consumeOlder`, retain facets, pending-submission
   attachments, `remote.$stream`/`sessionStatus`, `toolResults`, session events
   and Cordis 4.2 session scope) and keeps its own searchable model picker, with
@@ -48,13 +64,23 @@ task you are trying to finish.
   save-as picker. External http(s) links open a new browser tab/window in the
   web client and, on desktop and Android, go through the Tauri opener plugin's
   `open_url` command to the system default browser (remote capability scoped to
-  `http://`/`https://`), never inside the WebView.
+  only the `opener:allow-open-url` grant for `http://`/`https://`), never inside
+  the WebView; the desktop content WebView additionally restricts top-level
+  navigation to the configured/authorized server origin and local pages.
+  Android requires HTTPS for every non-loopback server (loopback `http://` is
+  allowed for local testing).
 - **DSH bridge.** `turn/start` and `turn/end` are explicit turn boundaries;
   failed turns retain their error (for example `429 RATE_LIMIT`), and synthetic
   or continuation turns without a human user message start their own turn. The
   Server re-materializes a window that receives events after a closed turn's
   `turn/end`, and the Connector keeps fresh item ordinals while carrying over
   old revisions during a DSH cache rebuild.
+- **Build and checks.** `make check` covers repository checks, the vendored DSH
+  integrity manifest, the 2 MB first-screen budget gate, version and protocol
+  drift, Go tests/vet and TypeScript tests; `make test-race` runs the Go race
+  suite. Public CI also runs the race, boot-audit and vendor-replay jobs, while
+  the full Playwright suite is manual on the self-hosted `waystation-e2e`
+  runner. See [Development](development.md).
 
 ## Start here
 
@@ -122,6 +148,9 @@ is no cluster mode: see [Operations](operations.md#single-instance).
 - Attachments use local disk only; object storage is not implemented.
 - One server process per deployment; realtime state, hand-off codes and push
   delivery are in-process.
+- The audit log lives in PostgreSQL and is included in database backups; it has
+  no retention/export job, failed-login rows are not visible through the API,
+  and session search covers metadata only, not transcript content.
 
 ## Project policies
 

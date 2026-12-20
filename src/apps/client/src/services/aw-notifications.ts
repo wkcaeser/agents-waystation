@@ -9,6 +9,8 @@
 // No token, endpoint, or key is ever logged. When the platform lacks Push or
 // Notification the helpers report the reason instead of throwing.
 
+import { t } from '../i18n'
+
 /** Result of trying to enable web push. */
 export type AwPushEnableResult = 'enabled' | 'unsupported' | 'denied' | 'server_disabled';
 
@@ -83,13 +85,21 @@ async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message
 
 async function apiJson<T>(deps: AwPushDeps, path: string, init: RequestInit = {}): Promise<T> {
   const fetchImpl = currentFetch(deps);
-  if (fetchImpl === undefined) throw new Error('当前环境没有 fetch，无法访问推送配置');
+  if (fetchImpl === undefined) {
+    throw new Error(t('当前环境没有 fetch，无法访问推送配置', 'fetch is unavailable in this environment, so push configuration cannot be loaded'))
+  }
   const base = (deps.baseUrl ?? '').replace(/\/+$/, '');
   const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
   if (init.body !== undefined && headers['Content-Type'] === undefined) headers['Content-Type'] = 'application/json';
   const response = await fetchImpl(`${base}${path}`, { credentials: 'include', ...init, headers });
   const body = (await response.json().catch(() => ({}))) as { error?: { message?: string }; message?: string };
-  if (!response.ok) throw new Error(body?.error?.message ?? body?.message ?? `请求失败（HTTP ${response.status}）`);
+  if (!response.ok) {
+    throw new Error(
+      body?.error?.message ??
+        body?.message ??
+        t(`请求失败（HTTP ${response.status}）`, `Request failed (HTTP ${response.status})`),
+    )
+  }
   return body as T;
 }
 
@@ -149,12 +159,23 @@ export async function enableWebPush(deps: AwPushDeps = {}): Promise<AwPushEnable
   const registration = await withTimeout(
     serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }),
     timeoutMs,
-    '后台推送服务注册超时；当前浏览器或网络可能不支持 Web Push',
+    t(
+      '后台推送服务注册超时；当前浏览器或网络可能不支持 Web Push',
+      'Background push service registration timed out; this browser or network may not support Web Push',
+    ),
   );
   // pushManager.subscribe() throws when the worker is not active yet.
-  await withTimeout(serviceWorker.ready, timeoutMs, '后台推送 Service Worker 激活超时');
+  await withTimeout(
+    serviceWorker.ready,
+    timeoutMs,
+    t('后台推送 Service Worker 激活超时', 'Background push Service Worker activation timed out'),
+  );
 
-  const existing = await withTimeout(registration.pushManager.getSubscription(), timeoutMs, '读取后台推送订阅超时');
+  const existing = await withTimeout(
+    registration.pushManager.getSubscription(),
+    timeoutMs,
+    t('读取后台推送订阅超时', 'Reading the background push subscription timed out'),
+  );
   const subscription =
     existing ??
     (await withTimeout(
@@ -163,7 +184,10 @@ export async function enableWebPush(deps: AwPushDeps = {}): Promise<AwPushEnable
         applicationServerKey: decodeBase64Url(config.vapidPublicKey) as BufferSource,
       }),
       timeoutMs,
-      '后台推送订阅超时；当前浏览器或系统通知服务可能不可用',
+      t(
+        '后台推送订阅超时；当前浏览器或系统通知服务可能不可用',
+        'Background push subscription timed out; this browser or system notification service may be unavailable',
+      ),
     ));
 
   const json = subscription.toJSON() as PushSubscriptionJson;

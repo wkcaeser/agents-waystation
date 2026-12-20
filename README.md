@@ -45,6 +45,9 @@ Waystation 走的是相反的路：
 
 - **一个账号，所有机器。** 按需配对多台主机（Host），在一个列表中看到所有
   Harness 产生的会话。
+- **会话搜索与审计日志。** 会话列表由服务端按标题、工作目录、原生会话 ID 以及
+  Harness/主机元数据搜索并分页（不搜索对话正文，归档会话不出现）；用户操作会写入
+  按用户限定的审计日志，尚无自动清理任务。
 - **跨主机工作区。** 会话按规范化后的工作目录聚合：同一目录由不同 Harness 上报
   仍归入同一工作区；工作区标题标明主机名，多台主机共享同一路径时列出全部主机，
   避免同名目录混淆。
@@ -76,14 +79,17 @@ Waystation 走的是相反的路：
 - **适配不同规模的身份体系。** 邮箱/密码和 Google 登录，开放或邀请制注册，
   以及活跃用户数上限。Android 的 Google 登录通过系统浏览器完成，并以 PKCE
   deep link（`waystation://oauth/callback`）返回应用。
-- **Web 推送。** 可选的浏览器推送，在需要你处理时通知已订阅设备。
+- **Web 推送。** 可选的浏览器推送，在需要你处理时通知已订阅设备；可在账号设置中
+  启用或停用。
 - **Web、桌面与 Android 客户端。** Server 同源提供 React Web 客户端；Windows/macOS
   桌面壳内置 Connector sidecar；Android 是查看器/控制器，不含 sidecar，加载服务端
   Web 客户端。
 - **DeepSeek Harness Web 0.3.0-rc.3 前端集成。** Web 客户端内嵌 vendored DSH Web
   `0.3.0-rc.3`（28 个浏览器包 + 单个 Vite shell），并保留 AW 自有会话传输、
   模型/Harness 选择器与品牌槽位。`scripts/vendor-dsh.mjs` 可重复镜像并自动应用
-  `src/apps/client/vendor/dsh/patches/` 下的补丁；首屏 gzip 预算为 2 MB；
+  `src/apps/client/vendor/dsh/patches/` 下的补丁，并写入
+  `vendor/dsh/INTEGRITY.json` 完整性清单；每次构建都会离线校验该清单，首屏 gzip
+  超过 2 MB 时生产构建默认失败（需显式 `--allow-budget-overrun`）；
   `scripts/aw-boot-audit.mjs` 检查构建后客户端的启动入口与挂载。
 
 | Harness | 审批 | 轮次内转向 | 队列 |
@@ -109,6 +115,12 @@ Connector sidecar；Android 壳不包含 sidecar，登录后加载服务端提�
 > 无需重装客户端。Android 壳没有 Connector，加载服务端 Web 客户端，不需要为服务端
 > 更新重装 APK；桌面安装包内置 Connector，只有内置 Connector 或壳代码更新时才需要
 > 重新安装桌面安装包。远程外链需要安装包含该远程能力和 opener 插件的当前壳安装包。
+
+Web 客户端还提供账号设置中的浏览器推送开关、活动会话与 `/s/<id>` 地址同步、
+会话搜索、键盘可操作的对话框与文件/主机行，并在遇到致命认证或协议错误时停止
+重连、必要时跳转登录。桌面端更改服务器会停止内置 Connector；自动启动要求内容
+WebView 位于已配置服务器，已存令牌只在外壳配对记录指明同一服务器时复用；更换
+服务器后重新连接或重新配对需要显式操作。
 
 ### 文件预览与下载
 
@@ -138,6 +150,11 @@ Android 的 Google 登录使用系统浏览器和 PKCE deep link
 （`waystation://oauth/callback`）返回应用；下载使用系统“另存为”选择器。官方安装包
 默认指向托管实例，Connect 页面（下图）可填写任意其他 Server 地址。
 
+Android 构建默认禁用明文传输，只有 `localhost` 和 `127.0.0.1` 允许使用 `http://`；
+连接页会拒绝非环回的 `http://` 地址，未写协议的局域网主机默认补全为 `https://`。
+原先通过局域网 `http://` 部署的实例需要改用 TLS 或隧道，本地开发可使用
+`http://127.0.0.1:8080`（指手机/模拟器自身）或 HTTPS 隧道。
+
 ![Web 客户端：新建会话](docs/images/web-overview.png)
 
 *桌面浏览器体验：左侧是主机与工作区，中间是输入框和 Harness 选择器。*
@@ -149,7 +166,8 @@ Android 的 Google 登录使用系统浏览器和 PKCE deep link
 ![首次连接页面](docs/images/connect-desktop.png)
 
 *桌面壳与 Android 壳渲染的首次启动 Connect 页面。官方安装包已预填托管实例地址；
-也可填写任意其他 Server 地址，包括局域网或 TLS 地址。*
+也可填写其他 Server 地址；桌面端可使用局域网或 TLS 地址，Android 端局域网地址
+必须使用 HTTPS。*
 
 > **预览版打包说明。** 桌面安装包未签名，CI 产出的 Android APK 使用仓库共享的
 > 预览签名密钥（debug keystore）签名，仅用于预览/测试。
@@ -239,9 +257,11 @@ make dev-connector     # 终端 2
   路径提供；桌面与 Android 壳复用同一客户端。`aw.services` 适配 DSH 0.3 会话
   契约：历史加载与延迟 `consumeOlder`、retain facets 与连接计数、pending
   submissions 附件结构、`remote.$stream`/`sessionStatus`、`toolResults`、会话事件，
-  以及 Cordis 4.2 session scope；AW 保留自有模型/Harness 选择器。vendored 源码由
+  以及 Cordis 4.2 session scope；AW 保留自有模型/Harness 选择器。`aw-services.client.ts`
+  是精简入口，具体服务位于 `src/apps/client/src/aw-services/` 下的模块。vendored 源码由
   `node scripts/vendor-dsh.mjs` 镜像并自动应用
-  `src/apps/client/vendor/dsh/patches/` 下的补丁；首屏 gzip 预算 2 MB；
+  `src/apps/client/vendor/dsh/patches/` 下的补丁；构建前离线校验
+  `vendor/dsh/INTEGRITY.json`，首屏 gzip 预算 2 MB（生产构建超限即失败）；
   `scripts/aw-boot-audit.mjs` 检查启动入口、启动错误、已挂载槽位与根 UI 渲染。
 
 完整的架构图、组件职责、协议与数据模型见 [架构](docs/architecture.md)；环境变量
@@ -297,10 +317,12 @@ Server、Web 客户端以及 Linux/macOS Connector 是受支持的路径。
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。安全问题请通过
 [SECURITY.md](SECURITY.md) 报告，不要公开发 issue。
 
-- 推送前运行 `make check`：仓库检查、版本与协议检查、Go 测试与 vet、TypeScript
-  类型检查，以及客户端 163 项与 client-core 77 项测试。完整 `e2e/v2` 套件（31 项）
-  需要隔离栈；`scripts/e2e-stack.sh` 默认启用 mock steering 与 15 秒慢轮次，
-  非默认开发数据库容器名可设置 `E2E_DB_CONTAINER`。命令与隔离栈说明见
+- 推送前运行 `make check`：仓库检查、第三方依赖完整性、首屏体积预算门禁、版本与
+  协议检查、Go 测试与 vet，以及 TypeScript 类型检查和客户端单元测试。`make test-race`
+  运行 Go 竞态测试；完整 `e2e/v2` 套件需要隔离栈，可通过手动触发的 `e2e.yml`
+  工作流（自托管 `waystation-e2e` 运行器）或本地运行；公共 CI 还会运行桌面和手机
+  启动审计与第三方依赖重放。`scripts/e2e-stack.sh` 默认启用 mock steering 与 15 秒
+  慢轮次，非默认开发数据库容器名可设置 `E2E_DB_CONTAINER`。命令与隔离栈说明见
   [开发](docs/development.md)。
 - 使用 [Conventional Commits](https://www.conventionalcommits.org/)（`feat:`、
   `fix:`、`docs:`、`refactor:`）。

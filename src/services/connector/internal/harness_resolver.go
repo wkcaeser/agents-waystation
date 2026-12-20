@@ -127,6 +127,9 @@ func mergeDriverCapabilities(native, driver *HarnessDescriptor) {
 	if native == nil || driver == nil {
 		return
 	}
+	if native.NativeCapabilities == nil {
+		native.NativeCapabilities = append([]string(nil), native.Capabilities...)
+	}
 	seen := make(map[string]struct{}, len(native.Capabilities)+len(driver.Capabilities))
 	merged := make([]string, 0, len(native.Capabilities)+len(driver.Capabilities))
 	for _, capability := range native.Capabilities {

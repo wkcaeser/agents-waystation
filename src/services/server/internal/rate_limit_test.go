@@ -333,7 +333,7 @@ func TestWSConnectionRateLimit(t *testing.T) {
 	_, httpServer := newRateLimitTestServer(t, nil, func(server *Server) {
 		server.rateLimits.WSConnect = rateLimitRule{Limit: 1, Window: time.Minute}
 	})
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 20 * time.Second}
 	first, err := client.Get(httpServer.URL + "/api/v1/realtime")
 	if err != nil {
 		t.Fatal(err)

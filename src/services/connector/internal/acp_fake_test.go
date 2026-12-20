@@ -12,12 +12,12 @@ import (
 )
 
 // TestMain doubles as the fake ACP agent entry point. The child is the same
-// test binary with WAYSTATION_ACP_FAKE_SERVER=1 set by the adapter config, so
+// test binary with AW_ACP_FAKE_SERVER=1 set by the adapter config, so
 // tests exercise the real os/exec + NDJSON path without relying on Pi or the
 // network. The env check happens before m.Run so the test framework writes
 // nothing to the JSON-RPC stdout stream.
 func TestMain(m *testing.M) {
-	if os.Getenv("WAYSTATION_ACP_FAKE_SERVER") == "1" {
+	if os.Getenv("AW_ACP_FAKE_SERVER") == "1" {
 		os.Exit(runACPFakeServer())
 	}
 	os.Exit(m.Run())

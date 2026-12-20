@@ -31,13 +31,24 @@ func (r *Runtime) claudeSessionIDSupported() bool {
 	return r.claudeSupportsSessionID
 }
 
-// claudeAttachmentsAvailable follows the advertised descriptor instead of the
-// probe directly, so a command can never use an attachment path the catalog
-// does not advertise.
+// claudeAttachmentsAvailable reports whether the native Claude CLI driver can
+// carry image attachments. It checks the Claude probe/native capability, never
+// the merged Harness union: a bound ACP driver may advertise attachments while
+// the native Claude CLI path that is about to execute does not support them.
 func (r *Runtime) claudeAttachmentsAvailable() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return harnessHasCapability(harnessByKind(r.scan, "claude"), "attachments")
+	if r.claudeProbeObserved {
+		return r.claudeSupportsAttachments
+	}
+	// Fixture/snapshot fallback before a probe ran: consult the native driver's
+	// own capability list, not the post-merge union.
+	for _, harness := range r.scan.Harnesses {
+		if harness != nil && strings.EqualFold(strings.TrimSpace(harness.Kind), "claude") {
+			return harness.nativeHasCapability("attachments")
+		}
+	}
+	return false
 }
 
 func (r *Runtime) claudeAttachmentTotalLimit() int64 {

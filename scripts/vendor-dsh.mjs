@@ -4,13 +4,14 @@
 //
 // The vendored tree is committed; nothing is fetched at build or run time.
 // Usage:
-//   node scripts/vendor-dsh.mjs [--version 0.3.0-rc.3] [--out src/apps/client/vendor/dsh] [--patches-only]
+//   node scripts/vendor-dsh.mjs [--version 0.3.0-rc.3] [--out src/apps/client/vendor/dsh] [--patches-only] [--integrity-only]
 //
 // Output:
 //   <out>/packages/<unscoped-package>/...   filtered npm tarball contents
 //   <out>/web-shell/...                     built web-frontend assets + fonts
 //   <out>/VERSIONS.json                     versions, hashes, sizes, graph
 //   <out>/packages/... patched              patches/*.patch applied in filename order
+//   <out>/INTEGRITY.json                    sha256 of every final tree file (after patches)
 //
 // The package set starts from ROOT_PACKAGES (the stock DSH UI rows the fused
 // client loads) and follows every literal require() in each package's client
@@ -18,10 +19,12 @@
 // the AW-owned @deepseek-ai/dsh-api-gateway shim are not mirrored.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { canonicalTreeSha256, INTEGRITY_FILE, INTEGRITY_ROOTS } from './check-vendor-integrity.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const DEFAULT_VERSION = '0.3.0-rc.3'
@@ -45,14 +48,19 @@ function argValue(flag) {
 }
 if (args.includes('--help') || args.includes('-h')) {
   console.log([
-    'Usage: node scripts/vendor-dsh.mjs [--version <dsh version>] [--out <dir>] [--patches-only]',
+    'Usage: node scripts/vendor-dsh.mjs [--version <dsh version>] [--out <dir>] [--patches-only] [--integrity-only]',
     '',
     'Mirrors the DSH client packages and web shell from npm into <dir>, then applies',
     `every patches/*.patch from src/apps/client/vendor/dsh/patches in filename order`,
     `with "git apply" (patch paths are relative to the repository root; the script`,
     'can be invoked from any working directory). Patch failures exit non-zero.',
+    `After patching it records the SHA-256 of every file under <out>/packages and`,
+    `<out>/web-shell in <out>/${INTEGRITY_FILE} (after patches, no timestamps).`,
     '--patches-only skips the npm mirror and only applies the patches to an',
-    'already-mirrored <dir>.',
+    'already-mirrored <dir>, then rewrites the integrity manifest.',
+    '--integrity-only skips the npm mirror and patches and only rewrites the',
+    'integrity manifest from the current tree (for example after a reviewed',
+    'patch-only update); never use it to bless an unrecorded inline edit.',
   ].join('\n'))
   process.exit(0)
 }
@@ -60,6 +68,7 @@ if (args.includes('--help') || args.includes('-h')) {
 const VERSION = argValue('--version') ?? DEFAULT_VERSION
 const OUT = resolve(ROOT, argValue('--out') ?? 'src/apps/client/vendor/dsh')
 const PATCHES_ONLY = args.includes('--patches-only')
+const INTEGRITY_ONLY = args.includes('--integrity-only')
 const PACKAGES_OUT = join(OUT, 'packages')
 const SHELL_OUT = join(OUT, 'web-shell')
 
@@ -178,6 +187,42 @@ function walk(dir) {
     else files.push(full)
   }
   return files
+}
+
+// Deterministic record of the final vendored tree (pristine mirror + patches):
+// relative path -> sha256 for every file under packages/ and web-shell/. No
+// timestamps or absolute paths, so replaying the mirror on a temp directory
+// reproduces the same INTEGRITY.json and scripts/check-vendor-integrity.mjs
+// can compare any tree against the committed record offline.
+export function writeIntegrityManifest(vendorDir = OUT) {
+  const files = {}
+  let totalBytes = 0
+  for (const root of INTEGRITY_ROOTS) {
+    const rootDir = join(vendorDir, root)
+    if (!existsSync(rootDir)) {
+      throw new Error(`[vendor-dsh] cannot record integrity: ${rootDir} does not exist`)
+    }
+    for (const file of walk(rootDir).sort()) {
+      const rel = relative(vendorDir, file).replaceAll('\\', '/')
+      const bytes = readFileSync(file)
+      files[rel] = sha256(bytes)
+      totalBytes += bytes.length
+    }
+  }
+  const sorted = Object.fromEntries(Object.entries(files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+  const manifest = {
+    version: 1,
+    algorithm: 'sha256',
+    roots: [...INTEGRITY_ROOTS],
+    fileCount: Object.keys(sorted).length,
+    totalBytes,
+    treeSha256: canonicalTreeSha256(sorted),
+    files: sorted,
+  }
+  const manifestFile = join(vendorDir, INTEGRITY_FILE)
+  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`)
+  console.log(`[vendor-dsh] wrote ${manifestFile} (${manifest.fileCount} files, tree sha256 ${manifest.treeSha256})`)
+  return manifest
 }
 
 function copyFilteredPackage(extractedRoot, targetDir) {
@@ -311,12 +356,22 @@ function applyVendorPatches(outDir) {
 }
 
 async function main() {
+  if (INTEGRITY_ONLY) {
+    for (const root of INTEGRITY_ROOTS) {
+      if (!existsSync(join(OUT, root))) {
+        throw new Error(`[vendor-dsh] --integrity-only: ${join(OUT, root)} does not exist; run a mirror first`)
+      }
+    }
+    writeIntegrityManifest(OUT)
+    return
+  }
   if (PATCHES_ONLY) {
     if (!existsSync(PACKAGES_OUT)) {
       throw new Error(`[vendor-dsh] --patches-only: ${PACKAGES_OUT} does not exist; run a mirror first`)
     }
     console.log(`[vendor-dsh] applying patches to ${OUT}`)
     applyVendorPatches(OUT)
+    writeIntegrityManifest(OUT)
     return
   }
   const work = mkdtempSync(join(tmpdir(), 'vendor-dsh-'))
@@ -475,10 +530,22 @@ async function main() {
   console.log(`[vendor-dsh] mirrored ${rows.length} packages (${(packagesBytes / 1024 / 1024).toFixed(1)} MiB) and shell ${shellEntry.file} (${(webShellBytes / 1024 / 1024).toFixed(1)} MiB)`)
   console.log(`[vendor-dsh] wrote ${join(OUT, 'VERSIONS.json')}`)
   applyVendorPatches(OUT)
+  writeIntegrityManifest(OUT)
   rmSync(work, { recursive: true, force: true })
 }
 
-main().catch((error) => {
-  console.error(error)
-  process.exit(1)
-})
+function isEntryPoint() {
+  if (process.argv[1] === undefined) return false
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]))
+  } catch {
+    return false
+  }
+}
+
+if (isEntryPoint()) {
+  main().catch((error) => {
+    console.error(error)
+    process.exit(1)
+  })
+}

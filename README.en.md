@@ -52,6 +52,11 @@ Waystation takes the opposite path:
 
 - **One account, every machine.** Pair as many Hosts as you need and see every
   session in one list, regardless of which harness produced it.
+- **Session search and audit log.** The server lists sessions with keyset
+  pagination and searches titles, working directories, native session ids and
+  harness/host metadata (never transcripts; archived sessions are excluded).
+  User actions are recorded in a user-scoped audit log; it has no retention
+  job yet.
 - **Cross-host workspaces.** Sessions are grouped by their canonical working
   directory, so the same directory reported by different harnesses stays in
   one workspace. Workspace titles name the reporting host, and list every host
@@ -97,7 +102,8 @@ Waystation takes the opposite path:
   runs in the system browser and returns through a PKCE deep link
   (`waystation://oauth/callback`).
 - **Web push.** Optional browser push notifications for subscribed devices when
-  something needs your attention.
+  something needs your attention, enabled or disabled from the account settings
+  dialog.
 - **Web, desktop, and Android clients.** The server serves the React web client
   from the same origin; Windows/macOS desktop shells bundle a Connector sidecar;
   Android is a viewer/controller with no sidecar that loads the server's web
@@ -105,9 +111,12 @@ Waystation takes the opposite path:
 - **DeepSeek Harness Web 0.3.0-rc.3 client integration.** The web client embeds
   vendored DSH Web `0.3.0-rc.3` (28 browser packages plus the single Vite shell)
   and keeps AW's own session transport, model/Harness picker, and branding
-  slots. `scripts/vendor-dsh.mjs` re-mirrors the tree and applies patches under
-  `src/apps/client/vendor/dsh/patches/`; the first-screen gzip budget is 2 MB;
-  `scripts/aw-boot-audit.mjs` checks a built client's boot entries and mounts.
+  slots. `scripts/vendor-dsh.mjs` re-mirrors the tree, applies patches under
+  `src/apps/client/vendor/dsh/patches/` and writes the `vendor/dsh/INTEGRITY.json`
+  manifest; every build verifies that manifest offline, and a production build
+  fails when the first-screen gzip total exceeds 2 MB unless
+  `--allow-budget-overrun` is passed. `scripts/aw-boot-audit.mjs` checks a built
+  client's boot entries and mounts.
 
 | Harness | Approvals | Mid-turn steer | Queue |
 | --- | --- | --- | --- |
@@ -137,6 +146,15 @@ after sign-in, loads the same server-provided web client.
 > bundles a Connector sidecar; reinstall it only when that sidecar or the native
 > shell changes. Remote external links require a current shell package that
 > includes the opener plugin and its remote capability.
+
+The web client also exposes the browser push enable/disable control in the
+account settings dialog, synchronizes the active session with `/s/<id>`, offers
+session search, makes dialogs and file/host rows keyboard operable, and stops
+reconnecting (and redirects to login when needed) on fatal auth or protocol
+errors. On desktop, changing the server stops the bundled Connector; auto-start
+requires the content WebView to be on the configured server, a stored token is
+reused only when the shell's pairing record names the same server, and
+reconnecting or re-pairing after a server change is an explicit action.
 
 ### File preview and downloads
 
@@ -174,6 +192,13 @@ deep link (`waystation://oauth/callback`); downloads use the system **save as**
 picker. Official packages point at the hosted instance by default, and the
 Connect screen (below) accepts any other server address.
 
+Android builds disable cleartext traffic by default: only `localhost` and
+`127.0.0.1` may use `http://`. The Connect screen rejects a non-loopback
+`http://` address, and a bare LAN hostname is completed to `https://`. Deployments
+that used plain LAN `http://` must move to TLS or a tunnel; for local
+development use `http://127.0.0.1:8080` (the phone/emulator itself) or an HTTPS
+tunnel.
+
 ![Web client: new session](docs/images/web-overview.png)
 
 *The desktop browser experience: Hosts and Workspaces on the left, the composer and harness picker in the center.*
@@ -184,7 +209,7 @@ Connect screen (below) accepts any other server address.
 
 ![Connect screen](docs/images/connect-desktop.png)
 
-*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL, including a LAN or TLS origin.*
+*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. A LAN origin must use HTTPS on Android; desktop can use a LAN or TLS origin.*
 
 > **Preview packaging.** Desktop installers are unsigned, and the CI Android APK
 > is signed with the repository's shared preview (debug) keystore. It is for
@@ -285,10 +310,13 @@ built client's boot entries. See [Development](docs/development.md).
   deferred `consumeOlder`, retain facets and connection counts, pending
   submission attachments, `remote.$stream`/`sessionStatus`, `toolResults`,
   session events, and Cordis 4.2 session scope; AW keeps its own model/Harness
-  picker. `node scripts/vendor-dsh.mjs` mirrors the vendored tree and applies
-  the patches under `src/apps/client/vendor/dsh/patches/`; the first-screen gzip
-  budget is 2 MB; `scripts/aw-boot-audit.mjs` checks entry activation, boot
-  errors, mounted slots, and root UI rendering.
+  picker. `aw-services.client.ts` is a small entry module; the services live in
+  focused modules under `src/apps/client/src/aw-services/`.
+  `node scripts/vendor-dsh.mjs` mirrors the vendored tree and applies the
+  patches under `src/apps/client/vendor/dsh/patches/`; builds verify
+  `vendor/dsh/INTEGRITY.json` offline, the first-screen gzip budget is 2 MB
+  (production overruns fail), and `scripts/aw-boot-audit.mjs` checks entry
+  activation, boot errors, mounted slots, and root UI rendering.
 
 See [Architecture](docs/architecture.md) for the component diagram, protocol,
 and data model; [Configuration](docs/configuration.md) for server variables and
@@ -345,10 +373,13 @@ entry points, grouped by task:
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 first. Report security issues through [SECURITY.md](SECURITY.md), not publicly.
 
-- Run `make check` before pushing: repository checks, version and protocol
-  checks, Go tests and vet, TypeScript type checks, and the 163 client tests and
-  77 client-core tests. The full `e2e/v2` suite (31 tests) needs the isolated
-  stack; `scripts/e2e-stack.sh` defaults to mock steering and 15-second slow
+- Run `make check` before pushing: repository checks, vendor integrity, the
+  first-screen budget gate, version and protocol checks, Go tests and vet, and
+  TypeScript type checks plus client unit tests. `make test-race` runs the Go
+  race suite. The full `e2e/v2` suite needs the isolated stack and runs through
+  the manual `e2e.yml` workflow on the self-hosted `waystation-e2e` runner or
+  locally; public CI also runs desktop/phone boot audits and the vendor replay
+  job. `scripts/e2e-stack.sh` defaults to mock steering and 15-second slow
   turns, and a non-default development database container can be named with
   `E2E_DB_CONTAINER`. See [Development](docs/development.md) for commands and
   the isolated stack.

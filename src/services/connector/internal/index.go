@@ -794,6 +794,221 @@ func (i *Index) DeleteOutbox(outboxID string) error {
 	return err
 }
 
+// OutboxStats returns the number of durable outbox rows and the timestamp of
+// the oldest one (0 when the outbox is empty). Used by the status file and
+// doctor to surface a stuck outbox without loading payloads.
+func (i *Index) OutboxStats() (count int, oldestCreatedAtMS int64, err error) {
+	err = i.db.QueryRow(`SELECT COUNT(*), COALESCE(MIN(created_at_ms),0) FROM outbox`).Scan(&count, &oldestCreatedAtMS)
+	return count, oldestCreatedAtMS, err
+}
+
+// RetentionPolicy bounds local SQLite growth. Durations are evaluated against
+// NowMS so tests can advance time deterministically.
+type RetentionPolicy struct {
+	NowMS                     int64
+	CommandResultTTLMS        int64
+	NoticeRevisionTTLMS       int64
+	PublishedEventTTLMS       int64
+	AttachmentTTLMS           int64
+	MissingSessionTTLMS       int64
+	PublishedEventsPerSession int
+}
+
+// DefaultRetentionPolicy returns the production retention limits anchored at
+// nowMS. Outbox rows and session selections are never pruned by Prune: they are
+// required for delivery ordering and resume correctness.
+func DefaultRetentionPolicy(nowMS int64) RetentionPolicy {
+	return RetentionPolicy{
+		NowMS:                     nowMS,
+		CommandResultTTLMS:        int64((30 * 24 * time.Hour).Milliseconds()),
+		NoticeRevisionTTLMS:       int64((7 * 24 * time.Hour).Milliseconds()),
+		PublishedEventTTLMS:       int64((30 * 24 * time.Hour).Milliseconds()),
+		AttachmentTTLMS:           int64((30 * 24 * time.Hour).Milliseconds()),
+		MissingSessionTTLMS:       int64((7 * 24 * time.Hour).Milliseconds()),
+		PublishedEventsPerSession: 5000,
+	}
+}
+
+// PruneStats reports the rows removed by one Prune pass.
+type PruneStats struct {
+	CommandResults  int64
+	NoticeRevisions int64
+	PublishedEvents int64
+	Attachments     int64
+	Sessions        int64
+	SessionItems    int64
+	FileOffsets     int64
+	EventCoverage   int64
+}
+
+// Empty reports whether the pass removed nothing.
+func (s PruneStats) Empty() bool {
+	return s.CommandResults == 0 && s.NoticeRevisions == 0 && s.PublishedEvents == 0 &&
+		s.Attachments == 0 && s.Sessions == 0 && s.SessionItems == 0 && s.FileOffsets == 0 && s.EventCoverage == 0
+}
+
+// Prune applies bounded retention to the local cache tables. It keeps durable
+// outbox rows, session selections and active session caches; old terminal
+// command results, notice revisions, published-event dedupe rows, attachment
+// provenance, and caches of long-missing sessions are removed. Dropped
+// published-event ids are safe: native files remain the source of truth and the
+// server de-duplicates any replayed event by event_id.
+func (i *Index) Prune(policy RetentionPolicy) (PruneStats, error) {
+	stats := PruneStats{}
+	if policy.NowMS <= 0 {
+		policy.NowMS = nowMS()
+	}
+	if policy.CommandResultTTLMS <= 0 {
+		policy.CommandResultTTLMS = int64((30 * 24 * time.Hour).Milliseconds())
+	}
+	if policy.NoticeRevisionTTLMS <= 0 {
+		policy.NoticeRevisionTTLMS = int64((7 * 24 * time.Hour).Milliseconds())
+	}
+	if policy.PublishedEventTTLMS <= 0 {
+		policy.PublishedEventTTLMS = int64((30 * 24 * time.Hour).Milliseconds())
+	}
+	if policy.AttachmentTTLMS <= 0 {
+		policy.AttachmentTTLMS = int64((30 * 24 * time.Hour).Milliseconds())
+	}
+	if policy.MissingSessionTTLMS <= 0 {
+		policy.MissingSessionTTLMS = int64((7 * 24 * time.Hour).Milliseconds())
+	}
+	if policy.PublishedEventsPerSession <= 0 {
+		policy.PublishedEventsPerSession = 5000
+	}
+	tx, err := i.db.Begin()
+	if err != nil {
+		return stats, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	execDelete := func(query string, args ...any) (int64, error) {
+		result, err := tx.Exec(query, args...)
+		if err != nil {
+			return 0, err
+		}
+		return result.RowsAffected()
+	}
+	if stats.CommandResults, err = execDelete(`DELETE FROM command_results WHERE state<>'running' AND updated_at_ms < ?`,
+		policy.NowMS-policy.CommandResultTTLMS); err != nil {
+		return PruneStats{}, err
+	}
+	if stats.NoticeRevisions, err = execDelete(`DELETE FROM notice_revisions WHERE updated_at_ms < ?`,
+		policy.NowMS-policy.NoticeRevisionTTLMS); err != nil {
+		return PruneStats{}, err
+	}
+	if stats.Attachments, err = execDelete(`DELETE FROM attachment_provenance WHERE updated_at_ms < ?`,
+		policy.NowMS-policy.AttachmentTTLMS); err != nil {
+		return PruneStats{}, err
+	}
+	// Drop caches for sessions that have been missing longer than the grace
+	// window. Native files stay authoritative; if such a session reappears it
+	// is rebuilt by the next scan.
+	rows, err := tx.Query(`SELECT session_id FROM sessions WHERE source_state='missing' AND updated_at_ms < ?`,
+		policy.NowMS-policy.MissingSessionTTLMS)
+	if err != nil {
+		return PruneStats{}, err
+	}
+	var staleSessions []string
+	for rows.Next() {
+		var sessionID string
+		if err := rows.Scan(&sessionID); err != nil {
+			rows.Close()
+			return PruneStats{}, err
+		}
+		staleSessions = append(staleSessions, sessionID)
+	}
+	if err := rows.Close(); err != nil {
+		return PruneStats{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return PruneStats{}, err
+	}
+	for _, sessionID := range staleSessions {
+		for _, statement := range []struct {
+			query string
+			count *int64
+		}{
+			{`DELETE FROM session_items WHERE session_id=?`, &stats.SessionItems},
+			{`DELETE FROM file_offsets WHERE session_id=?`, &stats.FileOffsets},
+			{`DELETE FROM event_coverage WHERE session_id=?`, &stats.EventCoverage},
+			{`DELETE FROM published_events WHERE session_id=?`, &stats.PublishedEvents},
+		} {
+			removed, err := execDelete(statement.query, sessionID)
+			if err != nil {
+				return PruneStats{}, err
+			}
+			*statement.count += removed
+		}
+		removed, err := execDelete(`DELETE FROM sessions WHERE session_id=?`, sessionID)
+		if err != nil {
+			return PruneStats{}, err
+		}
+		stats.Sessions += removed
+	}
+	// TTL for published-event dedupe rows across all sessions.
+	removed, err := execDelete(`DELETE FROM published_events WHERE created_at_ms < ?`,
+		policy.NowMS-policy.PublishedEventTTLMS)
+	if err != nil {
+		return PruneStats{}, err
+	}
+	stats.PublishedEvents += removed
+	// Hard per-session cap keeps a large running session bounded even inside
+	// the TTL. Keep the newest rows by creation time and native ordinal.
+	countRows, err := tx.Query(`SELECT session_id, COUNT(*) FROM published_events GROUP BY session_id HAVING COUNT(*) > ?`,
+		policy.PublishedEventsPerSession)
+	if err != nil {
+		return PruneStats{}, err
+	}
+	type sessionCount struct {
+		id    string
+		count int
+	}
+	var overCap []sessionCount
+	for countRows.Next() {
+		var item sessionCount
+		if err := countRows.Scan(&item.id, &item.count); err != nil {
+			countRows.Close()
+			return PruneStats{}, err
+		}
+		overCap = append(overCap, item)
+	}
+	if err := countRows.Close(); err != nil {
+		return PruneStats{}, err
+	}
+	if err := countRows.Err(); err != nil {
+		return PruneStats{}, err
+	}
+	for _, item := range overCap {
+		removed, err := execDelete(`DELETE FROM published_events WHERE session_id=? AND rowid NOT IN (
+			SELECT rowid FROM published_events WHERE session_id=? ORDER BY created_at_ms DESC, source_ordinal DESC LIMIT ?)`,
+			item.id, item.id, policy.PublishedEventsPerSession)
+		if err != nil {
+			return PruneStats{}, err
+		}
+		stats.PublishedEvents += removed
+	}
+	if err := tx.Commit(); err != nil {
+		return PruneStats{}, err
+	}
+	return stats, nil
+}
+
+// OutboxSession returns the session id stored with one durable outbox record.
+func (i *Index) OutboxSession(outboxID string) (string, bool, error) {
+	if outboxID == "" {
+		return "", false, nil
+	}
+	var sessionID string
+	err := i.db.QueryRow(`SELECT session_id FROM outbox WHERE id=?`, outboxID).Scan(&sessionID)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return sessionID, true, nil
+}
+
 func fileMTime(path string) (size, mtimeNS int64, err error) {
 	info, err := os.Stat(path)
 	if err != nil {

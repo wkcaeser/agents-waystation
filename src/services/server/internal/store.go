@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +25,9 @@ var (
 	ErrRateLimited     = errors.New("rate limited")
 	ErrAlreadyVerified = errors.New("already verified")
 	ErrInvalidState    = errors.New("invalid state")
+	// ErrInvalidCursor is returned when a list endpoint's opaque pagination
+	// cursor cannot be decoded or is missing its sort boundary.
+	ErrInvalidCursor = errors.New("invalid cursor")
 	// ErrRegistrationCodeInvalid is returned when an invite code is unknown,
 	// expired or already consumed.
 	ErrRegistrationCodeInvalid = errors.New("registration code is invalid")
@@ -39,6 +43,10 @@ type Store struct {
 	// seqBase is the first seq of a session log. The server sets it to
 	// sessionSeqBase; tests keep 0 so legacy assertions stay 1-based.
 	seqBase int64
+	// sessionLocks orders session-log writes and their broadcasts per session.
+	// It is a keyed, reference-counted registry (not a fixed stripe table) so
+	// unrelated sessions never contend and idle entries are reclaimed.
+	sessionLocks sessionWriteLockRegistry
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
@@ -554,13 +562,21 @@ func (s *Store) CreateEmailVerification(ctx context.Context, userID string, ttl,
 // VerifyEmail consumes a one-time link and marks the account verified in one
 // transaction. All other outstanding verification links for the user are
 // consumed at the same time.
+// VerifyEmail consumes an email verification token.
 func (s *Store) VerifyEmail(ctx context.Context, rawToken string) error {
+	_, err := s.VerifyEmailUser(ctx, rawToken)
+	return err
+}
+
+// VerifyEmailUser consumes an email verification token and returns the
+// verified user's id so callers can audit the event.
+func (s *Store) VerifyEmailUser(ctx context.Context, rawToken string) (string, error) {
 	if strings.TrimSpace(rawToken) == "" {
-		return ErrUnauthorized
+		return "", ErrUnauthorized
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback(ctx)
 
@@ -569,18 +585,18 @@ func (s *Store) VerifyEmail(ctx context.Context, rawToken string) error {
 	var userID string
 	err = tx.QueryRow(ctx, `SELECT user_id FROM email_verifications WHERE token_hash=$1`, HashToken(rawToken)).Scan(&userID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrUnauthorized
+		return "", ErrUnauthorized
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	var lockedUserID string
 	err = tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 AND status='active' FOR UPDATE`, userID).Scan(&lockedUserID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrUnauthorized
+		return "", ErrUnauthorized
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	var expired bool
@@ -589,29 +605,29 @@ func (s *Store) VerifyEmail(ctx context.Context, rawToken string) error {
 		FROM email_verifications WHERE token_hash=$1 FOR UPDATE`, HashToken(rawToken)).
 		Scan(&expired, &consumedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrUnauthorized
+		return "", ErrUnauthorized
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if consumedAt != nil || expired {
-		return ErrUnauthorized
+		return "", ErrUnauthorized
 	}
 
 	if _, err := markEmailVerifiedTx(ctx, tx, lockedUserID); err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return ErrUnauthorized
+			return "", ErrUnauthorized
 		}
-		return err
+		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE email_verifications SET consumed_at=now()
 		WHERE user_id=$1 AND consumed_at IS NULL`, userID); err != nil {
-		return err
+		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return "", err
 	}
-	return nil
+	return lockedUserID, nil
 }
 
 func (s *Store) DiscardEmailVerification(ctx context.Context, rawToken string) error {
@@ -793,6 +809,21 @@ func (s *Store) RevokeRefreshFamily(ctx context.Context, rawToken string) error 
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// RefreshTokenOwner resolves the account that owns a refresh token, including
+// already revoked or expired rows. It exists only for best-effort audit
+// attribution (for example a logout whose access token has already expired).
+func (s *Store) RefreshTokenOwner(ctx context.Context, rawToken string) (string, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return "", ErrNotFound
+	}
+	var userID string
+	err := s.pool.QueryRow(ctx, `SELECT user_id FROM auth_refresh_tokens WHERE token_hash=$1`, HashToken(rawToken)).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return userID, err
 }
 
 func lockRefreshFamily(ctx context.Context, tx pgx.Tx, familyID string) error {
@@ -1134,34 +1165,98 @@ func (s *Store) ListHosts(ctx context.Context, userID string) ([]HostView, error
 	return hosts, nil
 }
 
-func (s *Store) ListSessions(ctx context.Context, userID, hostID string, limit int) ([]SessionView, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 100
+// ListSessions returns one page of the user's active sessions plus the opaque
+// cursor for the next page (empty when this is the last page).
+//
+// query is a case-insensitive substring match over session metadata only
+// (title, cwd, native session id, harness kind/display name and host
+// name/hostname); transcript content is deliberately never searched. hostID
+// narrows to one host. Archived sessions and disabled harnesses are excluded
+// exactly like the historical list. Ordering is
+// native_updated_at DESC NULLS LAST, updated_at DESC, id DESC; the id
+// tiebreaker makes the keyset cursor deterministic for equal timestamps.
+func (s *Store) ListSessions(ctx context.Context, userID, hostID, query string, limit int, cursor string) ([]SessionView, string, error) {
+	limit = clampListLimit(limit, defaultSessionListLimit, maxSessionListLimit)
+	var cursorValue *sessionCursor
+	if strings.TrimSpace(cursor) != "" {
+		decoded, err := decodeSessionCursor(cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		cursorValue = &decoded
 	}
-	rows, err := s.pool.Query(ctx, `SELECT s.id,s.host_id,s.harness_id,h.kind,s.native_session_id,s.title,s.cwd,COALESCE(s.latest_native_msg_id,''),s.latest_seq,s.last_read_seq,s.native_updated_at,s.archived_at,s.source_state,COALESCE(s.model,''),COALESCE(s.reasoning_effort,''),COALESCE(s.permission_mode,''),
-			EXISTS(SELECT 1 FROM session_events e WHERE e.session_id=s.id AND e.seq>s.last_read_seq AND e.type NOT IN ('queue_state','session_meta','runtime_state'))
-		FROM agent_sessions s JOIN harnesses h ON h.id=s.harness_id
-		WHERE s.user_id=$1 AND ($2='' OR s.host_id=$2) AND s.archived_at IS NULL AND h.enabled=true
-		ORDER BY s.native_updated_at DESC NULLS LAST, s.updated_at DESC LIMIT $3`, userID, hostID, limit)
+	var where strings.Builder
+	args := []any{userID}
+	where.WriteString("s.user_id=$1")
+	if hostID != "" {
+		args = append(args, hostID)
+		fmt.Fprintf(&where, " AND s.host_id=$%d", len(args))
+	}
+	where.WriteString(" AND s.archived_at IS NULL AND h.enabled=true")
+	if search := strings.TrimSpace(query); search != "" {
+		args = append(args, "%"+escapeLikePattern(search)+"%")
+		placeholder := fmt.Sprintf("$%d", len(args))
+		fmt.Fprintf(&where, ` AND (s.title ILIKE %s ESCAPE E'\\' OR s.cwd ILIKE %s ESCAPE E'\\' OR s.native_session_id ILIKE %s ESCAPE E'\\' OR h.kind ILIKE %s ESCAPE E'\\' OR h.display_name ILIKE %s ESCAPE E'\\' OR d.name ILIKE %s ESCAPE E'\\' OR d.hostname ILIKE %s ESCAPE E'\\')`,
+			placeholder, placeholder, placeholder, placeholder, placeholder, placeholder, placeholder)
+	}
+	if cursorValue != nil {
+		args = append(args, time.UnixMicro(cursorValue.UpdatedAtMicros).UTC(), cursorValue.ID)
+		updatedArg := fmt.Sprintf("$%d", len(args)-1)
+		idArg := fmt.Sprintf("$%d", len(args))
+		if cursorValue.NativeUpdatedAtMicros != nil {
+			args = append(args, time.UnixMicro(*cursorValue.NativeUpdatedAtMicros).UTC())
+			nativeArg := fmt.Sprintf("$%d", len(args))
+			// Rows with no native timestamp sort after every non-NULL row, so
+			// they remain eligible after any non-NULL boundary.
+			fmt.Fprintf(&where, ` AND (s.native_updated_at IS NULL OR s.native_updated_at < %s OR (s.native_updated_at = %s AND (s.updated_at < %s OR (s.updated_at = %s AND s.id < %s))))`,
+				nativeArg, nativeArg, updatedArg, updatedArg, idArg)
+		} else {
+			fmt.Fprintf(&where, ` AND s.native_updated_at IS NULL AND (s.updated_at < %s OR (s.updated_at = %s AND s.id < %s))`,
+				updatedArg, updatedArg, idArg)
+		}
+	}
+	args = append(args, limit+1)
+	querySQL := `SELECT s.id,s.host_id,s.harness_id,h.kind,s.native_session_id,s.title,s.cwd,COALESCE(s.latest_native_msg_id,''),s.latest_seq,s.last_read_seq,s.native_updated_at,s.archived_at,s.source_state,COALESCE(s.model,''),COALESCE(s.reasoning_effort,''),COALESCE(s.permission_mode,''),
+			EXISTS(SELECT 1 FROM session_events e WHERE e.session_id=s.id AND e.seq>s.last_read_seq AND e.type NOT IN ('queue_state','session_meta','runtime_state')),
+			s.updated_at
+		FROM agent_sessions s JOIN harnesses h ON h.id=s.harness_id JOIN devices d ON d.id=s.host_id
+		WHERE ` + where.String() + `
+		ORDER BY s.native_updated_at DESC NULLS LAST, s.updated_at DESC, s.id DESC LIMIT $` + strconv.Itoa(len(args))
+	rows, err := s.pool.Query(ctx, querySQL, args...)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
 	out := []SessionView{}
+	var boundaryNative *time.Time
+	var boundaryUpdated time.Time
+	var boundaryID string
 	for rows.Next() {
 		var v SessionView
-		var updated *time.Time
+		var nativeUpdated *time.Time
 		var archived *time.Time
-		if err := rows.Scan(&v.ID, &v.HostID, &v.HarnessID, &v.HarnessKind, &v.NativeSessionID, &v.Title, &v.Cwd, &v.LatestNativeMsgID, &v.LatestSeq, &v.LastReadSeq, &updated, &archived, &v.SourceState, &v.Model, &v.ReasoningEffort, &v.PermissionMode, &v.Unread); err != nil {
-			return nil, err
+		var updatedAt time.Time
+		if err := rows.Scan(&v.ID, &v.HostID, &v.HarnessID, &v.HarnessKind, &v.NativeSessionID, &v.Title, &v.Cwd, &v.LatestNativeMsgID, &v.LatestSeq, &v.LastReadSeq, &nativeUpdated, &archived, &v.SourceState, &v.Model, &v.ReasoningEffort, &v.PermissionMode, &v.Unread, &updatedAt); err != nil {
+			return nil, "", err
 		}
-		if updated != nil {
-			v.UpdatedAt = updated.UTC().Format(time.RFC3339)
+		if nativeUpdated != nil {
+			v.UpdatedAt = nativeUpdated.UTC().Format(time.RFC3339)
 		}
 		v.Archived = archived != nil
+		if len(out) < limit {
+			boundaryNative, boundaryUpdated, boundaryID = nativeUpdated, updatedAt, v.ID
+		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	nextCursor := ""
+	if len(out) > limit {
+		out = out[:limit]
+		nextCursor = encodeSessionCursor(boundaryNative, boundaryUpdated, boundaryID)
+	}
+	return out, nextCursor, nil
 }
 
 // sessionUnread is the single unread rule shared by the list projection and
@@ -1176,10 +1271,15 @@ func (s *Store) GetSession(ctx context.Context, userID, sessionID string) (Sessi
 	} else {
 		sessionID = resolved
 	}
+	return s.getSessionQ(ctx, s.pool, userID, sessionID)
+}
+
+// getSessionQ reads one session row through an existing pool or transaction.
+func (s *Store) getSessionQ(ctx context.Context, q queryer, userID, sessionID string) (Session, error) {
 	var v Session
 	var updated *time.Time
 	var archived *time.Time
-	err := s.pool.QueryRow(ctx, `SELECT s.id,s.user_id,s.host_id,s.harness_id,h.kind,s.native_session_id,s.origin,s.title,s.cwd,s.native_updated_at,COALESCE(s.latest_native_msg_id,''),s.latest_seq,s.last_read_seq,s.archived_at,s.source_state,COALESCE(s.source_error,''),COALESCE(s.model,''),COALESCE(s.reasoning_effort,''),COALESCE(s.permission_mode,'')
+	err := q.QueryRow(ctx, `SELECT s.id,s.user_id,s.host_id,s.harness_id,h.kind,s.native_session_id,s.origin,s.title,s.cwd,s.native_updated_at,COALESCE(s.latest_native_msg_id,''),s.latest_seq,s.last_read_seq,s.archived_at,s.source_state,COALESCE(s.source_error,''),COALESCE(s.model,''),COALESCE(s.reasoning_effort,''),COALESCE(s.permission_mode,'')
 		FROM agent_sessions s JOIN harnesses h ON h.id=s.harness_id WHERE s.id=$1 AND s.user_id=$2`, sessionID, userID).
 		Scan(&v.ID, &v.UserID, &v.HostID, &v.HarnessID, &v.HarnessKind, &v.NativeSessionID, &v.Origin, &v.Title, &v.Cwd, &updated, &v.LatestNativeMsgID, &v.LatestSeq, &v.LastReadSeq, &archived, &v.SourceState, &v.SourceError, &v.Model, &v.ReasoningEffort, &v.PermissionMode)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1459,10 +1559,12 @@ func (s *Store) PendingCommands(ctx context.Context, hostID string, limit int) (
 	return out, rows.Err()
 }
 
-// ApplyCommandResult persists one connector-reported state transition. Terminal
-// states are immutable so a late or conflicting result cannot rewrite the
-// command the user already observed.
-func (s *Store) ApplyCommandResult(ctx context.Context, commandID, state string, resultJSON, errorJSON []byte) (Command, error) {
+// ApplyCommandResult persists one connector-reported state transition. The
+// update is scoped to the authenticated connector's host and user so one host
+// can never apply a result for (or learn the state of) another host's command.
+// Terminal states are immutable so a late or conflicting result cannot rewrite
+// the command the user already observed.
+func (s *Store) ApplyCommandResult(ctx context.Context, hostID, userID, commandID, state string, resultJSON, errorJSON []byte) (Command, error) {
 	if !validConnectorCommandState(state) {
 		return Command{}, fmt.Errorf("%w: command state %q", ErrInvalidState, state)
 	}
@@ -1472,7 +1574,8 @@ func (s *Store) ApplyCommandResult(ctx context.Context, commandID, state string,
 	}
 	defer tx.Rollback(ctx)
 
-	cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandSelectColumns+` FROM commands WHERE id=$1 FOR UPDATE`, commandID))
+	cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandSelectColumns+` FROM commands
+		WHERE id=$1 AND host_id=$2 AND user_id=$3 FOR UPDATE`, commandID, hostID, userID))
 	if err != nil {
 		return Command{}, err
 	}
@@ -1491,9 +1594,9 @@ func (s *Store) ApplyCommandResult(ctx context.Context, commandID, state string,
 	}
 	updated, err := scanCommand(tx.QueryRow(ctx, `UPDATE commands
 		SET state=$2,result=NULLIF($3,'')::jsonb,last_error=NULLIF($4,'')::jsonb,updated_at=now()
-		WHERE id=$1
+		WHERE id=$1 AND host_id=$5 AND user_id=$6
 		RETURNING `+commandSelectColumns,
-		commandID, state, string(resultJSON), string(errorJSON)))
+		commandID, state, string(resultJSON), string(errorJSON), hostID, userID))
 	if err != nil {
 		return Command{}, err
 	}

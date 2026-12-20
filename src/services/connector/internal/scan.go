@@ -200,10 +200,18 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 	}
 	seen := map[string]struct{}{}
 	observedByPath := map[string]string{}
+	walkIncomplete := false
 	roots := []string{filepath.Join(root, "sessions"), filepath.Join(root, "archived_sessions")}
 	for _, sessionRoot := range roots {
 		walkErr := filepath.WalkDir(sessionRoot, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil || entry == nil {
+			if walkErr != nil {
+				if !errors.Is(walkErr, fs.ErrNotExist) {
+					walkIncomplete = true
+					slog.Warn("Codex session directory walk failed; keeping previous session states", "path", path, "error", walkErr)
+				}
+				return nil
+			}
+			if entry == nil {
 				return nil
 			}
 			if err := ctx.Err(); err != nil {
@@ -222,6 +230,10 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 			}
 			session, changed, err := s.scanFile(ctx, root, path)
 			if err != nil || session == nil {
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					walkIncomplete = true
+					slog.Warn("Codex session file could not be read; keeping previous session states", "path", path, "error", err)
+				}
 				return nil
 			}
 			delete(observedByPath, path)
@@ -244,21 +256,23 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 	for _, id := range observedByPath {
 		observed[id] = struct{}{}
 	}
-	for id, session := range s.byID {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		if _, ok := observed[id]; ok {
-			continue
-		}
-		if session.SourceState != "missing" {
-			// Publish a copy so an in-flight metadata or timeline send that
-			// still references the previous ScanResult never observes mutation.
-			missing := *session
-			missing.SourceState = "missing"
-			s.byID[id] = &missing
-			if s.index != nil {
-				_ = s.index.MarkSessionMissing(id)
+	if !walkIncomplete {
+		for id, session := range s.byID {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			if _, ok := observed[id]; ok {
+				continue
+			}
+			if session.SourceState != "missing" {
+				// Publish a copy so an in-flight metadata or timeline send that
+				// still references the previous ScanResult never observes mutation.
+				missing := *session
+				missing.SourceState = "missing"
+				s.byID[id] = &missing
+				if s.index != nil {
+					_ = s.index.MarkSessionMissing(id)
+				}
 			}
 		}
 	}

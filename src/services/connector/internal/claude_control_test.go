@@ -77,14 +77,14 @@ exit 0
 // attachment probe test below. It reads the stream-json line the probe wrote
 // and forwards it to the loopback endpoint as the real CLI would.
 func TestClaudeProbeFakeCLIHelper(t *testing.T) {
-	if os.Getenv("WAYSTATION_CLAUDE_PROBE_HELPER") != "1" {
+	if os.Getenv("AW_CLAUDE_PROBE_HELPER") != "1" {
 		t.Skip("helper process only")
 	}
 	body, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(2)
 	}
-	if os.Getenv("WAYSTATION_CLAUDE_PROBE_MODE") != "image" {
+	if os.Getenv("AW_CLAUDE_PROBE_MODE") != "image" {
 		body = []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"no image"}]}]}`)
 	} else {
 		// The CLI turns a stream-json user turn into an Anthropic messages
@@ -125,15 +125,15 @@ func TestProbeClaudeImageInputDetectsForwardedImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	binDir := writeFakeClaude(t, `#!/bin/sh
-exec "$WAYSTATION_CLAUDE_PROBE_HELPER_BIN" -test.run '^TestClaudeProbeFakeCLIHelper$' -- "$@"
+exec "$AW_CLAUDE_PROBE_HELPER_BIN" -test.run '^TestClaudeProbeFakeCLIHelper$' -- "$@"
 `)
-	t.Setenv("WAYSTATION_CLAUDE_PROBE_HELPER", "1")
-	t.Setenv("WAYSTATION_CLAUDE_PROBE_HELPER_BIN", binary)
-	t.Setenv("WAYSTATION_CLAUDE_PROBE_MODE", "image")
+	t.Setenv("AW_CLAUDE_PROBE_HELPER", "1")
+	t.Setenv("AW_CLAUDE_PROBE_HELPER_BIN", binary)
+	t.Setenv("AW_CLAUDE_PROBE_MODE", "image")
 	if !probeClaudeImageInput(context.Background(), filepath.Join(binDir, "claude")) {
 		t.Fatal("probe did not detect a forwarded image")
 	}
-	t.Setenv("WAYSTATION_CLAUDE_PROBE_MODE", "text")
+	t.Setenv("AW_CLAUDE_PROBE_MODE", "text")
 	if probeClaudeImageInput(context.Background(), filepath.Join(binDir, "claude")) {
 		t.Fatal("probe accepted a request without an image")
 	}

@@ -102,6 +102,8 @@ func (s *Store) EventGCCandidates(ctx context.Context, cutoff time.Time, limit i
 // catalog row and the read cursors. latest_seq is never rolled back: the next
 // materialization continues above it so clients keep a monotonic log.
 func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff time.Time) (bool, error) {
+	unlock := s.LockSessionWrite(sessionID)
+	defer unlock()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -241,6 +243,8 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 // re-materialize the newest complete turns plus the open turn from the native
 // session. latest_seq is never rolled back; new events continue above it.
 func (s *Store) ResetSessionWindow(ctx context.Context, sessionID string) error {
+	unlock := s.LockSessionWrite(sessionID)
+	defer unlock()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err

@@ -79,7 +79,7 @@
 
     <section id="connectorPane" class="pane">
       <h2>本机 Connector</h2>
-      <p class="hint pane-hint">登录后自动运行，最小化到托盘也会继续采集；退出 App 后停止。首次使用会自动向当前账号申请配对。</p>
+      <p class="hint pane-hint">登录后自动运行，最小化到托盘也会继续采集；退出 App 后停止。首次使用会自动向当前账号申请配对。配对会记录所属服务器：更换服务器后不会复用旧配对，需要点「重连」重新配对。</p>
       <div class="conn-status" id="connStatus" role="status" aria-live="polite">状态：未登录</div>
       <div class="harness-line" id="connHarnesses" role="status" aria-live="polite"></div>
       <div class="pane-actions">
@@ -202,6 +202,15 @@
       // message stays available as a tooltip for debugging.
       function friendlyConnectorError(raw, paired) {
         var text = raw || '';
+        if (/another server|re-pair required|pairing belongs/i.test(text)) {
+          return '服务器已更改，本机 Connector 的旧配对不属于当前服务器；请点「重连」重新配对';
+        }
+        if (/not logged in|not on the configured server|not the configured server/i.test(text)) {
+          return '当前窗口还没有登录已配置的服务器，请先登录后再点「重连」';
+        }
+        if (/invalid server url/i.test(text)) {
+          return '服务器地址无效，请重新选择服务器';
+        }
         if (!paired || /not paired/i.test(text)) {
           return '还没有完成配对：点「重连」会自动向当前账号申请配对';
         }
@@ -220,9 +229,11 @@
         return '连接异常，请点「重连」重试';
       }
 
-      function renderConnector(info) {
+      function renderConnector(info, trust) {
         phase = (info && info.status) || 'stopped';
-        var paired = !!(info && info.paired);
+        var paired = !!(trust && trust.paired);
+        var needsRepair = !!(trust && trust.needsRepair);
+        var hasConfigured = !!(trust && trust.configuredServer);
         connStatus.removeAttribute('title');
         if (phase === 'running') {
           connStatus.textContent = '状态：运行中' + (info.pid ? '（PID ' + info.pid + '）' : '');
@@ -238,6 +249,18 @@
           if (raw) connStatus.title = raw;
           harnessLoaded = false;
           connHarnesses.textContent = '';
+        } else if (needsRepair) {
+          connStatus.textContent = '状态：服务器已更改，需要重新配对（点「重连」）';
+          connStatus.className = 'conn-status err';
+          connStatus.title = '旧配对服务器：' + ((trust && trust.pairedServer) || '未知') +
+            '；当前服务器：' + ((trust && trust.configuredServer) || '未配置');
+          harnessLoaded = false;
+          connHarnesses.textContent = '';
+        } else if (!hasConfigured) {
+          connStatus.textContent = '状态：未登录';
+          connStatus.className = 'conn-status';
+          harnessLoaded = false;
+          connHarnesses.textContent = '';
         } else {
           connStatus.textContent = paired ? '状态：未运行（登录后自动启动）' : '状态：未运行（登录后会自动配对并启动）';
           connStatus.className = 'conn-status';
@@ -249,11 +272,9 @@
 
       function pollConnector() {
         if (!supported) return;
-        Promise.all([invoke('connector_status'), invoke('connector_paired')])
+        Promise.all([invoke('connector_status'), invoke('connector_pairing')])
           .then(function (results) {
-            var info = results[0] || {};
-            info.paired = !!results[1];
-            renderConnector(info);
+            renderConnector(results[0] || {}, results[1] || {});
           })
           .catch(function () {});
       }

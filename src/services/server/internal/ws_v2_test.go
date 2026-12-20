@@ -107,10 +107,9 @@ func TestV2SubscribeSnapshotThenLiveEvents(t *testing.T) {
 	// A live append after subscribe is delivered as an EventsFrame with the next
 	// seq, strictly after the snapshot.
 	next := ev2RuntimeState("ev-live", "turn-1", stateIdle, 1_700_000_001_000)
-	lock := store.SessionWriteMu(sessionID)
-	lock.Lock()
+	unlock := store.LockSessionWrite(sessionID)
 	live, err := store.IngestEvents(ctx, hostID, sessionID, []*waystationv2.ConversationEvent{next}, "", false)
-	lock.Unlock()
+	unlock()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -631,8 +631,8 @@ export class FakeTransport implements V2Transport {
     for (const frame of frames) this.deliver(frame);
   }
 
-  emitState(state: V2ConnectionState): void {
-    for (const handler of [...this.stateHandlers]) handler(state);
+  emitState(state: V2ConnectionState, detail?: string): void {
+    for (const handler of [...this.stateHandlers]) handler(state, detail);
   }
 }
 

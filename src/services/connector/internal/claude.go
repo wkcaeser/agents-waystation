@@ -729,6 +729,7 @@ func (r *Runtime) scanClaudeAdapter(ctx context.Context) (ScanResult, error) {
 	r.mu.Lock()
 	r.claudeControl = harnessHasCapability(result.Harness, "create") && harnessHasCapability(result.Harness, "send")
 	r.claudeSupportsApproval = probe.SupportsApproval
+	r.claudeSupportsAttachments = probe.SupportsAttachments
 	r.claudeProbeObserved = true
 	r.claudeSupportsSessionID = probe.SupportsSessionID
 	r.mu.Unlock()

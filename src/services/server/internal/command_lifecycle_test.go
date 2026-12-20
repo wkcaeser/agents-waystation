@@ -179,7 +179,7 @@ func TestDuplicateTerminalCommandReturnsStoredResultWithoutCreatingAnotherComman
 		t.Fatalf("command rows = %d, want 1", count)
 	}
 
-	late, err := store.ApplyCommandResult(ctx, "cmd-terminal", commandFailed, nil, commandErrorJSON("command_failed", "late failure"))
+	late, err := store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, "cmd-terminal", commandFailed, nil, commandErrorJSON("command_failed", "late failure"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestExpiredQueuedCommandIsNotDispatchedAndCannotBeOverwritten(t *testing.T)
 	if len(pending) != 0 {
 		t.Fatalf("expired command remained pending: %+v", pending)
 	}
-	late, err := store.ApplyCommandResult(ctx, "cmd-expired", commandSucceeded, []byte(`{"ok":true}`), nil)
+	late, err := store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, "cmd-expired", commandSucceeded, []byte(`{"ok":true}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,11 +328,11 @@ func TestResultUnknownQueryRedispatchesSameCommandAndAcceptsLateTerminalResult(t
 	if _, err := store.MarkCommandDispatched(ctx, "cmd-unknown"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ApplyCommandResult(ctx, "cmd-unknown", commandRunning, nil, nil); err != nil {
+	if _, err := store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, "cmd-unknown", commandRunning, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	unknownError := commandErrorJSON("result_unknown", "connector restarted during execution")
-	if _, err := store.ApplyCommandResult(ctx, "cmd-unknown", commandResultUnknown, nil, unknownError); err != nil {
+	if _, err := store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, "cmd-unknown", commandResultUnknown, nil, unknownError); err != nil {
 		t.Fatal(err)
 	}
 
@@ -536,7 +536,7 @@ func TestServerRestartRecoversCommandsAndRedispatchV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	running, err = store.ApplyCommandResult(ctx, running.ID, commandRunning, nil, nil)
+	running, err = store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, running.ID, commandRunning, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestServerRestartRecoversCommandsAndRedispatchV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unknown, err = store.ApplyCommandResult(ctx, unknown.ID, commandResultUnknown, nil, commandErrorJSON("result_unknown", "test"))
+	unknown, err = store.ApplyCommandResult(ctx, fixture.host.ID, fixture.user.ID, unknown.ID, commandResultUnknown, nil, commandErrorJSON("result_unknown", "test"))
 	if err != nil {
 		t.Fatal(err)
 	}

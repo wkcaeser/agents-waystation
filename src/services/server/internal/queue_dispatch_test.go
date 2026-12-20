@@ -302,7 +302,7 @@ func TestPendingCommandsQueriesRunningCommandsOnReconnect(t *testing.T) {
 	if _, err := f.store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.ApplyCommandResult(ctx, command.ID, commandRunning, nil, nil); err != nil {
+	if _, err := f.store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandRunning, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	commands, err := f.store.PendingCommands(ctx, f.host.ID, 50)

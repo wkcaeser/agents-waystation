@@ -1246,7 +1246,7 @@ func (a *ACPAdapter) Close() error {
 }
 
 func acpEnvironment(overrides map[string]string) []string {
-	env := os.Environ()
+	env := childProcessEnv()
 	if len(overrides) == 0 {
 		return env
 	}
@@ -1269,5 +1269,8 @@ func acpEnvironment(overrides map[string]string) []string {
 	for _, key := range keys {
 		out = append(out, key+"="+overrides[key])
 	}
-	return out
+	// ACP agent env config is operator input, but WAYSTATION_* variables are
+	// the connector's own control plane (token/pair code/secrets) and must
+	// never reach any child process, even through an explicit env override.
+	return filterControlPlaneEnv(out)
 }

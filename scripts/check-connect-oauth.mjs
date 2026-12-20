@@ -126,8 +126,8 @@ async function startScenario(options) {
     });
   };
   const env = createSandbox({
-    userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UP1A; wv) AppleWebKit/537.36",
-    search: options.search || "?pick=1",
+    userAgent: options.userAgent || "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UP1A; wv) AppleWebKit/537.36",
+    search: options.search ?? "?pick=1",
     storage: options.storage || {},
     invoke: (command) => Promise.resolve(command === "open_external" ? null : null),
     fetchImpl,
@@ -172,6 +172,9 @@ async function main() {
     check("session navigates to the boot ticket", env.location.navigations.some((value) => value === SERVER + "/auth/app/boot?ticket=abc"), JSON.stringify(env.location.navigations));
     check("pending PKCE is cleared after use", env.store.getItem("waystation.oauthPkce") === null);
     check("server is remembered", env.store.getItem("waystation.serverUrl") === SERVER, env.store.getItem("waystation.serverUrl"));
+    check("callback saves the server on the host before navigating",
+      env.invokes.some((call) => call.command === "remember_server" && call.args.serverUrl === SERVER),
+      JSON.stringify(env.invokes));
   }
 
   // --- mismatched state is rejected without a network call ---
@@ -231,6 +234,85 @@ async function main() {
     check("cold start removes the stored callback", env.store.getItem("waystation.oauthCallback") === null);
     check("cold start clears the PKCE", env.store.getItem("waystation.oauthPkce") === null);
     void call;
+  }
+
+  // --- plain http is allowed only for loopback servers ---
+  {
+    const env = await startScenario({});
+    env.elements.get("server").value = "http://192.168.1.20:8080";
+    env.elements.get("saveServer").dispatch("click");
+    const message = env.elements.get("message").textContent;
+    check("plain http to a LAN server is rejected", message.includes("https://"), message);
+    check("rejected http server is not stored", env.store.getItem("waystation.serverUrl") === null,
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+  {
+    const env = await startScenario({});
+    env.elements.get("server").value = "http://127.0.0.1:8080";
+    env.elements.get("saveServer").dispatch("click");
+    check("loopback 127.0.0.1 http is allowed",
+      env.store.getItem("waystation.serverUrl") === "http://127.0.0.1:8080",
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+  {
+    const env = await startScenario({});
+    env.elements.get("server").value = "http://localhost:9000";
+    env.elements.get("saveServer").dispatch("click");
+    check("localhost http is allowed",
+      env.store.getItem("waystation.serverUrl") === "http://localhost:9000",
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+  {
+    const env = await startScenario({});
+    env.elements.get("server").value = "http://[::1]:8080";
+    env.elements.get("saveServer").dispatch("click");
+    check("IPv6 loopback http is rejected to match the Android policy",
+      env.store.getItem("waystation.serverUrl") === null,
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+  {
+    const env = await startScenario({});
+    env.elements.get("server").value = "192.168.1.20:8080";
+    env.elements.get("saveServer").dispatch("click");
+    check("bare LAN host defaults to https",
+      env.store.getItem("waystation.serverUrl") === "https://192.168.1.20:8080",
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+  {
+    const env = await startScenario({ storage: { "waystation.serverUrl": "http://192.168.1.20:8080" } });
+    check("stored plain-http LAN server is rejected on load",
+      env.elements.get("message").textContent.includes("https://"),
+      env.elements.get("message").textContent);
+  }
+
+  // --- automatic resume authorizes the shell hand-off without persisting a server ---
+  {
+    const env = await startScenario({ search: "", storage: { "waystation.serverUrl": SERVER } });
+    await sleep(900);
+    check("auto resume authorizes the target server",
+      env.invokes.some((call) => call.command === "authorize_navigation" && call.args.serverUrl === SERVER),
+      JSON.stringify(env.invokes));
+    check("auto resume does not persist the server",
+      !env.invokes.some((call) => call.command === "remember_server"),
+      JSON.stringify(env.invokes.map((call) => call.command)));
+    check("auto resume navigates through the login route",
+      env.location.navigations.some((value) => value.startsWith(SERVER + "/login")),
+      JSON.stringify(env.location.navigations));
+  }
+
+  // --- the desktop shell opens Google in the system browser, never in the webview ---
+  {
+    const env = await startScenario({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    });
+    env.elements.get("google").dispatch("click");
+    await sleep(200);
+    check("desktop Google sign-in opens the system browser",
+      env.invokes.some((call) => call.command === "open_external" && String(call.args.url).includes("/api/v1/auth/google/start?app=desktop")),
+      JSON.stringify(env.invokes));
+    check("desktop Google sign-in never navigates the webview to Google",
+      !env.location.navigations.some((value) => /google/i.test(value)),
+      JSON.stringify(env.location.navigations));
   }
 
   // --- callback parsing edge cases ---

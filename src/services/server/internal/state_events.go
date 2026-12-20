@@ -21,10 +21,12 @@ import (
 func (s *Server) appendServerStateEvent(ctx context.Context, sessionID string, event *waystationv2.ConversationEvent) *waystationv2.ConversationEvent {
 	// Conversation ingest also assigns seq under this per-session mutex; server
 	// state events must take it too or two writers could race on latest_seq.
-	lock := s.store.SessionWriteMu(sessionID)
-	lock.Lock()
+	// Hold the ordering lock across commit and broadcast so a concurrent ingest
+	// cannot broadcast a higher seq before this event and strand it below a
+	// subscriber's lastSeq watermark.
+	unlock := s.store.LockSessionWrite(sessionID)
+	defer unlock()
 	stored, duplicate, err := s.store.AppendServerSessionEvent(ctx, sessionID, event)
-	lock.Unlock()
 	if err != nil {
 		s.requestLogger(ctx).Warn("append server state event", "session_id", sessionID, "type", event.GetType(), "error", err)
 		return nil

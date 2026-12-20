@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,24 +79,65 @@ const (
 // shorten it.
 var runtimeStateTTL = 30 * time.Minute
 
-// sessionWriteLockStripes serializes ingestion per session in-process so the
-// post-commit broadcast order always matches seq order. Striping keeps the map
-// bounded; different sessions may share a stripe at the cost of parallelism.
-const sessionWriteLockStripes = 64
-
-var sessionWriteLocks [sessionWriteLockStripes]sync.Mutex
-
-// sessionWriteMu returns the in-process writer lock for one session. The
-// database row lock alone cannot order broadcasts across goroutines, so the
-// ingest caller holds this lock across commit and broadcast.
-func (s *Store) sessionWriteMu(sessionID string) *sync.Mutex {
-	hasher := fnv.New32a()
-	_, _ = hasher.Write([]byte(sessionID))
-	return &sessionWriteLocks[int(hasher.Sum32())%sessionWriteLockStripes]
+// sessionWriteLockEntry is one keyed per-session ordering mutex. refs counts
+// every goroutine that currently holds or is waiting for the lock, so the
+// registry can delete an entry as soon as the last waiter releases it and stay
+// bounded by concurrent writers instead of by every session ever seen.
+type sessionWriteLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
-// SessionWriteMu is the exported variant used by the WTP v2 handlers.
-func (s *Store) SessionWriteMu(sessionID string) *sync.Mutex { return s.sessionWriteMu(sessionID) }
+type sessionWriteLockRegistry struct {
+	mu      sync.Mutex
+	entries map[string]*sessionWriteLockEntry
+}
+
+// lock acquires the ordering lock for sessionID and returns its release func.
+// The lock is keyed per session: unrelated sessions never contend, and the map
+// entry is removed when the last waiter unlocks.
+func (r *sessionWriteLockRegistry) lock(sessionID string) func() {
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = map[string]*sessionWriteLockEntry{}
+	}
+	entry := r.entries[sessionID]
+	if entry == nil {
+		entry = &sessionWriteLockEntry{}
+		r.entries[sessionID] = entry
+	}
+	entry.refs++
+	r.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		r.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && r.entries[sessionID] == entry {
+			delete(r.entries, sessionID)
+		}
+		r.mu.Unlock()
+	}
+}
+
+func (r *sessionWriteLockRegistry) size() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.entries)
+}
+
+// LockSessionWrite acquires the in-process ordering lock for one session and
+// returns its release function. The database row lock alone cannot order
+// broadcasts across goroutines, so every session-log writer (connector ingest,
+// server state events, window reset/repair, GC drop) holds this lock across
+// commit and broadcast. Unrelated sessions never share a lock.
+func (s *Store) LockSessionWrite(sessionID string) func() {
+	if s == nil {
+		return func() {}
+	}
+	return s.sessionLocks.lock(sessionID)
+}
 
 // SessionCoverage is the explicit coverage state of one session log.
 type SessionCoverage struct {
@@ -152,6 +192,13 @@ type SessionWindow struct {
 // protojson data column; seq always comes from the primary key.
 const sessionEventScanColumns = `seq, data`
 
+// queryer is the read subset shared by *pgxpool.Pool and pgx.Tx so related
+// session-log reads can run inside one repeatable-read transaction.
+type queryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // decodeStoredSessionEvent decodes one session_events row.
 func decodeStoredSessionEvent(seq int64, data []byte) (*waystationv2.ConversationEvent, error) {
 	event := &waystationv2.ConversationEvent{}
@@ -164,7 +211,7 @@ func decodeStoredSessionEvent(seq int64, data []byte) (*waystationv2.Conversatio
 
 // IngestSessionEvents appends one connector batch inside a single transaction.
 // It returns only accepted events; repeated event ids are counted and skipped.
-// Callers must hold Store.SessionWriteMu(sessionID) around this call and the
+// Callers must hold Store.LockSessionWrite(sessionID) around this call and the
 // subsequent broadcast so subscribers observe strictly increasing seq.
 func (s *Store) IngestSessionEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart bool) (IngestResult, error) {
 	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, false)
@@ -615,9 +662,13 @@ func (s *Store) TimelineEventsBefore(ctx context.Context, sessionID string, befo
 // SessionCoverageFor reads the explicit coverage row, falling back to the
 // session summary when the row does not exist yet.
 func (s *Store) SessionCoverageFor(ctx context.Context, sessionID string) (SessionCoverage, error) {
+	return sessionCoverageFor(ctx, s.pool, sessionID)
+}
+
+func sessionCoverageFor(ctx context.Context, q queryer, sessionID string) (SessionCoverage, error) {
 	coverage := SessionCoverage{SessionID: sessionID}
 	var requested *time.Time
-	err := s.pool.QueryRow(ctx, `SELECT c.earliest_seq,c.latest_seq,c.backfill_complete,
+	err := q.QueryRow(ctx, `SELECT c.earliest_seq,c.latest_seq,c.backfill_complete,
 			COALESCE(c.native_first_ordinal,''),COALESCE(c.native_last_ordinal,''),c.backfill_requested_at,
 			c.hot_from_seq,c.history_known_to_start,COALESCE(c.history_floor_turn_id,''),COALESCE(c.history_lost_before_turn_id,'')
 		FROM session_event_coverage c WHERE c.session_id=$1`, sessionID).
@@ -654,13 +705,17 @@ func (s *Store) MarkBackfillRequested(ctx context.Context, sessionID string) err
 // SessionEventsAfter returns up to limit events with seq > afterSeq and
 // seq <= upTo. The caller loops until fewer than limit rows come back.
 func (s *Store) SessionEventsAfter(ctx context.Context, sessionID string, afterSeq, upTo int64, limit int) ([]*waystationv2.ConversationEvent, error) {
+	return sessionEventsAfterQ(ctx, s.pool, sessionID, afterSeq, upTo, limit)
+}
+
+func sessionEventsAfterQ(ctx context.Context, q queryer, sessionID string, afterSeq, upTo int64, limit int) ([]*waystationv2.ConversationEvent, error) {
 	if limit <= 0 || limit > sessionFetchMaxLimit {
 		limit = sessionEventChunk
 	}
 	if upTo <= 0 || upTo < afterSeq {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+sessionEventScanColumns+` FROM session_events
+	rows, err := q.Query(ctx, `SELECT `+sessionEventScanColumns+` FROM session_events
 		WHERE session_id=$1 AND seq>$2 AND seq<=$3 ORDER BY seq ASC LIMIT $4`, sessionID, afterSeq, upTo, limit)
 	if err != nil {
 		return nil, err
@@ -746,21 +801,36 @@ type turnWindowRow struct {
 // WindowForClient returns the contiguous log window a first paint should show:
 // the latest maxTurns complete turns (bounded by maxEvents) ending at head.
 // Boundaries always fall on a turn/start seq, never on a message count.
+//
+// The session row, coverage, turn index and events are read inside one
+// repeatable-read transaction so a concurrent ingest cannot make the snapshot's
+// coverage/range disagree with the events it carries.
 func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, maxTurns, maxEvents int) (SessionWindow, error) {
 	window := SessionWindow{SessionID: sessionID}
-	session, err := s.GetSession(ctx, userID, sessionID)
-	if err != nil {
+	if resolved, err := s.ResolveSessionID(ctx, userID, sessionID); err != nil {
 		return window, err
+	} else {
+		sessionID = resolved
 	}
-	sessionID = session.ID
-	window.SessionID = sessionID
 	if maxTurns <= 0 {
 		maxTurns = sessionWindowDefaultTurns
 	}
 	if maxEvents <= 0 {
 		maxEvents = sessionWindowDefaultEvents
 	}
-	coverage, err := s.SessionCoverageFor(ctx, sessionID)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return window, err
+	}
+	defer tx.Rollback(ctx)
+
+	session, err := s.getSessionQ(ctx, tx, userID, sessionID)
+	if err != nil {
+		return window, err
+	}
+	sessionID = session.ID
+	window.SessionID = sessionID
+	coverage, err := sessionCoverageFor(ctx, tx, sessionID)
 	if err != nil {
 		return window, err
 	}
@@ -776,16 +846,19 @@ func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, m
 	window.Coverage.LatestSeq = latest
 	earliest := coverage.EarliestSeq
 	if earliest == 0 && latest > 0 {
-		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(MIN(seq),0) FROM session_events WHERE session_id=$1`, sessionID).Scan(&earliest); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MIN(seq),0) FROM session_events WHERE session_id=$1`, sessionID).Scan(&earliest); err != nil {
 			return window, err
 		}
 	}
 	window.Coverage.EarliestSeq = earliest
 	if latest <= 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return window, err
+		}
 		return window, nil
 	}
 
-	turns, err := s.completeTurnsDescending(ctx, sessionID, maxTurns, maxEvents)
+	turns, err := completeTurnsDescendingQ(ctx, tx, sessionID, maxTurns, maxEvents)
 	if err != nil {
 		return window, err
 	}
@@ -794,7 +867,7 @@ func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, m
 		from = earliest
 	}
 	window.FromSeq = from
-	events, err := s.sessionEventsBetween(ctx, sessionID, from, latest)
+	events, err := sessionEventsBetweenQ(ctx, tx, sessionID, from, latest)
 	if err != nil {
 		return window, err
 	}
@@ -808,7 +881,7 @@ func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, m
 	// history page even when this was the only turn. Only an earlier turn or
 	// user message is real conversation history.
 	if window.FromSeq > earliest && earliest > 0 {
-		earlier, err := s.hasConversationBefore(ctx, sessionID, window.FromSeq)
+		earlier, err := hasConversationBeforeQ(ctx, tx, sessionID, window.FromSeq)
 		if err != nil {
 			return window, err
 		}
@@ -816,17 +889,24 @@ func (s *Store) WindowForClient(ctx context.Context, userID, sessionID string, m
 	} else {
 		window.HasOlder = false
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return window, err
+	}
 	return window, nil
 }
 
 // hasConversationBefore reports whether stored events before seq begin an older
 // conversation turn (as opposed to only hidden native bookkeeping rows).
 func (s *Store) hasConversationBefore(ctx context.Context, sessionID string, seq int64) (bool, error) {
+	return hasConversationBeforeQ(ctx, s.pool, sessionID, seq)
+}
+
+func hasConversationBeforeQ(ctx context.Context, q queryer, sessionID string, seq int64) (bool, error) {
 	if seq <= 0 {
 		return false, nil
 	}
 	var exists bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+	err := q.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM session_events
 		WHERE session_id=$1 AND seq < $2 AND type IN ('turn/start','user/message')
 	)`, sessionID, seq).Scan(&exists)
@@ -892,7 +972,11 @@ func trimWindowEventsToBudget(turns []turnWindowRow, events []*waystationv2.Conv
 // by start seq descending, bounded so the newest turn is never dropped for the
 // event cap. The returned slice is ordered oldest -> newest.
 func (s *Store) completeTurnsDescending(ctx context.Context, sessionID string, maxTurns, maxEvents int) ([]turnWindowRow, error) {
-	rows, err := s.pool.Query(ctx, `SELECT start_seq,end_seq FROM session_turn_index
+	return completeTurnsDescendingQ(ctx, s.pool, sessionID, maxTurns, maxEvents)
+}
+
+func completeTurnsDescendingQ(ctx context.Context, q queryer, sessionID string, maxTurns, maxEvents int) ([]turnWindowRow, error) {
+	rows, err := q.Query(ctx, `SELECT start_seq,end_seq FROM session_turn_index
 		WHERE session_id=$1 AND start_seq>0 AND end_seq>=start_seq
 		ORDER BY start_seq DESC LIMIT $2`, sessionID, maxTurns*4+8)
 	if err != nil {
@@ -952,13 +1036,17 @@ func windowHasOlder(fromSeq, earliestSeq int64) bool {
 // sessionEventsBetween loads a contiguous seq range ascending. It chunks the
 // query so a pathological window cannot allocate an unbounded slice.
 func (s *Store) sessionEventsBetween(ctx context.Context, sessionID string, fromSeq, toSeq int64) ([]*waystationv2.ConversationEvent, error) {
+	return sessionEventsBetweenQ(ctx, s.pool, sessionID, fromSeq, toSeq)
+}
+
+func sessionEventsBetweenQ(ctx context.Context, q queryer, sessionID string, fromSeq, toSeq int64) ([]*waystationv2.ConversationEvent, error) {
 	if toSeq < fromSeq {
 		return nil, nil
 	}
 	events := make([]*waystationv2.ConversationEvent, 0, sessionEventChunk)
 	cursor := fromSeq - 1
 	for cursor < toSeq {
-		page, err := s.SessionEventsAfter(ctx, sessionID, cursor, toSeq, sessionEventChunk)
+		page, err := sessionEventsAfterQ(ctx, q, sessionID, cursor, toSeq, sessionEventChunk)
 		if err != nil {
 			return nil, err
 		}

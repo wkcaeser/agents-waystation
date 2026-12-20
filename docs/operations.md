@@ -184,9 +184,10 @@ docker run --rm -v waystation_waystation-assets:/data -v "$PWD":/backup alpine \
   tar czf "/backup/waystation-assets-$(date +%F).tgz" -C /data .
 ```
 
-The dump and the attachment archive contain password/token hashes, prompt text and
-uploaded files. Store them encrypted and access-controlled, and keep several
-generations — an upgrade that fails needs the pre-upgrade dump.
+The dump and the attachment archive contain password/token hashes, prompt text,
+uploaded files and the append-only `audit_events` table (audit metadata, client
+IPs and user agents). Store them encrypted and access-controlled, and keep
+several generations — an upgrade that fails needs the pre-upgrade dump.
 
 ### Restore
 
@@ -227,7 +228,11 @@ it has been restored once.
    ```
 
 4. Watch the server log; migrations are embedded in the binary and run
-   automatically at startup.
+   automatically at startup. Startup takes a PostgreSQL advisory lock, verifies
+   the SHA-256 checksum of every already-applied migration, and refuses to start
+   if an applied migration's embedded file changed; never edit a shipped
+   migration, add a new one instead. Legacy rows without checksums are
+   backfilled from the embedded files.
 5. Reload clients (a hard refresh) after the server is healthy. Server and web
    client are released as a compatible pair; do not mix a new server with a
    cached old bundle for long. The server serves the web client (current
@@ -402,14 +407,18 @@ journalctl -u waystation -f
 Server logs are structured text on stdout: startup, migration progress,
 Connector connect/disconnect, authentication failures, session window repair and
 queue/GC warnings, with a request id where a request triggered the message.
-There is no per-request access log and no audit log. Prompt text and attachment
-contents are not logged.
+There is no per-request access log. A best-effort audit log is stored in
+`audit_events` and exposed per user through `GET /api/v1/audit` (see
+[Security](security.md#audit-log)); it has no retention job, export or
+administrator-wide view, and failed-login rows are not listable through the API.
+Prompt text and attachment contents are not logged.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | Startup exits with `configuration error` | Missing/invalid env value | Fix the named variable; `WAYSTATION_SECRET` must be ≥32 chars, not the example; any `WAYSTATION_S3_*` value refuses startup |
+| Startup reports a migration checksum mismatch | An already-applied embedded migration file was edited (or the database came from a different migration history) | Do not edit applied migrations; restore the matching database backup or use the matching server version. Startup intentionally refuses to run with an altered history |
 | `/readyz` returns 503 | PostgreSQL unreachable or wrong DSN | Check `WAYSTATION_DB_URL`, container health and network |
 | Login redirects in a loop / cookies not set | `WAYSTATION_PUBLIC_URL` does not match the browser origin, or the proxy rewrites `Host` | Align public URL and proxy headers; restart the server |
 | Realtime disconnects, sessions do not update | Proxy not forwarding WebSocket upgrade, short timeouts, or buffering | Use the proxy settings above; check `Upgrade`/`Connection` and read timeout |
@@ -417,7 +426,8 @@ contents are not logged.
 | Attachment link 404s | `WAYSTATION_PUBLIC_URL` mismatch, or the asset volume is missing | Fix the origin; restore/mount the asset volume |
 | Invite required / registration closed | `WAYSTATION_REGISTRATION_MODE=invite` or `WAYSTATION_MAX_USERS` reached | Mint a code on the server CLI, or adjust the cap |
 | Email never arrives | Wrong SMTP URL/credentials, or sender rejected | Check the server log; test the mailbox; see [Configuration](configuration.md#email) |
-| Connector always offline | Server URL wrong for that network, token revoked, or two Connectors on one state dir | `waystation-connector status --online`, then `doctor`; re-pair with `--force` if needed |
+| Connector always offline | Server URL wrong for that network, token revoked, or two Connectors on one state dir | `waystation-connector status --online` (reports `status.json` connection, watcher and outbox health), then `doctor`; re-pair with `--force` if needed |
+| A DSH session never appears | Its file uses a newer format than this Connector build, or the DSH watch/scan failed | `waystation-connector doctor` reports `dsh_unsupported_version` for known unsupported formats and watcher state; upgrade the Connector or fix the DSH home |
 | Host shows a harness as read-only | Missing agent CLI or credential | Install the CLI or set the documented env variable, then restart the Connector |
 | File preview or download fails with 404/502 | The Host is offline, the path is outside the Connector's workspace roots / session working directory, or the Connector lacks `host.file.v1` | Check the Host is online, pass an absolute path, and confirm the path is under a `--workspace-root`; update the Connector if it predates host files |
 | Session shows partial recent turns after a reconnect | A damaged live window | No action: the Server re-materializes damaged windows on Connector reconnect and before subscriptions; check the log line `re-materializing damaged session window`. If the native session files are gone, the window cannot be rebuilt |

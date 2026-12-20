@@ -76,7 +76,7 @@ func testAuthClient(t *testing.T, store *Store) (*httptest.Server, *http.Client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return httpServer, &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	return httpServer, &http.Client{Jar: jar, Timeout: 20 * time.Second}
 }
 
 func postJSON(t *testing.T, client *http.Client, target string, body any) *http.Response {

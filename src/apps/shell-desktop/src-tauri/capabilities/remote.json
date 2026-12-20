@@ -1,14 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-waystation",
-  "description": "Notification, core IPC, and http(s) external-browser permissions for the user-configured remote Waystation web client. Keep this capability minimal: shell execution stays local-only.",
+  "description": "External-browser permission for the user-configured remote Waystation web client. The remote page only calls the opener plugin; shell execution, notifications, and core IPC stay local-only.",
   "windows": ["main"],
   "remote": {
     "urls": ["http://*:*", "https://*:*"]
   },
   "permissions": [
-    "core:default",
-    "notification:default",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

@@ -34,13 +34,13 @@ flowchart TD
 
 | 功能 | 当前设计与限制 |
 | --- | --- |
-| 账号与访问 | 登录和验证、与所属账号绑定的主机配对，以及按所有者隔离的会话、命令和文件访问。参见[安全](security.md)和 [API](api.md)。 |
+| 账号与访问 | 登录和验证、与所属账号绑定的主机配对、按所有者隔离的会话/命令/文件访问，以及尽力维护、按用户限定的审计记录。参见[安全](security.md)和 [API](api.md)。 |
 | 主机与 Harness | 原生存储和绑定的执行驱动共同提供合并后的能力与各主机的模型目录。主机详情展示 Connector 能采集的资源监控数据。参见 [Harness 模型](#harness-model-native-stores-and-drivers)和[监控](monitoring.md)。 |
-| 会话与对话记录 | Connector 发现原生会话；Server 管理共享的有序事件窗口和已读状态；客户端通过 WTP v2 同步。参见下文各组件及 [API](api.md)。 |
-| 智能体命令与协作 | 主机执行已获准的提示词，处理审批和提问，并在声明支持时提供引导功能。Server 管理持久化队列并将命令派发给对应的 Connector。参见[队列行为](queue.md)。 |
-| 资源与主机文件 | 附件由 Server 存储；主机文件请求转发给 Connector，由后者在授权路径内处理。客户端可预览和下载受支持的资源。参见[文件](files.md)。 |
-| Web 与原生客户端 | 托管的 Web 构建将 DSH 渲染适配到 AW 服务；桌面和 Android 端通过各自的外壳加载托管客户端。参见[客户端功能清单](DSH_WEB_FEATURES.zh-CN.md)和 [DSH Web 升级检查清单](DSH_WEB_UPGRADE_CHECKLIST.zh-CN.md)。 |
-| 部署与运维 | 每个部署运行一个 Server、PostgreSQL、可选的 Redis，以及任意数量的已配对 Connector。参见[配置](configuration.md)和[运维](operations.md)。 |
+| 会话与对话记录 | Connector 发现原生会话；Server 管理共享的有序事件窗口和已读状态，以 keyset 分页列出会话并只搜索元数据；客户端通过 WTP v2 同步。参见下文各组件及 [API](api.md)。 |
+| 智能体命令与协作 | 主机执行已获准的提示词，处理审批和提问，并在声明支持时提供引导功能。Server 管理持久化队列，向所属 Connector 派发命令并如实报告失败。参见[队列行为](queue.md)。 |
+| 资源与主机文件 | 附件由 Server 存储；主机文件请求转发给 Connector，由后者在授权路径内处理，并通过符号链接安全的根目录约束进行限制。客户端可预览和下载受支持的资源。参见[文件](files.md)。 |
+| Web 与原生客户端 | 托管的 Web 构建将 DSH 渲染适配到 AW 服务；桌面和 Android 端通过带导航守卫的外壳加载托管客户端。浏览器推送、会话搜索、`/s/<id>` URL 同步和 AW 自有设置位于客户端。参见[客户端功能清单](DSH_WEB_FEATURES.zh-CN.md)和 [DSH Web 升级检查清单](DSH_WEB_UPGRADE_CHECKLIST.zh-CN.md)。 |
+| 部署与运维 | 每个部署运行一个 Server、PostgreSQL、可选的 Redis，以及任意数量的已配对 Connector。迁移带校验和，构建会校验随项目分发的 DSH 源码树。参见[配置](configuration.md)和[运维](operations.md)。 |
 
 <a name="components"></a>
 
@@ -80,14 +80,21 @@ Android 应用仅用于查看和控制。
 
 - Go HTTP 服务。在 `/api/v1` 下提供 JSON API，由服务端渲染登录、注册和账号管理门户，并在源站根路径提供构建好的 Web 客户端。
 - 为浏览器在 `/api/v1/realtime` 提供一个多路复用的 WTP v2 WebSocket，也为 Connector 在 `/api/v1/connector/ws`
-  提供相应连接，二者都使用 `waystation.v2` 子协议。
+  提供相应连接，二者都使用 `waystation.v2` 子协议。浏览器请求使用 Cookie 或票据/访问令牌认证；
+  Connector 只能通过 `Authorization: Bearer` 发送配对令牌（拒绝查询字符串令牌）。访问令牌在对应设备被撤销后会被拒绝。
 - PostgreSQL 是账号、主机、会话、保留的事件窗口、已读状态、队列记录、命令、附件元数据、会话文件索引和最新主机指标快照的权威数据源。
-  Redis 可选，不保存任何持久化的权威数据。
+  PostgreSQL 还保存只追加的审计日志。Redis 可选，不保存任何持久化的权威数据。
 - 为每个会话分配连续的 `seq`，校验并持久化来自 Connector 的事件，再分发给订阅者；打开空窗口时从原生会话生成内容，
-  也会识别受损窗口并从原生会话重建。
+  也会识别受损窗口并从原生会话重建。订阅在初始快照/重放发送期间缓冲实时广播，缓冲溢出时关闭连接让客户端重新同步；
+  同一会话的日志写入由按会话的锁保护，锁跨提交和广播持有，因此不会阻塞事件接收。
 - 将命令（`session.create`、队列或引导模式的 `session.send`、`session.interrupt`、`notice.respond` 和 `selection.update`）
-  派发给对应主机的 Connector，也负责派发持久化队列中的命令。
-- 从 `WAYSTATION_WEB_DIR` 提供静态客户端；单节点部署不需要额外的 Web 服务器。
+  派发给对应主机的 Connector，也负责派发持久化队列中的命令。只有 Connector 写入方接收了帧之后才把命令标记为已派发；
+  否则队列行会退回，并如实报告结果。
+- 提供支持 keyset 分页的 `GET /api/v1/sessions`（`limit` 默认 100、最大 200，不透明 `cursor`）和仅限元数据的搜索
+  （`query`，别名 `q`），以及按用户限定、可按 action 过滤的 `GET /api/v1/audit` 审计时间线。
+- 在 PostgreSQL advisory lock 下应用内嵌迁移，为每个已应用迁移校验 SHA-256 校验和，不一致时拒绝启动。
+- 从 `WAYSTATION_WEB_DIR` 提供静态客户端；单节点部署不需要额外的 Web 服务器。静态响应带有
+  `X-Content-Type-Options`、`Referrer-Policy` 和不限制脚本、仅固定框架/基准/对象来源的 CSP。
 
 <a name="connector-srcservicesconnector"></a>
 
@@ -104,7 +111,17 @@ Android 应用仅用于查看和控制。
   提示词/引导和事件流的应答瀑布）。本地 DSH 缓存重建时保留新分配的条目顺序号，以便回合边界排在其划分的事件之前。
 - 执行命令，并上报命令结果、运行状态和通知。
 - 使用本地 SQLite 索引进行增量扫描，并用持久化发件箱应对离线。Server 仍是共享时间线的唯一写入者，主机上的原生会话仍是权威记录。
+  本地索引每小时清理一次（旧的终态命令结果、通知修订号、已发布事件去重行和缺失会话缓存）；清理已发布事件行可能导致之后重放，
+  Server 会按事件 ID 去重。
 - 采集主机资源指标，通过同一条已认证的 WebSocket 按需提供文件数据块；受控机器不开入站端口。
+- 文件访问通过 `os.OpenRoot` 约束：工作区根目录和下载时的会话工作目录作为根，符号链接或路径穿越逃逸会被拒绝。
+  批量文件 stat 协议请求不带会话 ID，因此只限工作区根目录。
+- 启动的智能体和 ACP 进程获得过滤后的环境，移除所有 `WAYSTATION_*` 变量，避免智能体看到控制面令牌和配对码。
+- 写入运行时自有的 `status.json`（权限 0600），记录连接、扫描、监视器和发件箱健康状态供 `status` 和 `doctor` 读取。
+  `doctor` 还检查 DSH Web、Desktop Bridge、ACP 配置、监视器状态、发件箱年龄和已知但不受支持的 DSH 会话格式。
+- DSH 同一时间只有一个写入方。一旦 DSH Web 拥有某个会话，其所有权会被持久化；DSH Web 暂时不可用时发送会失败关闭，
+  不会回退到 CLI 或 Desktop Bridge。Desktop Bridge 没有取消 RPC，因此配置桥接时 DSH 不公布 `interrupt`；
+  已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时，Stop 会返回真实的“不支持”错误。
 
 <a name="web-client-srcappsclient"></a>
 
@@ -114,6 +131,15 @@ Android 应用仅用于查看和控制。
   构建产物从 `plugins/<id>/` 提供各个包（含各包独立的代码分块），从 `shell/` 提供外壳；成品运行时不需要 Vite 构建步骤或 Node 运行环境。
 - `aw.services` 将 Waystation 的能力接入原版外壳，实现 DSH 0.3 客户端接口约定：会话、历史加载状态与延迟消费「加载更早内容」、
   待提交消息的附件、会话状态与阅读、远程事件流、会话级 Cordis 上下文、主机、审批、队列、附件、账号、模型与权限选择，以及主机监控。
+  入口模块只是轻量的组合层，服务实现位于 `src/apps/client/src/aw-services/` 下按职责拆分的模块；插槽注册使用原版
+  `slots.inject` 生命周期（优先使用；不可用时回退到有界重试，并带 15 秒看门狗和卸载清理），不再使用长时间重试定时器。
+- 账号设置对话框提供 Web Push 启用/停用开关（不支持、已拒绝、服务端未启用、已启用、已停用和错误状态）。
+  会话搜索调用 `GET /api/v1/sessions`，支持取消和短时页面缓存；活动会话通过 `pushState`/`replaceState`/`popstate`
+  与 `/s/<id>` 同步，并规范化旧别名。对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
+- 致命的认证和协议错误会停止重连循环；每个 401 周期执行一次单飞认证刷新；终态未授权会跳转登录，协议不匹配视为终态。
+  临时的 1008 关闭（限流、慢消费者）仍会退避重连。
+- 流式渲染缓存折叠后的视图模型，把瞬时增量合并到 33 ms，并用内容哈希而不是整窗字符串化来识别条目。
+  默认把保留的较早历史限制为 50,000 个事件（`UNLIMITED_EARLIER_EVENTS` 可取消限制）；服务层用户文案提供中英文。
 - 客户端通过 `/api/file` 支撑的已认证文件预览打开 `dsh-resource://file/...` 资源、文件引用按钮和行内文件路径。相对路径以会话工作区为基准解析，
   并提供下载功能。桌面和 Android 外壳拦截外部 HTTP(S) 链接，交给 Tauri 的 opener 插件执行 `open_url` 命令（远程页面的调用权限仅限
   `http://` 和 `https://`）；Web 客户端则在新浏览器标签页打开。
@@ -127,10 +153,15 @@ Android 应用仅用于查看和控制。
 ### 外壳
 
 - `src/apps/shell-desktop` 是供 Windows/macOS 桌面应用使用的 Tauri 2 项目。安装包将 Go Connector 声明为 `externalBin` 伴随进程，
-  由 Rust 宿主启动并监控（见 `src-tauri/src/lib.rs` 的 `start_connector`）。当内容 WebView 进入已登录的 Server 页面时，监控线程启动
-  Connector；退出登录时停止。将窗口关闭到托盘不会停止 Connector。本地设置页的 **本机 Connector** 面板可查看状态和重新连接。
+  由 Rust 宿主启动并监控（见 `src-tauri/src/lib.rs` 的 `start_connector`）。内容 WebView 的顶层导航被限制在已配置的服务器源站、
+  连接页明确授权的源站或本地应用页面；外部 HTTP(S) 链接不会在 WebView 内导航。监控线程仅在内容 WebView 位于已配置服务器的
+  已登录工作区时启动 Connector。只有外壳自有的配对记录（`connector-pairing.json`，权限 0600）指明该服务器时才复用已存令牌；
+  全新机器可在该源站上自动配对，而缺少匹配记录的令牌或属于另一服务器的记录会阻止自动启动，直到显式重连或重新配对。
+  监控线程在退出登录时停止 Connector；更改服务器会停止 Connector，并要求显式重连或重新配对。本地设置页的 **本机 Connector** 面板可查看状态和重新连接；
+  设置和配对文件以 0600 写入。
 - Android 构建使用同一个 Tauri 项目，但将 `externalBin` 设为空列表，不带 Connector 伴随进程，仅用于查看和控制。
-  应用从本地连接页面启动，再加载所配置 Server 的 Web 客户端。
+  应用从本地连接页面启动，再加载所配置 Server 的 Web 客户端。Android 生成的清单和网络安全配置默认禁用明文传输，
+  仅允许环回主机使用 `http://`；连接页拒绝非环回 `http://`，局域网服务器必须使用 HTTPS，未写协议的局域网主机默认补全为 https。
 - 两种外壳都是可选的。浏览器本身就是一个完整的客户端。
 
 <a name="harness-model-native-stores-and-drivers"></a>
@@ -167,7 +198,8 @@ Connector 在发布扫描快照前应用以下规则：
    能力不是根据名称推断的；每个驱动的描述来自它的探测或握手。
 4. **驱动路由。** 按能力和会话状态派发命令：
    - 创建会话使用原生驱动。创建 Claude 会话时，仅当命令尚未交付就因不可用或不受支持而失败，才可回退到绑定的 ACP 驱动；如果请求包含
-     ACP 驱动无法满足的模型、推理强度或权限选择，则不能回退。创建 DSH 会话时，如果请求带有选择项或附件，或无界面控制不可用，
+     ACP 驱动无法满足的模型、推理强度或权限选择，则不能回退。Codex 和 DSH 的创建在相同的“尚未交付”条件下可回退到绑定的
+     ACP 驱动，并保留原生能力集合用于回退判断。创建 DSH 会话时，如果请求带有选择项或附件，或无界面控制不可用，
      则使用 DSH Web 控制器；否则使用原生 CLI；
    - 历史和事件投影优先使用原生文件解析器；
    - 方言为 `acp` 的会话、正在执行的提示词由 ACP 管理的会话，或原生控制路径不可用的 Claude 会话，其发送和中断操作路由到 ACP 驱动；
@@ -192,7 +224,15 @@ DSH Web 是 DSH 原生存储可选的环回驱动。它用 `web.log` 中的 DSH 
 Remote 读取模型目录（较旧主机回退到 `session/modelCatalog` 端点），并使用 DSH Web 会话控制器处理提示词、引导（`session/prompt`，
 `mode=steer`）和附件。请求需要选择模型或推理强度、附带附件，或无界面控制不可用时，也使用该控制器创建会话；驱动还会应答发出审批和提问通知的事件流瀑布。
 稳定的客户端消息 ID 会作为提示词的 `requestId` 传入，这是 DSH Web 原生的去重键，因此重新交付同一条排队的提示词不会启动第二个回合。
-主动配置 DSH Desktop 桥接后，由桥接而非 CLI 负责 DSH 提示词；如果已配置的桥接失败，不会静默回退到另一个写入方。
+UUID 形式的请求 ID 原样使用；其他稳定 ID（例如队列的 `req_...`）确定性地映射为 UUIDv5，而不是新的随机 UUID。
+发送提示词前会持久化 DSH Web 所有权；当 DSH Web 暂时不可用时，已归 Web 所有的会话会失败关闭，不回退到 CLI 或桥接。
+主动配置 DSH Desktop 桥接后，对于尚未归 DSH Web 所有的会话，由桥接而非 CLI 负责 DSH 提示词；如果已配置的桥接失败，不会静默回退到另一个写入方。
+桥接优先使用稳定的客户端消息 ID 作为去重键；桥接没有取消 RPC，因此配置桥接时 DSH 不公布 `interrupt`，
+已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时；Stop 会返回真实的“不支持”错误。
+
+DSH 事件 ID 由原生回合和条目身份派生，因此重新扫描或缓存重排不会改变已发布事件的标识。扫描器识别
+`session.vN.jsonl` 和 `session.vN.jsonl.zstd`；已知但无法解析的版本（例如未来的 v5）由 `doctor` 报告，
+而不是被当作缺失会话；扫描或遍历错误会保留之前的会话状态，不再伪造缺失行。
 
 会话身份由规范 Harness ID 和原生会话 ID 确定，两者相同即为同一会话。没有按会话协调执行方竞争的表，也没有重复的侧边栏条目。
 同一个归并机制也处理 CLI 和 Web 的关系：以 CLI 或文件为后端的 Harness 仍是唯一的 Harness，ACP 或 Web 通道作为驱动补充能力，
@@ -217,7 +257,7 @@ Remote 读取模型目录（较旧主机回退到 `session/modelCatalog` 端点�
 ## 实时协议（WTP v2）
 
 浏览器客户端使用 `waystation.v2` 子协议连接 `GET /api/v1/realtime`，并在第一帧（`auth`）中用会话 Cookie、票据或访问令牌认证。
-Connector 使用配对令牌连接 `GET /api/v1/connector/ws`。
+Connector 使用配对令牌连接 `GET /api/v1/connector/ws`，令牌只放在 `Authorization: Bearer` 请求头中；不接受查询字符串令牌。
 
 客户端帧：`auth`、`subscribe`、`unsubscribe`、`ack`、`fetch`、`command`、`ping`。
 
@@ -233,6 +273,18 @@ Server 在 `hello` 中公布协议能力：`events.v2`、`snapshot.v2`、`fetch.
 
 Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`history.relay.v1`、`uninstall.v1`、`host.file.v1`、`host.metrics.v1`、
 `host.metrics.details.v1`，以及可选的指标分区能力 `host.metrics.docker`、`host.metrics.gpu.nvidia`、`host.metrics.gpu.ascend` 和 `host.metrics.gpu.dcu`。
+
+### 订阅顺序与背压
+
+- 订阅在读取并发送初始快照或重放期间以非激活状态注册。实时广播追加到有界待发缓冲（256 帧或 2 MiB），
+  不会等待套接字，因此慢订阅者不会阻塞事件接收；缓冲溢出会以策略违规状态关闭该连接，让客户端重连并重新同步，
+  而不是静默漏掉事件。
+- 订阅处理程序先发送快照/重放以及非时间线的 `runtime`/`queue` 帧，然后原子激活订阅并按顺序刷新待发帧。
+  处于快照/重放水位线及以下的事件会被过滤，因此实时广播不会重复或越过初始内容。
+- 出站事件帧同时按事件数量和由 `WAYSTATION_MAX_FRAME_BYTES` 推导的字节预算分块。
+- 每个会话日志写入方（Connector 接收、服务器状态事件、窗口重置/修复和 GC 删除）都从带引用计数的注册表获取按会话锁；
+  锁跨提交和广播持有，订阅者会看到严格递增的 seq。`WindowForClient` 在单个可重复读事务中读取会话、覆盖范围、回合索引和事件；
+  接收工作线程也不会在生产者入队时退出队列。
 
 <a name="conversation-event-model"></a>
 
@@ -286,6 +338,7 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
 | 用途 | 表 |
 | --- | --- |
 | 账号与认证 | `users`、`devices`、`auth_refresh_tokens`、`email_verifications`、`oauth_identities`、`oauth_link_challenges`、`registration_codes` |
+| 审计 | `audit_events`（只追加，按用户限定读取；尚无保留清理任务） |
 | 主机与配对 | `connectors`、`pairing_codes`、`harnesses` |
 | 会话与事件 | `agent_sessions`、`session_events`、`session_turn_index`、`session_event_coverage`、`session_runtime`、`session_view_sync`、`session_files`、`session_aliases` |
 | 队列 | `session_queue`、`session_queue_assets` |
@@ -293,6 +346,11 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
 | 推送与监控 | `push_subscriptions`、`host_metrics_latest` |
 
 Redis 仅用于在线状态的 TTL 和限流计数器。Redis 不可用不会导致用户数据丢失；Server 会回退到受限的内存限流器，仍可处理请求。
+Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存回退。
+
+已应用的迁移记录在 `schema_migrations` 中，并保存内嵌 SQL 的 SHA-256 校验和。启动时获取 PostgreSQL advisory lock，
+为没有校验和的旧记录回填，并在已应用迁移的校验和与内嵌文件不一致时拒绝启动。迁移脚本由能识别 PostgreSQL 引号字符串/标识符、
+注释和美元引用体的拆分器拆分。
 
 附件存储在 `WAYSTATION_ASSET_DIR` 下的本地磁盘中，使用内容寻址键和签名 URL。如果横向扩展 Server，就需要共享卷，但目前不支持横向扩展。
 
@@ -307,16 +365,30 @@ Redis 仅用于在线状态的 TTL 和限流计数器。Redis 不可用不会导
 - Redis 不会让实时层变成分布式系统。
 
 请一同备份 PostgreSQL 和资源目录。备份、升级和反向代理指引见[运维](operations.md)。
+审计日志存储在 PostgreSQL 中，因此数据库备份会包含它；目前没有单独的审计保留或导出任务。
 
 <a name="security-boundaries"></a>
 
 ## 安全边界
 
 - Server 从不运行智能体进程；Connector 以其操作系统用户的权限运行这些进程。
-- Connector 只能访问已配置的工作区根目录及所选会话的工作目录。
-- 浏览器会话使用 HttpOnly Cookie；访问令牌和刷新令牌经过签名，刷新令牌和 Connector 令牌以哈希形式存储。
-- Connector 的状态目录含有它的持有者令牌（`state.json`，权限 `0600`），必须像保护其他凭据一样加以保护。
+- Connector 只能访问已配置的工作区根目录及所选会话的工作目录，并通过符号链接安全的 `os.Root` 约束强制执行。
+  批量文件 stat 请求不带会话 ID，只使用工作区根目录。
+- 浏览器会话使用 HttpOnly Cookie；访问令牌是签名 JWT，刷新令牌和 Connector 令牌以哈希形式存储。
+- 访问令牌在对应设备被撤销后会被拒绝。
+- 门户登录/注册与 API 共用限流；限流不会让缓慢或不可用的 Redis 阻塞请求：调用最长 200 ms，失败后回退到内存。
+- Connector WebSocket 只通过 `Authorization: Bearer` 认证；推送订阅端点必须是白名单推送服务主机上的 https 地址；
+  静态响应带有 `nosniff`、引用策略和不限制脚本的 CSP。
+- 桌面内容 WebView 只在已配置（或连接页授权）的服务器源站和本地页面之间导航，其远程 Tauri 能力只授予限定范围的
+  `opener:allow-open-url`；外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器时复用。
+  设置和配对文件权限为 0600。
+- Android 构建禁用除环回主机外的明文传输，连接页要求非环回服务器使用 HTTPS。
+- 子智能体和 ACP 进程获得过滤后的环境，不含 `WAYSTATION_*` 变量，避免控制面凭据暴露给提示词或工具。
+- Connector 的状态目录含有它的持有者令牌（`state.json`，权限 `0600`）、运行时状态（`status.json`，权限 `0600`）
+  和本地索引；必须像保护其他凭据一样加以保护。
 - 登录门户与客户端同源。单独托管的客户端必须加入 `WAYSTATION_ALLOWED_ORIGINS`。
+- 尽力维护的审计日志记录认证、配对、主机、队列、资源、文件下载、推送、会话归档和 WebSocket 命令操作，并按用户限定读取。
+  它不是完整的安全遥测，尚无保留清理或管理员全局 API，登录失败行（用户为空）不可列出。
 - 生产 Docker 部署将 Docker 套接字以**可写**方式挂载到栈内 Connector，使它能在移除主机时删除自身容器。
   这相当于拥有该主机的 root 权限。启用前请阅读[主机监控](monitoring.md)和[安全](security.md)。
   `WAYSTATION_CONNECTOR_SELF_UNINSTALL=0` 会禁止远程卸载。
@@ -329,6 +401,10 @@ Redis 仅用于在线状态的 TTL 和限流计数器。Redis 不可用不会导
 - 统一不同 Harness 的原生会话格式。
 - 附件的对象存储（仅使用本地磁盘）。
 - Server 多副本部署。
+- 对话记录全文搜索：会话搜索只覆盖标题、工作目录、原生会话 ID 和 Harness/主机元数据。
+- 审计日志的保留、导出或管理员全局审计视图；目前没有审计清理任务。
+- DSH Desktop Bridge 的取消 RPC，因此桥接拥有的 DSH 回合不支持 Stop。
+- 主机文件批量 stat 请求上的会话工作目录；该请求不带会话 ID，范围仅限工作区根目录（下载仍允许所选会话的工作目录）。
 
 <a name="related-documentation"></a>
 

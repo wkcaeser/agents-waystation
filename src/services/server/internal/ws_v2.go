@@ -78,6 +78,8 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 
 	client := newClientConnV2(ws, user.ID, device.ID)
 	client.reqID = requestIDFromContext(ctx)
+	client.remoteIP = truncateAuditText(s.clientIP(r), auditMaxIPLen)
+	client.userAgent = truncateAuditText(strings.TrimSpace(r.UserAgent()), auditMaxUserAgentLen)
 	client.enqueue(&waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Hello{Hello: &waystationv2.HelloFrame{
 		ProtocolVersion:    wireProtocolVersion,
 		EventSchemaVersion: eventSchemaVersion,
@@ -134,6 +136,9 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 			if err != nil {
 				return User{}, Device{}, ErrUnauthorized
 			}
+			if err := s.verifyAccessDevice(ctx, claims); err != nil {
+				return User{}, Device{}, err
+			}
 			user, err = s.store.GetUserByID(ctx, claims.UserID)
 			if err != nil {
 				return User{}, Device{}, err
@@ -155,6 +160,9 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 	}
 	if err != nil {
 		return User{}, Device{}, err
+	}
+	if device.RevokedAt != nil {
+		return User{}, Device{}, ErrUnauthorized
 	}
 	return user, device, nil
 }
@@ -198,8 +206,9 @@ func (s *Server) handleV2ClientFrame(ctx context.Context, c *clientConnV2, frame
 
 // handleV2Subscribe answers a subscribe with either a seq replay (cursor inside
 // the retained window) or a complete-turn window snapshot. Live events cannot
-// overtake the initial frames because the hub holds the subscription lock until
-// this function publishes the high-water mark.
+// overtake the initial frames: the hub buffers them in the inactive
+// subscription's bounded pending buffer until this function publishes the
+// high-water mark and atomically activates it.
 func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *waystationv2.SubscribeFrame) {
 	sessionID := strings.TrimSpace(sub.GetSessionId())
 	s.requestLogger(ctx).Debug("v2 subscribe", "session_id", sessionID, "after_seq", sub.GetAfterSeq())
@@ -215,10 +224,14 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	sessionID = session.ID
 	subscription := s.hubV2.Subscribe(c, sessionID)
 	committed := false
+	priming := false
 	defer func() {
 		if !committed {
-			s.hubV2.Unsubscribe(c, sessionID)
 			subscription.abandon()
+			if priming {
+				s.endPriming(sessionID)
+			}
+			s.hubV2.Unsubscribe(c, sessionID)
 		}
 	}()
 	_ = s.store.MarkSessionOpened(ctx, c.deviceID, sessionID)
@@ -240,11 +253,14 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 			s.requestLogger(ctx).Warn("inspect v2 window", "session", sessionID, "error", repairErr)
 		} else if needsRepair {
 			s.beginPriming(sessionID)
+			priming = true
 			if resetErr := s.store.ResetSessionWindow(ctx, sessionID); resetErr != nil {
 				s.endPriming(sessionID)
+				priming = false
 				s.requestLogger(ctx).Warn("reset damaged v2 window", "session", sessionID, "error", resetErr)
 			} else if reloaded, reloadErr := s.store.SessionCoverageFor(ctx, sessionID); reloadErr != nil {
 				s.endPriming(sessionID)
+				priming = false
 				s.requestLogger(ctx).Warn("reload v2 coverage after repair", "session", sessionID, "error", reloadErr)
 			} else {
 				coverage = reloaded
@@ -261,18 +277,26 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		if err := s.replayV2Events(ctx, c, sessionID, afterSeq, head); err != nil {
 			return
 		}
-		subscription.finish(head)
+		// Replay does not carry non-timeline state; send it explicitly.
+		// These frames go out before activation so live events buffered during
+		// replay are flushed strictly after them.
+		if runtime := s.v2RuntimeStatusFrame(ctx, sessionID); runtime != nil {
+			if !c.enqueueWait(ctx, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Runtime{Runtime: runtime}}) {
+				return
+			}
+		}
+		if queue := s.queueSnapshotFor(ctx, c.userID, sessionID); queue != nil {
+			if !c.enqueueWait(ctx, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Queue{Queue: &waystationv2.QueueSnapshotFrame{Queue: queue, Cause: "subscribe"}}}) {
+				return
+			}
+		}
+		if !subscription.finish(head) {
+			return
+		}
 		committed = true
 		// A connector restart clears its materialized set; nudge it so live
 		// publishing resumes for this already-complete log.
 		s.requestV2TailReconcile(ctx, sessionID, session.HostID)
-		// Replay does not carry non-timeline state; send it explicitly.
-		if runtime := s.v2RuntimeStatusFrame(ctx, sessionID); runtime != nil {
-			c.enqueue(&waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Runtime{Runtime: runtime}})
-		}
-		if queue := s.queueSnapshotFor(ctx, c.userID, sessionID); queue != nil {
-			c.enqueue(&waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Queue{Queue: &waystationv2.QueueSnapshotFrame{Queue: queue, Cause: "subscribe"}}})
-		}
 		return
 	}
 
@@ -281,7 +305,10 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	if empty && hostOnline {
 		// Block live ingest until the tail materialization lands, otherwise a
 		// live batch would be sequenced before the older tail it follows.
-		s.beginPriming(sessionID)
+		if !priming {
+			s.beginPriming(sessionID)
+			priming = true
+		}
 		pending = true
 	}
 
@@ -294,9 +321,19 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		}
 		return
 	}
+	windowCoverage := window.Coverage
+	emptyWindow := windowCoverage.LatestSeq == 0 || windowCoverage.HotFromSeq > windowCoverage.LatestSeq
+	if emptyWindow && hostOnline && !pending {
+		if !priming {
+			s.beginPriming(sessionID)
+			priming = true
+		}
+		pending = true
+	}
+	emptySnapshot := empty || emptyWindow
 	events := window.Events
 	from, to := window.FromSeq, window.ToSeq
-	if empty {
+	if emptySnapshot {
 		// Empty-window convention: from_seq=0/to_seq=0 so the client accepts the
 		// snapshot; the pushed materialization snapshot replaces it wholesale.
 		from, to, events = 0, 0, nil
@@ -308,8 +345,8 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	// Without a window floor there is no cursor to page from, so a session whose
 	// log was seeded/inserted without materialization never advertises older
 	// history. Normal sessions get the floor from the materialization ingest.
-	historyAvailable := !coverage.HistoryKnownToStart && hostOnline && coverage.HistoryFloorTurnID != ""
-	hasOlder := historyAvailable || (!empty && window.HasOlder)
+	historyAvailable := !windowCoverage.HistoryKnownToStart && hostOnline && windowCoverage.HistoryFloorTurnID != ""
+	hasOlder := historyAvailable || (!emptySnapshot && window.HasOlder)
 	snapshot := &waystationv2.SnapshotFrame{
 		SessionId: sessionID,
 		FromSeq:   from,
@@ -317,12 +354,12 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		Events:    events,
 		HasOlder:  hasOlder,
 		Coverage: &waystationv2.Coverage{
-			EarliestSeq:         coverage.EarliestSeq,
-			LatestSeq:           coverage.LatestSeq,
-			BackfillComplete:    coverage.BackfillComplete,
-			HotFromSeq:          coverage.HotFromSeq,
-			HistoryKnownToStart: coverage.HistoryKnownToStart,
-			HistoryFloorTurnId:  coverage.HistoryFloorTurnID,
+			EarliestSeq:         windowCoverage.EarliestSeq,
+			LatestSeq:           windowCoverage.LatestSeq,
+			BackfillComplete:    windowCoverage.BackfillComplete,
+			HotFromSeq:          windowCoverage.HotFromSeq,
+			HistoryKnownToStart: windowCoverage.HistoryKnownToStart,
+			HistoryFloorTurnId:  windowCoverage.HistoryFloorTurnID,
 		},
 		Runtime:          s.v2RuntimeStatusFrame(ctx, sessionID),
 		Queue:            s.queueSnapshotFor(ctx, c.userID, sessionID),
@@ -336,11 +373,29 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	if !c.enqueueWait(ctx, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Snapshot{Snapshot: snapshot}}) {
 		return
 	}
-	subscription.finish(head)
+	watermark := head
+	if !emptySnapshot {
+		if to > watermark {
+			watermark = to
+		}
+		if windowCoverage.LatestSeq > watermark {
+			watermark = windowCoverage.LatestSeq
+		}
+	}
+	if !subscription.finish(watermark) {
+		return
+	}
 	committed = true
 	if pending {
-		s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns)
+		if !s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
+			s.endPriming(sessionID)
+			priming = false
+		}
 		return
+	}
+	if priming {
+		s.endPriming(sessionID)
+		priming = false
 	}
 	// Resume live materialization for an already-open conversation even when the
 	// window is complete (a connector restart clears its materialized set).
@@ -358,6 +413,38 @@ func (s *Server) v2FrameByteBudget() int {
 		return budget
 	}
 	return budget - 1024
+}
+
+// chunkSessionEventFrames splits accepted events into EventsFrames bounded by
+// both the event-count chunk and the protocol byte budget (overhead included),
+// mirroring the trim helpers' per-event size estimate. A single event larger
+// than the budget is still sent alone: the store rejects events above
+// maxEventBytes, and splitting one event is not representable on the wire.
+func chunkSessionEventFrames(sessionID string, events []*waystationv2.ConversationEvent, budget int) []*waystationv2.ServerFrame {
+	if len(events) == 0 {
+		return nil
+	}
+	if budget <= 0 {
+		budget = sessionWindowMaxBytes
+	}
+	frames := make([]*waystationv2.ServerFrame, 0, (len(events)+sessionEventChunk-1)/sessionEventChunk)
+	for start := 0; start < len(events); {
+		end := start
+		total := 0
+		for end < len(events) && end-start < sessionEventChunk {
+			size := proto.Size(events[end]) + 64
+			if end > start && total+size > budget {
+				break
+			}
+			total += size
+			end++
+		}
+		frames = append(frames, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Events{Events: &waystationv2.EventsFrame{
+			SessionId: sessionID, Events: events[start:end],
+		}}})
+		start = end
+	}
+	return frames
 }
 
 // trimEventsPrefixToBudget keeps the oldest events that fit in budget (at least
@@ -515,7 +602,7 @@ func (s *Server) handleV2Fetch(ctx context.Context, c *clientConnV2, fetch *ways
 		hotFrom = coverage.EarliestSeq
 	}
 	historyAvailable := !coverage.HistoryKnownToStart && s.hostOnline(session.HostID) && coverage.HistoryFloorTurnID != ""
-	s.requestLogger(ctx).Info("v2 fetch", "session", sessionID, "before_seq", beforeSeq,
+	s.requestLogger(ctx).Debug("v2 fetch", "session", sessionID, "before_seq", beforeSeq,
 		"cursor", cursor, "hot_from", coverage.HotFromSeq, "earliest", coverage.EarliestSeq,
 		"floor_turn", coverage.HistoryFloorTurnID, "known_start", coverage.HistoryKnownToStart,
 		"host_online", s.hostOnline(session.HostID))
@@ -576,9 +663,9 @@ func (s *Server) handleV2Fetch(ctx context.Context, c *clientConnV2, fetch *ways
 		return
 	}
 	started := time.Now()
-	s.requestLogger(ctx).Info("v2 fetch: requesting history page", "session", sessionID, "before_turn", cursorTurn, "turns", s.cfg.EventRetainTurns)
+	s.requestLogger(ctx).Debug("v2 fetch: requesting history page", "session", sessionID, "before_turn", cursorTurn, "turns", s.cfg.EventRetainTurns)
 	page, err := s.requestHistoryPage(ctx, session, cursorTurn, s.cfg.EventRetainTurns, 1<<20)
-	s.requestLogger(ctx).Info("v2 fetch: history page result", "session", sessionID, "events", len(page.events), "has_more", page.hasMore, "elapsed_ms", time.Since(started).Milliseconds(), "error", err)
+	s.requestLogger(ctx).Debug("v2 fetch: history page result", "session", sessionID, "events", len(page.events), "has_more", page.hasMore, "elapsed_ms", time.Since(started).Milliseconds(), "error", err)
 	if err != nil {
 		switch {
 		case errors.Is(err, errHostOffline):
@@ -597,7 +684,7 @@ func (s *Server) handleV2Fetch(ctx context.Context, c *clientConnV2, fetch *ways
 				// precedes the file projection). Do not throw away the fully
 				// available older turn just because the deeper relay missed.
 				s.recordHistoryPage("history_unavailable_retained", len(hot))
-				s.requestLogger(ctx).Info("v2 fetch: serving retained page after history unavailable",
+				s.requestLogger(ctx).Debug("v2 fetch: serving retained page after history unavailable",
 					"session", sessionID, "events", len(hot))
 				s.hydrateConversationEvents(ctx, c.userID, hot)
 				fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -767,6 +854,10 @@ func (s *Server) notifyV2BackfillWindow(ctx context.Context, sessionID string) {
 	if err != nil {
 		return
 	}
+	// Serialize the window read and its broadcast with session-log writes so a
+	// refreshed snapshot cannot be overtaken by (or hide) a concurrent ingest.
+	unlock := s.store.LockSessionWrite(sessionID)
+	defer unlock()
 	window, err := s.store.WindowForClient(ctx, owner, sessionID, sessionWindowDefaultTurns, sessionWindowDefaultEvents)
 	if err != nil {
 		s.requestLogger(ctx).Warn("recompute backfill window", "session_id", sessionID, "error", err)

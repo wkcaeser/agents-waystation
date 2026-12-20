@@ -582,19 +582,21 @@ func (r *Runtime) claudeApprovalAvailable() bool {
 	r.mu.Lock()
 	sticky := r.claudeSupportsApproval
 	observed := r.claudeProbeObserved
-	advertised := harnessHasCapability(harnessByKind(r.scan, "claude"), "approve")
-	r.mu.Unlock()
-	// The advertised capability and the behavior decision both derive from the
-	// same cached probe. The descriptor is only a fallback for snapshots that
-	// replace r.scan between the probe and the first send.
-	if advertised && !sticky {
-		if observed {
-			slog.Warn("claude advertise/probe disagreement: a scan advertised approve but its probe did not support it")
-		} else {
-			// Tests and fixtures may fabricate a descriptor without running the
-			// probe; that is not a product inconsistency.
-			slog.Debug("claude descriptor advertises approve from a fixture without a probe result")
+	advertised := false
+	for _, harness := range r.scan.Harnesses {
+		if harness != nil && strings.EqualFold(strings.TrimSpace(harness.Kind), "claude") {
+			// Only the native driver's own approve capability counts here; the
+			// merged Harness may include approve from a bound ACP driver, which
+			// cannot be driven through the Claude approval stdio bridge.
+			advertised = harness.nativeHasCapability("approve")
+			break
 		}
+	}
+	r.mu.Unlock()
+	if observed {
+		// Once a real probe ran, its sticky result is authoritative; a merged
+		// descriptor capability must not turn the native approval bridge on.
+		return sticky
 	}
 	if sticky && !advertised {
 		slog.Debug("claude approval uses the probe result while the current scan does not advertise approve")

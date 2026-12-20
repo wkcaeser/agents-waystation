@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventGap, EventValidationError } from "./errors";
-import { EventLogStore, validateConversationEvent } from "./eventLog";
+import { DEFAULT_MAX_EARLIER_EVENTS, EventLogStore, validateConversationEvent } from "./eventLog";
 import { foldSession } from "./fold";
 import * as fx from "./testFixtures";
 
@@ -240,7 +240,7 @@ describe("EventLogStore", () => {
     expect(store.hasOlder).toBe(false);
   });
 
-  it("reaches the native start for an 11k-event session with the default unlimited earlier region", () => {
+  it("reaches the native start for an 11k-event session within the default earlier budget", () => {
     // The production long live session has ~11.3k events of streaming deltas;
     // its earlier region must hold all of them so Load earlier can walk back to
     // the native start instead of dead-ending at the 2000-event cap.
@@ -267,10 +267,10 @@ describe("EventLogStore", () => {
     expect(store.hasOlder).toBe(false);
   });
 
-  it("keeps earlier history unlimited by default and reports window stats", () => {
-    // 40 000 older events loaded in pages: unlimited means every page stays
-    // retained (no cap eviction, limitReached never true), and the debug stats
-    // expose the retained size/bytes for memory observability.
+  it("retains earlier history within the default budget and reports window stats", () => {
+    // 40 000 older events loaded in pages stay below the 50 000-event default
+    // budget, so every page is retained (no cap eviction, limitReached never
+    // true), and the debug stats expose the retained size/bytes.
     const total = 40_000;
     const events = linearLog(total);
     const store = new EventLogStore();
@@ -307,6 +307,27 @@ describe("EventLogStore", () => {
     }
     expect(unlimited.size).toBe(25);
     expect(unlimited.hasOlder).toBe(true);
+  });
+
+  it("bounds the earlier region by default so extremely long sessions cannot grow without limit", () => {
+    const total = DEFAULT_MAX_EARLIER_EVENTS + 250;
+    const store = new EventLogStore();
+    store.applySnapshot(BigInt(total - 9), BigInt(total), linearLog(10, total - 9), true);
+    let pages = 0;
+    let limitReached = false;
+    while (store.hasOlder && pages < 300) {
+      const earliest = Number(store.earliestSeq);
+      const from = Math.max(1, earliest - 500);
+      const page = linearLog(earliest - from, from);
+      const result = store.prependEvents(page, from > 1);
+      limitReached = limitReached || result.limitReached;
+      pages += 1;
+      if (page.length === 0) break;
+    }
+    expect(limitReached).toBe(true);
+    // The cap also clears hasOlder so the UI stops offering a no-op button.
+    expect(store.hasOlder).toBe(false);
+    expect(store.size).toBeLessThanOrEqual(DEFAULT_MAX_EARLIER_EVENTS + 10);
   });
 
   it("applySnapshot replaces the window and is idempotent", () => {

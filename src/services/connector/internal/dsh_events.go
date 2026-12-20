@@ -2,6 +2,7 @@ package internal
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -111,7 +112,7 @@ func dshSynthItem(item ParsedItem, fallbackTS int64) (*SynthItem, int64) {
 			blocks, assets := dshContentBlocks(payload.Blocks)
 			return &SynthItem{
 				Kind: SynthUser, TS: ts, Ordinal: ordinal, Blocks: blocks, LocalAssets: assets,
-				RPCID: strings.TrimSpace(payload.RPCID),
+				RPCID: strings.TrimSpace(payload.RPCID), NativeIdentity: item.ItemID,
 			}, ts
 		}
 		blocks, assets := dshContentBlocks(payload.Blocks)
@@ -155,7 +156,7 @@ func dshSynthItem(item ParsedItem, fallbackTS int64) (*SynthItem, int64) {
 			return nil, 0
 		}
 		ts := dshPayloadTime(payload.CreatedAt, fallbackTS)
-		return &SynthItem{Kind: SynthTurnStart, TS: ts, Ordinal: ordinal}, ts
+		return &SynthItem{Kind: SynthTurnStart, TS: ts, Ordinal: ordinal, TurnKey: dshNativeTurnKey(payload.Turn)}, ts
 	case "turn_end":
 		var payload dshEventTurnBoundaryPayload
 		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
@@ -163,15 +164,25 @@ func dshSynthItem(item ParsedItem, fallbackTS int64) (*SynthItem, int64) {
 		}
 		ts := dshPayloadTime(payload.CreatedAt, fallbackTS)
 		reason, message := dshCanonicalTurnEndReason(payload.Reason)
-		return &SynthItem{Kind: SynthTurnEnd, TS: ts, Ordinal: ordinal, TurnReason: reason, TurnError: message}, ts
+		return &SynthItem{Kind: SynthTurnEnd, TS: ts, Ordinal: ordinal, TurnKey: dshNativeTurnKey(payload.Turn), TurnReason: reason, TurnError: message}, ts
 	case "raw":
 		return nil, 0
 	default:
 		// A parsed kind this converter does not model yet: keep an ignorable
 		// native record for diagnostics instead of dropping it silently.
 		raw := truncateUTF8(string(item.PayloadJSON), 4*1024)
-		return &SynthItem{Kind: SynthUnknown, TS: fallbackTS, Ordinal: ordinal, NativeType: item.Kind, RawJSON: raw}, 0
+		return &SynthItem{Kind: SynthUnknown, TS: fallbackTS, Ordinal: ordinal, NativeType: item.Kind, RawJSON: raw, NativeIdentity: item.ItemID}, 0
 	}
+}
+
+// dshNativeTurnKey derives the stable turn identity from DSH's native turn
+// number. Positional turn indices remain only as a fallback for files without
+// turn boundary metadata.
+func dshNativeTurnKey(turn int) string {
+	if turn <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("native-turn:%d", turn)
 }
 
 // dshCanonicalTurnEndReason maps DSH's TurnEndReason union to the canonical

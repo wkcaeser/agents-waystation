@@ -37,6 +37,14 @@ or sequentially after the preceding patches) validates applicability. The
 current working tree's `dsh-client-modules` and `dsh-client-ui-conversation`
 bundles are exactly pristine 0.3.0-rc.3 + these patches in order.
 
+[`../INTEGRITY.json`](../INTEGRITY.json) records the SHA-256 of every file in
+the patched tree. `node scripts/check-vendor-integrity.mjs` (also run by
+`make check` and the client build) fails if `packages/` or `web-shell/` differ
+from it in any way; `make check-vendor-replay` re-mirrors the pinned npm
+release into a temp directory, replays these patches and verifies the result
+against the committed manifest. Regenerate the manifest with
+`node scripts/vendor-dsh.mjs --integrity-only` when the patch sequence changes.
+
 ## Adding or changing a patch
 
 - Any change under `../packages/` or `../web-shell/` must be delivered as a
@@ -48,4 +56,6 @@ bundles are exactly pristine 0.3.0-rc.3 + these patches in order.
 - If an earlier patch changes, re-generate any later patch that depends on the
   same file/line and update this table and the patch headers. Verify the full
   sequence with `git apply --check` and `node scripts/vendor-dsh.mjs
-  --patches-only`; failures must stop the process.
+  --patches-only`; failures must stop the process. Then commit the regenerated
+  `../INTEGRITY.json` and confirm `node scripts/check-vendor-integrity.mjs`
+  passes.

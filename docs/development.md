@@ -55,13 +55,13 @@ scripts/                      # build, check, version, release and e2e helpers
 | `src/packages/protocol/proto` | Protobuf definitions for the v2 protocol |
 | `src/packages/protocol/gen` | Generated Go and TypeScript bindings (tracked) |
 | `src/packages/client-core` | WTP v2 event log, fold, sync controller and socket; platform contract shared with the shell |
-| `src/apps/client/src` | `aw.services` integration layer, DSH session contract, services, DSH event mapping and Waystation surfaces |
+| `src/apps/client/src` | `aw.services` integration layer (`aw-services.client.ts` entry plus `aw-services/` modules), DSH session contract, services, DSH event mapping and Waystation surfaces |
 | `src/apps/client/vendor/dsh` | Vendored DeepSeek Harness Web 0.3.0-rc.3 packages, web shell and recorded patches |
 | `src/apps/shell-desktop/src-tauri` | Tauri Rust host, window/tray code, desktop Connector sidecar |
 | `src/apps/client/connect.html`, `shell.html`, `settings.html` | Shell-only Connect screen, frameless title bar, local settings |
 | `deploy/` | Single-node and production Compose files, installers, Dockerfiles |
 | `e2e/v2` | Playwright integration tests and global setup/teardown |
-| `scripts/` | `check_repo.py`, `check-connect-oauth.mjs`, `version.py`, `vendor-dsh.mjs`, `aw-boot-audit.mjs`, `build-sidecar.sh`, `android-patch-manifest.mjs`, `e2e-stack.sh`, artifact manifest helper |
+| `scripts/` | `check_repo.py`, `check-connect-oauth.mjs`, `version.py`, `vendor-dsh.mjs`, `check-vendor-integrity.mjs`, `aw-boot-audit.mjs`, `test-build-budget.mjs`, `build-sidecar.sh`, `android-patch-manifest.mjs`, `e2e-stack.sh`, artifact manifest helper |
 
 ## Build
 
@@ -78,7 +78,10 @@ runtime in the product. The build emits `index.html` with the `__DSH_BOOT__`
 graph, one `plugins/<id>/` package per DSH graph package, the `aw.services` and
 gateway-shim bundles, `shell/` assets, `connect.html`, `shell.html`,
 `settings.html`, `client-config.js`, `sw.js` and `icon.png`. It reports entry
-counts, gzip sizes and the 2 MB first-screen budget summary.
+counts, gzip sizes and the 2 MB first-screen budget summary. A production build
+exits non-zero when the first-screen gzip total (HTML + shell + eager plugins)
+exceeds 2 MB; pass `--allow-budget-overrun` only for an intentional, reviewed
+increase. `--dev` builds report an overrun as a warning but never fail.
 
 `client-config.js` carries build-time client settings and is generated, never
 edited. A fork (or a private build) can override them through the environment:
@@ -106,11 +109,20 @@ node scripts/vendor-dsh.mjs --version 0.3.0-rc.3
 
 The mirror script applies `patches/*.patch` automatically in filename order
 after mirroring; `--patches-only` reapplies them to an existing tree and `--out`
-targets a scratch directory. See `src/apps/client/vendor/dsh/README.md` for the
-mirror and patch policy; never edit a mirrored package outside a recorded patch
-file. The client boot audit serves a built `dist` against a mock API and opens
+targets a scratch directory. It also writes `vendor/dsh/INTEGRITY.json`, the
+SHA-256 manifest of the final patched tree under `packages/` and `web-shell/`.
+Every build verifies the checked-in tree against that manifest offline and
+refuses to build on a mismatch; `make check-vendor` runs the same check, and
+`make check-vendor-replay` re-mirrors the pinned npm release and replays the
+patches into a temporary directory for a network-backed end-to-end check. See
+`src/apps/client/vendor/dsh/README.md` for the mirror and patch policy; never
+edit a mirrored package outside a recorded patch file or after the integrity
+manifest is written. The client boot audit serves a built `dist` against a mock
+API and opens
 `/?bootAudit=1` in Playwright to report entry activation, boot errors, mounted
-slots and root-UI rendering:
+slots and root-UI rendering. With `?bootAudit=1` the page exposes the
+`aw.services` Cordis context (`__AW_CTX__`), and the audit waits for that
+context and its entry fibers to settle instead of sampling too early:
 
 ```bash
 node scripts/aw-boot-audit.mjs --dist src/apps/client/dist
@@ -135,8 +147,12 @@ and bundle recipes.
 
 | Target | Effect |
 | --- | --- |
-| `make check` | Repository/Connect-PKCE checks, artifact-manifest tests, version check, buf lint plus generated-code drift, Go tests/vet, TypeScript typechecks and Vitest suites |
+| `make check` | Repository/Connect-PKCE checks, artifact-manifest tests, vendor integrity (offline), first-screen budget-gate tests, version check, buf lint plus generated-code drift, Go tests/vet, TypeScript typechecks and Vitest suites |
 | `make test` | Go tests/vet plus TypeScript typecheck and unit tests |
+| `make test-race` | Go tests with the race detector; pass `WAYSTATION_TEST_DB_URL` for database-backed tests |
+| `make check-vendor` | Verify the vendored DSH tree against `vendor/dsh/INTEGRITY.json` (offline) |
+| `make check-vendor-replay` | Mirror the pinned DSH release from npm into a temp directory, replay patches and verify against the committed manifest (network; no repo writes) |
+| `make check-boot` | Production client build followed by the Playwright boot audit (needs Chromium) |
 | `make build` | Server, Connector and web client |
 | `make db-up` / `make db-down` | Start/stop development PostgreSQL and Redis |
 | `make dev-server` / `make dev-connector` | Run the server or Connector with values from `.env` |
@@ -223,11 +239,12 @@ it. `make fmt` formats both Go and `.proto` sources.
 
 | Layer | Command | Notes |
 | --- | --- | --- |
-| Repository, version, protocol | `make check` | Runs `scripts/check_repo.py`, the artifact-manifest tests, the Connect Google hand-off check, `version-check`, `protocol-check`, and then `make test` |
-| Go | `go test ./src/services/server/...` and `go test ./src/services/connector/...` | `make test` also runs `go vet` in both modules; database tests need `WAYSTATION_TEST_DB_URL` |
-| TypeScript | `make test` | Typechecks the protocol bindings, client-core and client, then runs the client-core and client Vitest suites (77 and 163 tests respectively) |
-| Client boot audit | `node scripts/aw-boot-audit.mjs` | Boots the built dist against a mock API and checks entry activation, boot errors and mounted slots |
-| Integration / E2E | `make e2e` | Playwright suite in `e2e/v2`; requires the isolated stack described below and `e2e/README.md`. The current suite passes 31 tests |
+| Repository, version, protocol | `make check` | Runs `scripts/check_repo.py`, the artifact-manifest tests, the Connect Google hand-off check, `make check-vendor`, the first-screen budget-gate tests, `version-check`, `protocol-check`, and then `make test` |
+| Go | `go test ./src/services/server/...` and `go test ./src/services/connector/...` | `make test` also runs `go vet` in both modules; database tests need `WAYSTATION_TEST_DB_URL`; `make test-race` runs the same suites with the race detector |
+| TypeScript | `make test` | Typechecks the protocol bindings, client-core and client, then runs the client-core and client Vitest suites (including search, push settings, routing/URL sync, slot lifecycle, accessibility and fatal-connection tests) |
+| Client boot audit | `node scripts/aw-boot-audit.mjs` or `make check-boot` | Boots the built dist against a mock API and checks entry activation, boot errors and mounted slots; CI runs desktop and phone viewports |
+| Vendor integrity | `make check-vendor` / `make check-vendor-replay` | Offline final-tree hash check; network mirror + patch replay into a temp directory |
+| Integration / E2E | `make e2e` | Playwright suite in `e2e/v2`; requires the isolated stack described below and `e2e/README.md` |
 | Platform smoke | Manual | Desktop on Windows/macOS and Android on an emulator or device; not covered by the public CI |
 
 The Playwright suite needs an isolated server, Connector, mock LLM and DSH Web:
@@ -263,17 +280,20 @@ mock steering and 15-second slow turns.
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | Push to `main`, pull request, manual | `check` (repository/version/protocol, Go tests/vet, TypeScript checks/tests against a PostgreSQL service), `docker-smoke` (build the image, Compose up, `/readyz`, `/healthz`, register and pairing-code probe), and Go cross-builds for five targets: `windows/amd64`, `darwin/amd64`, `darwin/arm64`, `linux/amd64`, `linux/arm64` |
+| `.github/workflows/ci.yml` | Push to `main`, pull request, manual | `check` (repository/version/protocol, vendor integrity, budget-gate tests, Go tests/vet, TypeScript checks/tests against a PostgreSQL service), `race` (Go race tests with PostgreSQL), `boot-audit` (production client build plus Playwright boot audits at desktop and phone viewports), `vendor-replay` (npm mirror and patch replay into a temp dir), `docker-smoke` (build the image, Compose up, `/readyz`, `/healthz`, register and pairing-code probe), and Go cross-builds for five targets: `windows/amd64`, `darwin/amd64`, `darwin/arm64`, `linux/amd64`, `linux/arm64` |
 | `.github/workflows/release.yml` | Manual dispatch with a tag, or a pushed `v*` tag | Validates that `version.json` equals the tag, runs `make check`, builds server and Connector binaries for six `GOOS`/`GOARCH` targets (adding `windows/arm64` to the CI matrix), writes `artifact-manifest.json` and `SHA256SUMS`, and creates a **draft** GitHub release |
+| `.github/workflows/e2e.yml` | Manual dispatch only | Runs the full Playwright `e2e/v2` suite on the self-hosted `waystation-e2e` runner (or a focused `specs` list); requires Docker Compose, built client, installed DSH with web/headless profiles, and `codex`/`claude` on `PATH` |
 | `.github/workflows/desktop-mobile.yml` | Manual dispatch (`all`, `both`, `windows`, `android`, or `macos`) | Windows, macOS, and arm64 Android Tauri builds; artifacts are unsigned (Windows/macOS) or signed with the shared preview (debug) keystore (Android) and are **not** attached to the release automatically |
 | `.github/workflows/codeql.yml` | Push to `main`, pull request, weekly schedule | CodeQL analysis for Go and JavaScript/TypeScript with the vendored DSH tree ignored |
 
 The release job requires `docs/releases/<tag>.md` and uses it as the release
 body. It fails if the file is missing.
 
-**The public CI does not run the Playwright E2E suite.** Those tests need the
-isolated stack above, a mock harness, and ports that are not part of the CI
-service container. Run them locally or on a dedicated test machine.
+**The public pull-request CI does not run the full Playwright E2E suite.** It
+does run the offline boot audit inside the `boot-audit` job. The full
+`e2e/v2` suite needs the isolated stack above, a mock harness and real DSH,
+Codex and Claude installations, so it runs only through the manual `e2e.yml`
+workflow on the self-hosted `waystation-e2e` runner or locally.
 
 **Desktop packaging is manual.** The desktop-mobile workflow builds Windows,
 macOS, and Android artifacts on demand (`all` and `both` currently build all

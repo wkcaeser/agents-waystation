@@ -20,10 +20,19 @@ func newV2TestPeer() *wsPeer {
 
 func newV2TestRuntime(t *testing.T, index *Index) *Runtime {
 	t.Helper()
-	return NewRuntime(Config{
+	return newV2TestRuntimeWithConfig(t, index, nil)
+}
+
+func newV2TestRuntimeWithConfig(t *testing.T, index *Index, mutate func(*Config)) *Runtime {
+	t.Helper()
+	cfg := Config{
 		CodexHome: t.TempDir(), ClaudeHome: t.TempDir(), DSHHome: t.TempDir(),
 		WorkspaceRoots: []string{t.TempDir()},
-	}, State{DeviceID: "dev-1"}, index, faultLogger())
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	return NewRuntime(cfg, State{DeviceID: "dev-1"}, index, faultLogger())
 }
 
 // nextV2Frame reads one queued v2 frame or fails the test.

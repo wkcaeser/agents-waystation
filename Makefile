@@ -3,12 +3,19 @@ PNPM ?= pnpm
 NPM ?= npm
 BUF ?= buf
 PROTO_PATH = PATH="$(CURDIR)/node_modules/.bin:$(shell $(GO) env GOPATH)/bin:$$PATH"
+BOOT_AUDIT_PORT ?= 18222
+BOOT_AUDIT_OUT ?= /tmp/aw-boot-audit
+VENDOR_VERSION = $(shell node -p "require('./src/apps/client/vendor/dsh/VERSIONS.json').release")
 
-.PHONY: help docker-up docker-down docker-prune docker-logs check fmt test e2e e2e-perf e2e-soak chaos audit drill-rollback v2-probe protocol protocol-check version-check build build-server build-connector build-client desktop-sidecar desktop-build dev dev-server dev-connector db-up db-down clean
+.PHONY: help docker-up docker-down docker-prune docker-logs check fmt test test-race check-vendor check-vendor-replay check-boot e2e e2e-perf e2e-soak chaos audit drill-rollback v2-probe protocol protocol-check version-check build build-server build-connector build-client desktop-sidecar desktop-build dev dev-server dev-connector db-up db-down clean
 
 help:
-	@echo "make check           repo/Connect-PKCE checks + version + Go tests + TypeScript + protocol drift"
+	@echo "make check           repo/Connect-PKCE checks + vendor integrity + budget gate + version + Go tests + TypeScript + protocol drift"
 	@echo "make test            Go unit tests + TypeScript typecheck/tests"
+	@echo "make test-race       Go tests with the race detector (WAYSTATION_TEST_DB_URL passes through)"
+	@echo "make check-vendor    verify vendored DSH tree matches vendor/dsh/INTEGRITY.json (offline)"
+	@echo "make check-vendor-replay  re-mirror DSH from npm into a temp dir, replay patches, verify (network; no repo writes)"
+	@echo "make check-boot      production client build + Playwright boot audit (needs Chromium)"
 	@echo "make e2e             Playwright integration suite (needs the isolated test stack)"
 	@echo "make e2e-perf        seed a 10k-event session and measure first paint P50/P95"
 	@echo "make e2e-soak        disconnect/reconnect soak (default 25 iterations)"
@@ -43,6 +50,8 @@ check:
 	python3 scripts/check_repo.py
 	python3 scripts/test_artifact_manifest.py
 	node scripts/check-connect-oauth.mjs
+	@$(MAKE) check-vendor
+	node scripts/test-build-budget.mjs
 	@$(MAKE) version-check
 	@$(MAKE) protocol-check
 	@$(MAKE) test
@@ -57,6 +66,37 @@ test:
 	$(PNPM) --filter @waystation/client check
 	$(PNPM) --filter @waystation/client-core test
 	$(PNPM) --filter @waystation/client test
+
+# Go race detector tests. WAYSTATION_TEST_DB_URL (pointing at a disposable
+# PostgreSQL database) and other test environment variables pass through from
+# the caller's environment; the server tests isolate themselves in unique schemas.
+test-race:
+	$(GO) test -race ./src/services/server/...
+	$(GO) test -race ./src/services/connector/...
+
+# Offline final-tree check: recompute SHA-256 of every file under
+# src/apps/client/vendor/dsh/{packages,web-shell} and compare with
+# INTEGRITY.json. Fails on inline edits, missing files or extra files.
+check-vendor:
+	node scripts/check-vendor-integrity.mjs
+
+# Network check: mirror the recorded DSH release from npm into a scratch
+# directory, replay every patches/*.patch there, then verify the result against
+# the committed INTEGRITY.json. Never writes into the repository.
+check-vendor-replay:
+	@set -eu; \
+		tmp="$$(mktemp -d "$${TMPDIR:-/tmp}/aw-vendor-replay.XXXXXX")"; \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		echo "[check-vendor-replay] mirroring DSH $(VENDOR_VERSION) into $$tmp"; \
+		node scripts/vendor-dsh.mjs --version "$(VENDOR_VERSION)" --out "$$tmp"; \
+		node scripts/check-vendor-integrity.mjs --dir "$$tmp" --manifest src/apps/client/vendor/dsh/INTEGRITY.json
+
+# Production client build (budget gate enforced) followed by the Playwright
+# boot audit against the script's own mock API. Needs Chromium:
+#   pnpm exec playwright install chromium
+check-boot:
+	$(PNPM) --filter @waystation/client build
+	node scripts/aw-boot-audit.mjs --dist src/apps/client/dist --port $(BOOT_AUDIT_PORT) --out $(BOOT_AUDIT_OUT) --timeout 20000
 
 # V2 conversation-event Playwright suite (e2e/v2). Requires the isolated stack:
 #   ./scripts/e2e-stack.sh reset

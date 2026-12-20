@@ -24,9 +24,13 @@ type clientConnV2 struct {
 	userID   string
 	deviceID string
 	reqID    string
-	send     chan []byte
-	done     chan struct{}
-	closeOne sync.Once
+	// remoteIP/userAgent capture the upgrade request for best-effort audit
+	// attribution; both may be empty in tests or synthetic connections.
+	remoteIP  string
+	userAgent string
+	send      chan []byte
+	done      chan struct{}
+	closeOne  sync.Once
 	// rateLimitStrikes is only touched by the read loop.
 	rateLimitStrikes int
 
@@ -176,24 +180,30 @@ func newConnectorConnV2(ws *websocket.Conn, hostID, userID, deviceID string) *co
 	}
 }
 
-func (c *connectorConnV2) enqueue(frame *waystationv2.ServerToConnectorFrame) {
+// enqueue hands one frame to the connector writer without blocking. It reports
+// whether the frame was accepted into the writer queue; callers that change
+// durable command state must not claim "dispatched" when this returns false.
+func (c *connectorConnV2) enqueue(frame *waystationv2.ServerToConnectorFrame) bool {
 	if c == nil || frame == nil {
-		return
+		return false
 	}
 	select {
 	case <-c.done:
-		return
+		return false
 	default:
 	}
 	data, err := proto.Marshal(frame)
 	if err != nil {
-		return
+		return false
 	}
 	select {
 	case c.send <- data:
+		return true
 	case <-c.done:
+		return false
 	default:
 		c.close(websocket.StatusPolicyViolation, "slow connector")
+		return false
 	}
 }
 
@@ -296,42 +306,159 @@ func (c *connectorConnV2) takeBackfillPending(sessionID string) bool {
 	return pending
 }
 
-// v2Subscription is one browser's view of one session. The mutex is held while
-// the subscribe handler computes the initial window and is acquired by live
-// broadcasts, which gives strict "snapshot/replay first, then live seq" order
-// without a race.
+const (
+	// v2SubPendingMaxFrames / v2SubPendingMaxBytes bound the frames buffered
+	// while a subscription's initial snapshot/replay is in flight. Live
+	// broadcasts only append to this buffer and never wait on the network, so a
+	// slow subscriber cannot stall ingest; an overflow closes the socket so the
+	// client reconnects and resyncs instead of silently missing events.
+	v2SubPendingMaxFrames = 256
+	v2SubPendingMaxBytes  = 2 * 1024 * 1024
+)
+
+// v2Subscription is one browser's view of one session. A subscribe registers
+// it inactive with a bounded pending buffer while the handler reads and sends
+// the initial snapshot/replay. Live broadcasts append to the buffer (or to the
+// socket once active) without blocking; finish(headSeq) atomically activates
+// the subscription, publishes the watermark and flushes buffered frames in
+// order, dropping timeline events already covered by the snapshot/replay.
 type v2Subscription struct {
 	mu        sync.Mutex
 	sessionID string
 	conn      *clientConnV2
 	lastSeq   int64
-	// active is true once the initial snapshot/replay has been published; live
-	// broadcasts are only delivered to an active subscription.
+	// active is true once the initial snapshot/replay has been published and
+	// buffered live frames have been flushed.
 	active bool
-	// unlocked guards against double unlock on error paths.
-	unlocked bool
+	// closed is true when the subscription failed or overflowed; broadcasts
+	// skip it.
+	closed       bool
+	pending      []*waystationv2.ServerFrame
+	pendingBytes int
 }
 
-// finish publishes the replay high-water mark and releases the lock.
-func (s *v2Subscription) finish(headSeq int64) {
-	if s == nil || s.unlocked {
+// bufferLocked appends one frame while the subscription is still inactive.
+// It returns false when the bounded pending buffer overflowed; the caller then
+// closes the connection so the client reconnects and resyncs.
+func (s *v2Subscription) bufferLocked(frame *waystationv2.ServerFrame) bool {
+	if s == nil || frame == nil {
+		return true
+	}
+	size := proto.Size(frame) + 64
+	if len(s.pending) >= v2SubPendingMaxFrames || s.pendingBytes+size > v2SubPendingMaxBytes {
+		s.closed = true
+		s.pending = nil
+		s.pendingBytes = 0
+		return false
+	}
+	s.pending = append(s.pending, frame)
+	s.pendingBytes += size
+	return true
+}
+
+// observeSnapshotLocked advances the watermark to the seqs a snapshot already
+// covers so a subsequent live broadcast cannot re-send events the snapshot
+// carried. Snapshots are full-window replacements, so everything at or below
+// their head is represented.
+func (s *v2Subscription) observeSnapshotLocked(snapshot *waystationv2.SnapshotFrame) {
+	if s == nil || snapshot == nil {
 		return
+	}
+	if to := snapshot.GetToSeq(); to > s.lastSeq {
+		s.lastSeq = to
+	}
+	if coverage := snapshot.GetCoverage(); coverage != nil && coverage.GetLatestSeq() > s.lastSeq {
+		s.lastSeq = coverage.GetLatestSeq()
+	}
+}
+
+// deliverFrameLocked enqueues one frame on an active subscription, filtering
+// EventsFrames by the watermark so a broadcast can never duplicate an event
+// already covered by the snapshot/replay. enqueue is non-blocking, so holding
+// the subscription mutex here never applies backpressure to ingest.
+func (s *v2Subscription) deliverFrameLocked(frame *waystationv2.ServerFrame) {
+	if s == nil || frame == nil || s.conn == nil {
+		return
+	}
+	switch body := frame.GetBody().(type) {
+	case *waystationv2.ServerFrame_Events:
+		events := body.Events.GetEvents()
+		filtered := make([]*waystationv2.ConversationEvent, 0, len(events))
+		for _, event := range events {
+			if event.GetSeq() <= s.lastSeq {
+				continue
+			}
+			filtered = append(filtered, event)
+			s.lastSeq = event.GetSeq()
+		}
+		if len(filtered) == 0 {
+			return
+		}
+		if len(filtered) == len(events) {
+			s.conn.enqueue(frame)
+			return
+		}
+		s.conn.enqueue(&waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Events{Events: &waystationv2.EventsFrame{
+			SessionId: body.Events.GetSessionId(), Events: filtered,
+		}}})
+	case *waystationv2.ServerFrame_Snapshot:
+		s.conn.enqueue(frame)
+		s.observeSnapshotLocked(body.Snapshot)
+	default:
+		s.conn.enqueue(frame)
+	}
+}
+
+// finish publishes the replay/snapshot high-water mark, activates the
+// subscription and flushes buffered frames in order. It returns false when the
+// subscription was already closed/overflowed or activated earlier.
+func (s *v2Subscription) finish(headSeq int64) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.closed || s.active {
+		s.mu.Unlock()
+		return false
 	}
 	if headSeq > s.lastSeq {
 		s.lastSeq = headSeq
 	}
-	s.active = true
-	s.unlocked = true
+	pending := s.pending
+	s.pending = nil
+	s.pendingBytes = 0
+	if !s.closed {
+		for _, frame := range pending {
+			s.deliverFrameLocked(frame)
+		}
+	}
+	activated := !s.closed
+	s.active = activated
+	s.mu.Unlock()
+	return activated
+}
+
+// abandon disables the subscription without publishing a watermark (subscribe
+// failed) and drops any buffered frames.
+func (s *v2Subscription) abandon() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.active = false
+	s.pending = nil
+	s.pendingBytes = 0
 	s.mu.Unlock()
 }
 
-// abandon releases the lock without publishing a watermark (subscribe failed).
-func (s *v2Subscription) abandon() {
-	if s == nil || s.unlocked {
+// closeSlowSubscriber drops the socket of a subscriber whose pending buffer
+// overflowed so the client reconnects and resyncs.
+func closeSlowSubscriber(sub *v2Subscription) {
+	if sub == nil || sub.conn == nil {
 		return
 	}
-	s.unlocked = true
-	s.mu.Unlock()
+	sub.conn.close(websocket.StatusPolicyViolation, "slow subscriber")
 }
 
 // v2Hub is the additive v2 broadcast table. It does not replace or mutate the
@@ -342,13 +469,17 @@ type v2Hub struct {
 	clients    map[string]map[*clientConnV2]struct{}
 	connectors map[string]*connectorConnV2
 	subs       map[string]map[*v2Subscription]struct{}
+	// frameByteBudget bounds one outbound EventsFrame payload; set from the
+	// server's MaxFrameBytes at construction.
+	frameByteBudget int
 }
 
 func newV2Hub() *v2Hub {
 	return &v2Hub{
-		clients:    map[string]map[*clientConnV2]struct{}{},
-		connectors: map[string]*connectorConnV2{},
-		subs:       map[string]map[*v2Subscription]struct{}{},
+		clients:         map[string]map[*clientConnV2]struct{}{},
+		connectors:      map[string]*connectorConnV2{},
+		subs:            map[string]map[*v2Subscription]struct{}{},
+		frameByteBudget: sessionWindowMaxBytes,
 	}
 }
 
@@ -443,18 +574,24 @@ func (h *v2Hub) ConnectorCapabilities(hostID string) []string {
 	return append([]string(nil), c.capabilities...)
 }
 
-// Subscribe registers a session subscription and returns it with its mutex
-// locked. The caller must call finish or abandon exactly once.
+// Subscribe registers a session subscription in the inactive/pending state.
+// Live broadcasts are buffered until the caller finishes the initial
+// snapshot/replay and calls finish or abandon. The caller must call finish or
+// abandon exactly once.
 func (h *v2Hub) Subscribe(c *clientConnV2, sessionID string) *v2Subscription {
 	sub := &v2Subscription{sessionID: sessionID, conn: c, lastSeq: -1}
-	sub.mu.Lock()
 	if h == nil || c == nil || sessionID == "" {
 		return sub
 	}
 	// Replace an earlier subscription of the same connection so a re-subscribe
 	// (for example after resync) cannot double-deliver.
-	if old := c.subs[sessionID]; old != nil {
+	c.mu.Lock()
+	old := c.subs[sessionID]
+	c.subs[sessionID] = sub
+	c.mu.Unlock()
+	if old != nil {
 		h.removeSub(old)
+		old.abandon()
 	}
 	h.mu.Lock()
 	if h.subs[sessionID] == nil {
@@ -462,9 +599,6 @@ func (h *v2Hub) Subscribe(c *clientConnV2, sessionID string) *v2Subscription {
 	}
 	h.subs[sessionID][sub] = struct{}{}
 	h.mu.Unlock()
-	c.mu.Lock()
-	c.subs[sessionID] = sub
-	c.mu.Unlock()
 	return sub
 }
 
@@ -533,7 +667,10 @@ func (h *v2Hub) sessionSubscribers(sessionID string) []*v2Subscription {
 // BroadcastSessionEvents delivers accepted events to the session's subscribers
 // in seq order. Events at or below a subscriber's high-water mark are skipped;
 // a slow consumer is closed (forcing resync) instead of dropping one event and
-// leaving a hole.
+// leaving a hole. While a subscription's initial snapshot/replay is in flight
+// the frames are appended to its bounded pending buffer instead of waiting on
+// the network, so ingest never blocks behind a slow subscriber. Frames are
+// bounded by both the event-count chunk and the configured frame byte budget.
 func (h *v2Hub) BroadcastSessionEvents(sessionID string, events []*waystationv2.ConversationEvent) {
 	if h == nil || len(events) == 0 {
 		return
@@ -542,31 +679,41 @@ func (h *v2Hub) BroadcastSessionEvents(sessionID string, events []*waystationv2.
 	if len(subs) == 0 {
 		return
 	}
+	budget := h.frameByteBudget
+	if budget <= 0 {
+		budget = sessionWindowMaxBytes
+	}
 	for _, sub := range subs {
 		sub.mu.Lock()
-		if !sub.active {
+		if sub.closed {
 			sub.mu.Unlock()
+			continue
+		}
+		if !sub.active {
+			overflowed := false
+			for _, frame := range chunkSessionEventFrames(sessionID, events, budget) {
+				if !sub.bufferLocked(frame) {
+					overflowed = true
+					break
+				}
+			}
+			sub.mu.Unlock()
+			if overflowed {
+				closeSlowSubscriber(sub)
+			}
 			continue
 		}
 		filtered := make([]*waystationv2.ConversationEvent, 0, len(events))
 		highest := sub.lastSeq
 		for _, event := range events {
-			if event.GetSeq() <= sub.lastSeq {
+			if event.GetSeq() <= highest {
 				continue
 			}
 			filtered = append(filtered, event)
-			if event.GetSeq() > highest {
-				highest = event.GetSeq()
-			}
+			highest = event.GetSeq()
 		}
-		for start := 0; start < len(filtered); start += sessionEventChunk {
-			end := start + sessionEventChunk
-			if end > len(filtered) {
-				end = len(filtered)
-			}
-			sub.conn.enqueue(&waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Events{Events: &waystationv2.EventsFrame{
-				SessionId: sessionID, Events: filtered[start:end],
-			}}})
+		for _, frame := range chunkSessionEventFrames(sessionID, filtered, budget) {
+			sub.conn.enqueue(frame)
 		}
 		if highest > sub.lastSeq {
 			sub.lastSeq = highest
@@ -576,17 +723,29 @@ func (h *v2Hub) BroadcastSessionEvents(sessionID string, events []*waystationv2.
 }
 
 // BroadcastSessionFrame delivers a non-timeline frame (runtime, queue, snapshot
-// refresh) to the session's subscribers while holding each subscription lock,
-// so it cannot overtake an in-flight replay.
+// refresh) to the session's subscribers. For an active subscription it is
+// enqueued immediately; for one whose initial snapshot/replay is still in
+// flight it joins the bounded pending buffer in arrival order.
 func (h *v2Hub) BroadcastSessionFrame(sessionID string, frame *waystationv2.ServerFrame) {
 	if h == nil || frame == nil {
 		return
 	}
 	for _, sub := range h.sessionSubscribers(sessionID) {
 		sub.mu.Lock()
-		if sub.active {
-			sub.conn.enqueue(frame)
+		if sub.closed {
+			sub.mu.Unlock()
+			continue
 		}
+		if !sub.active {
+			if !sub.bufferLocked(frame) {
+				sub.mu.Unlock()
+				closeSlowSubscriber(sub)
+				continue
+			}
+			sub.mu.Unlock()
+			continue
+		}
+		sub.deliverFrameLocked(frame)
 		sub.mu.Unlock()
 	}
 }

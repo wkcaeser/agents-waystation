@@ -82,7 +82,7 @@ func TestSessionReadCursorIsOwnerScopedMonotonicAndClamped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions, err := store.ListSessions(ctx, fixture.user.ID, "", 100)
+	sessions, _, err := store.ListSessions(ctx, fixture.user.ID, "", "", 100, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestSessionReadCursorIsOwnerScopedMonotonicAndClamped(t *testing.T) {
 		t.Fatalf("regressing read = %d %v", rec.Code, payload)
 	}
 
-	sessions, err = store.ListSessions(ctx, fixture.user.ID, "", 100)
+	sessions, _, err = store.ListSessions(ctx, fixture.user.ID, "", "", 100, "")
 	if err != nil {
 		t.Fatal(err)
 	}

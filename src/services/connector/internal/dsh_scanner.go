@@ -7,8 +7,31 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 )
+
+const dshSupportedSessionVersion = 4
+
+// dshSessionFilePattern matches DSH session files across format versions:
+// session.v4.jsonl.zstd today, and future session.vN.jsonl or .jsonl.zstd.
+var dshSessionFilePattern = regexp.MustCompile(`^session\.v(\d+)\.jsonl(\.zstd)?$`)
+
+// classifyDSHSessionFile reports whether a filename is a DSH session file and
+// whether this Connector build can parse it. Known-but-unsupported versions are
+// reported instead of being silently ignored and treated as a missing session.
+func classifyDSHSessionFile(name string) (version int, supported, known bool) {
+	match := dshSessionFilePattern.FindStringSubmatch(name)
+	if match == nil {
+		return 0, false, false
+	}
+	parsed, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, false, false
+	}
+	return parsed, parsed == dshSupportedSessionVersion && match[2] == ".zstd", true
+}
 
 // DSHScanner owns the in-memory DSH session index. DSH v4 files are
 // zstd-compressed JSONL and may be rewritten wholesale, so v1 decompresses the
@@ -44,6 +67,10 @@ type DSHScanner struct {
 	// webAttachments advertises image prompts when the DSH Web controller is
 	// configured; the headless CLI path does not accept inline images.
 	webAttachments bool
+	// unsupported records known DSH session files this build cannot parse
+	// (for example a future session.v5.jsonl.zstd), keyed by version label.
+	unsupported     map[string]string
+	unsupportedLogs map[string]struct{}
 }
 
 func NewDSHScanner(cfg Config, state State, index *Index, probeFn dshProbeFunc, bridgeProbe ...func(context.Context) dshBridgeCapabilities) (*DSHScanner, error) {
@@ -51,6 +78,7 @@ func NewDSHScanner(cfg Config, state State, index *Index, probeFn dshProbeFunc, 
 		cfg: cfg, state: state, index: index, probeFn: probeFn,
 		byID: map[string]*ParsedSession{}, byPath: map[string]*ParsedSession{},
 		hidden: map[string]struct{}{}, classified: map[string]struct{}{},
+		unsupported: map[string]string{}, unsupportedLogs: map[string]struct{}{},
 	}
 	if len(bridgeProbe) > 0 {
 		scanner.bridgeProbe = bridgeProbe[0]
@@ -105,6 +133,10 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 	capabilities := capabilitySet{
 		catalog: catalogRevision != "", control: control, resume: resume,
 		steer: control && !bridge.Configured,
+		// The Desktop Bridge has no cancel/turn-interrupt RPC, so Stop cannot
+		// be honored for a bridge-owned session. Do not advertise interrupt
+		// while the bridge owns DSH prompts.
+		interruptDisabled: bridge.Configured,
 		// Only a probed Bridge attachment capability may advertise this. A
 		// text-only bridge must never make the UI offer an image send.
 		attachments: (bridge.Configured && bridge.Send && bridge.Attachments) || s.webAttachments,
@@ -116,21 +148,42 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 		CatalogJson: catalogJSON, ConfigRevision: catalogRevision,
 	}
 	rootExists := false
+	walkIncomplete := false
 	if info, err := os.Stat(root); err == nil && info.IsDir() {
 		rootExists = true
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		walkIncomplete = true
+		slog.Warn("DSH sessions root could not be inspected; keeping previous session states", "root", root, "error", err)
 	}
 	seen := map[string]struct{}{}
 	observedByPath := map[string]string{}
+	unsupportedSeen := false
 	if rootExists {
 		sessionsRoot := filepath.Join(root, "sessions")
 		walkErr := filepath.WalkDir(sessionsRoot, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil || entry == nil {
+			if walkErr != nil {
+				if !errors.Is(walkErr, fs.ErrNotExist) {
+					walkIncomplete = true
+					slog.Warn("DSH session directory walk failed; keeping previous session states", "path", path, "error", walkErr)
+				}
+				return nil
+			}
+			if entry == nil {
 				return nil
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if entry.IsDir() || entry.Name() != "session.v4.jsonl.zstd" {
+			if entry.IsDir() {
+				return nil
+			}
+			version, supported, known := classifyDSHSessionFile(entry.Name())
+			if !known {
+				return nil
+			}
+			if !supported {
+				unsupportedSeen = true
+				s.noteUnsupportedDSHFile(path, version)
 				return nil
 			}
 			if s.index != nil {
@@ -143,6 +196,10 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 			}
 			session, changed, err := s.scanFile(ctx, path)
 			if err != nil || session == nil {
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					walkIncomplete = true
+					slog.Warn("DSH session file could not be read; keeping previous session states", "path", path, "error", err)
+				}
 				return nil
 			}
 			delete(observedByPath, path)
@@ -174,23 +231,28 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 	for _, id := range observedByPath {
 		observed[id] = struct{}{}
 	}
-	for id, session := range s.byID {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		if s.isHidden(id) {
-			// Keep the subagent marker instead of exposing a "missing" row.
-			continue
-		}
-		if _, ok := observed[id]; ok {
-			continue
-		}
-		if session.SourceState != "missing" {
-			missing := *session
-			missing.SourceState = "missing"
-			s.byID[id] = &missing
-			if s.index != nil {
-				_ = s.index.MarkSessionMissing(id)
+	// Only mark unseen sessions missing when the scan actually completed. A
+	// transient permission/I/O failure or an unsupported future DSH file
+	// version must keep the previous state instead of fabricating missing rows.
+	if !walkIncomplete && !unsupportedSeen {
+		for id, session := range s.byID {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			if s.isHidden(id) {
+				// Keep the subagent marker instead of exposing a "missing" row.
+				continue
+			}
+			if _, ok := observed[id]; ok {
+				continue
+			}
+			if session.SourceState != "missing" {
+				missing := *session
+				missing.SourceState = "missing"
+				s.byID[id] = &missing
+				if s.index != nil {
+					_ = s.index.MarkSessionMissing(id)
+				}
 			}
 		}
 	}
@@ -204,6 +266,38 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 	}
 	sort.Slice(result.Sessions, func(i, j int) bool { return result.Sessions[i].UpdatedAtMS > result.Sessions[j].UpdatedAtMS })
 	return result, nil
+}
+
+// noteUnsupportedDSHFile records one known-but-unsupported DSH session file
+// (for example a future v5 format) and logs it once per version so operators
+// see why sessions are not appearing.
+func (s *DSHScanner) noteUnsupportedDSHFile(path string, version int) {
+	if s.unsupported == nil {
+		s.unsupported = map[string]string{}
+	}
+	if s.unsupportedLogs == nil {
+		s.unsupportedLogs = map[string]struct{}{}
+	}
+	label := "v" + strconv.Itoa(version)
+	if _, exists := s.unsupported[label]; !exists {
+		s.unsupported[label] = path
+	}
+	if _, logged := s.unsupportedLogs[label]; logged {
+		return
+	}
+	s.unsupportedLogs[label] = struct{}{}
+	slog.Warn("unsupported DSH session format; upgrade the Connector to read it",
+		"version", label, "path", path, "supportedVersion", dshSupportedSessionVersion)
+}
+
+// UnsupportedFiles returns the known-but-unparseable DSH session files seen by
+// the last scan, keyed by detected version label.
+func (s *DSHScanner) UnsupportedFiles() map[string]string {
+	out := make(map[string]string, len(s.unsupported))
+	for key, value := range s.unsupported {
+		out[key] = value
+	}
+	return out
 }
 
 func (s *DSHScanner) probeFor(ctx context.Context) dshProbe {

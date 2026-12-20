@@ -114,7 +114,8 @@ func buildDSHCatalog(cfg Config, probe dshProbe, bridgeCaps ...dshBridgeCapabili
 		},
 		Capabilities: capabilitySet{
 			control: control, resume: resume, steer: control && !bridge.Configured,
-			attachments: (bridge.Configured && bridge.Attachments && bridge.Send) || probe.WebAttachments,
+			interruptDisabled: bridge.Configured,
+			attachments:       (bridge.Configured && bridge.Attachments && bridge.Send) || probe.WebAttachments,
 		}.catalogCapabilities(),
 	}
 	encoded, err := json.Marshal(catalog)
@@ -251,7 +252,7 @@ func parseDSHHeadlessOutput(output string) (sessionID, lastMessage string, isErr
 }
 
 func dshEnv(dshHome string) []string {
-	env := os.Environ()
+	env := childProcessEnv()
 	if strings.TrimSpace(dshHome) == "" {
 		return env
 	}

@@ -25,10 +25,11 @@ root, and the Android shell loads that page.
   `externalBin` sidecar list.
 - On first launch the Connect screen is pre-filled with the hosted instance
   (`https://aw.wkcaeser.top`) in official builds; tap **更改 / Change server** to
-  use your own. The phone must be able to reach the server: `http://127.0.0.1:8080`
-  means the phone itself, so use the server machine's LAN address or an HTTPS
-  domain. The URL is stored in the WebView's local storage and reused on later
-  launches.
+  use your own. The phone must be able to reach the server over HTTPS (or over
+  `http://` when the server is the phone itself at `localhost`/`127.0.0.1`, which
+  is useful only for local testing). Use the server's HTTPS domain for a LAN
+  server; a bare hostname without a scheme is completed to `https://`. The URL is
+  stored in the WebView's local storage and reused on later launches.
 - After login, the WebView loads the server's web client. It is the same
   responsive UI as the browser and desktop builds, including sessions,
   approvals, steering, queueing, host monitoring and attachments.
@@ -70,9 +71,15 @@ root, and the Android shell loads that page.
 
 ![Mobile session view](images/web-mobile-session.png)
 
-Builds enable cleartext HTTP for LAN/loopback servers by patching the generated
-Gradle manifest placeholder (see the patch step below). Use HTTPS for anything
-beyond a trusted local network.
+Builds **disable cleartext HTTP by default**. The generated Android manifest sets
+`android:usesCleartextTraffic="false"` and a generated `network_security_config`
+permits cleartext only for `localhost` and `127.0.0.1`; every other host must be
+reached over HTTPS (see the patch step below). The Connect screen enforces the
+same rule: it rejects a non-loopback `http://` address and requires `https://`
+for LAN servers. A deployment currently served over plain LAN HTTP must move to
+TLS (or a tunnel) before Android clients can connect; there is no cleartext
+opt-out in the app. For local development, use `http://127.0.0.1:8080` with a
+server on the phone/emulator, or expose an HTTPS tunnel.
 
 ## Prerequisites
 
@@ -120,9 +127,12 @@ pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
 
 `scripts/android-patch-manifest.mjs` is required before building. It:
 
-- sets the generated
-  `manifestPlaceholders["usesCleartextTraffic"]` to `"true"` so a LAN
-  `http://` server works (the template's release default is `false`);
+- disables cleartext HTTP: it sets the generated
+  `manifestPlaceholders["usesCleartextTraffic"]` to `"false"`, writes
+  `network_security_config.xml` with a loopback-only cleartext allowance, and
+  applies `android:usesCleartextTraffic="false"` plus
+  `android:networkSecurityConfig="@xml/network_security_config"` on the
+  manifest `<application>`;
 - installs the Waystation "AW" launcher icons from
   `src/apps/shell-desktop/src-tauri/icons/android`;
 - adds system-bar, display-cutout and IME safe-area insets, `adjustResize`, and
@@ -231,6 +241,9 @@ described in [Development](development.md#version-policy).
 - No native push notifications: there is no FCM integration, so the shell does
   not deliver notifications while the app is not running.
 - No Connector sidecar on Android; the phone is a viewer/controller, not a host.
+- No cleartext for LAN servers: `http://` is accepted only for
+  `localhost`/`127.0.0.1`, so a legacy plain-HTTP LAN deployment needs TLS or a
+  tunnel (or local port forwarding for development).
 - The UI is Chinese-first (`zh-CN`); English coverage is partial.
 - Downloads are written to the destination chosen in the system "save as" picker
   (falling back to `DownloadManager`'s public `Download/` directory), not to the

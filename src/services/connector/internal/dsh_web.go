@@ -438,19 +438,31 @@ func (c *dshWebClient) prompt(ctx context.Context, nativeID, text, requestID str
 // queue row's client item id) becomes the native user message's rpc id, so the
 // durable user/message correlates with the queue row it came from.
 func (c *dshWebClient) steer(ctx context.Context, nativeID, text, requestID string, images []dshWebImage) error {
-	if strings.TrimSpace(requestID) == "" {
-		requestID = uuid.NewString()
-	}
 	return c.promptMode(ctx, nativeID, text, requestID, images, "steer")
+}
+
+// dshWebPromptRequestID turns a stable command/client message id into the
+// requestId DSH Web uses to deduplicate prompts. UUID-formatted ids are kept
+// verbatim; any other stable id (for example a queue "req_..." id) maps to a
+// deterministic UUIDv5 instead of a fresh random UUID, so redelivering the
+// same logical prompt produces the same requestId and DSH does not queue a
+// duplicate turn. Only an empty id generates a fresh UUID.
+func dshWebPromptRequestID(requestID string) string {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return uuid.NewString()
+	}
+	if _, err := uuid.Parse(requestID); err == nil {
+		return requestID
+	}
+	return stableUUID("dsh-web-prompt-request", requestID)
 }
 
 func (c *dshWebClient) promptMode(ctx context.Context, nativeID, text, requestID string, images []dshWebImage, mode string) error {
 	var result struct {
 		Accepted bool `json:"accepted"`
 	}
-	if _, err := uuid.Parse(strings.TrimSpace(requestID)); err != nil {
-		requestID = uuid.NewString()
-	}
+	requestID = dshWebPromptRequestID(requestID)
 	content := make([]map[string]string, 0, 1+len(images))
 	if strings.TrimSpace(text) != "" {
 		content = append(content, map[string]string{"type": "text", "text": text})

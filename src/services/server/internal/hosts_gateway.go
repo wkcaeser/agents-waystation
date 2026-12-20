@@ -43,13 +43,16 @@ func newGatewayRuntime(s *Server) *gatewayRuntime {
 func (g *gatewayRuntime) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /portal", g.portal.Index)
 	mux.HandleFunc("GET /portal/login", g.portal.LoginPage)
-	mux.HandleFunc("POST /portal/login", g.portal.LoginSubmit)
+	// Portal form posts share the same per-IP scopes and counters as the JSON
+	// API login/register routes so the two entry points cannot multiply the
+	// credential-guessing budget.
+	mux.HandleFunc("POST /portal/login", g.server.limitIP(rateLimitScopeLogin, g.server.rateLimits.Login)(g.portal.LoginSubmit))
 	mux.HandleFunc("POST /portal/logout", g.portal.Logout)
 	// Server-rendered login is the single login entry for navigations; the
 	// fused client at "/" keeps its own login UI for API-driven flows.
 	mux.HandleFunc("GET /login", g.portal.LoginPage)
 	mux.HandleFunc("GET /portal/register", g.portal.RegisterPage)
-	mux.HandleFunc("POST /portal/register", g.portal.RegisterSubmit)
+	mux.HandleFunc("POST /portal/register", g.server.limitIP(rateLimitScopeRegister, g.server.rateLimits.Register)(g.portal.RegisterSubmit))
 	mux.HandleFunc("GET /register", g.portal.RegisterPage)
 	mux.HandleFunc("GET /auth/email/verified", g.portal.EmailVerifiedPage)
 	mux.HandleFunc("GET /auth/google/link", g.portal.GoogleLinkPage)
@@ -128,6 +131,7 @@ func (g *gatewayRuntime) ConfirmGoogleLink(w http.ResponseWriter, r *http.Reques
 	if _, err := g.server.store.MarkEmailVerified(r.Context(), linked.ID); err != nil {
 		g.server.requestLogger(r.Context()).Warn("mark email verified after google link", "error", err)
 	}
+	g.server.audit(r.Context(), linked.ID, auditActionGoogleLink, "user", linked.ID, map[string]any{"provider": "google", "via": "portal"}, r)
 	if appFlow {
 		// A PKCE hand-off returns straight to the app's custom scheme; the
 		// 8-character code page stays the fallback for legacy clients.
@@ -188,6 +192,7 @@ func (g *gatewayRuntime) ListHosts(ctx context.Context, userID string) ([]portal
 func (g *gatewayRuntime) Login(w http.ResponseWriter, r *http.Request, email, password, next string) (string, error) {
 	user, err := g.server.store.GetUserByEmail(r.Context(), email)
 	if err != nil || user.PasswordHash == "" || !g.server.hasher.Verify(user.PasswordHash, password) {
+		g.server.audit(r.Context(), "", auditActionLoginFailed, "user", "", nil, r)
 		return "", ErrInvalidCredentials
 	}
 	device, err := g.server.store.UpsertViewerDevice(r.Context(), user.ID, "", "Web portal", "web")
@@ -200,6 +205,7 @@ func (g *gatewayRuntime) Login(w http.ResponseWriter, r *http.Request, email, pa
 	}
 	g.server.setAuthCookies(w, r, accessToken, refreshToken)
 	g.server.triggerRefreshTokenCleanup()
+	g.server.audit(r.Context(), user.ID, auditActionLogin, "user", user.ID, map[string]any{"via": "password"}, r)
 	g.server.requestLogger(r.Context()).Info("portal login", "user_id", user.ID)
 	return next, nil
 }
@@ -254,17 +260,20 @@ func (g *gatewayRuntime) Register(w http.ResponseWriter, r *http.Request, email,
 	}
 	g.server.setAuthCookies(w, r, accessToken, refreshToken)
 	g.server.triggerRefreshTokenCleanup()
+	g.server.audit(r.Context(), user.ID, auditActionRegister, "user", user.ID, map[string]any{"via": "portal"}, r)
 	g.server.requestLogger(r.Context()).Info("portal register", "user_id", user.ID)
 	g.server.finishRegistration(r.Context(), user)
 	return next, nil
 }
 
 func (g *gatewayRuntime) Logout(w http.ResponseWriter, r *http.Request) {
+	userID := g.server.auditLogoutUserID(r.Context(), r)
 	if refresh := refreshTokenFromRequest(r); refresh != "" {
 		if err := g.server.store.RevokeRefreshFamily(r.Context(), refresh); err != nil {
 			g.server.requestLogger(r.Context()).Warn("portal logout revoke", "error", err)
 		}
 	}
+	g.server.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
 	g.server.clearAuthCookies(w)
 }
 

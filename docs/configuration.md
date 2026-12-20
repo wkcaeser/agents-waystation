@@ -158,6 +158,11 @@ connector pairing 10/min, asset upload 30/min, WebSocket connect 30/min,
 WebSocket commands 120/min per user, and queue operations 30/min per session
 and 60/min per user.
 
+The portal's login and registration form posts share the API scopes above. When
+Redis is configured, each rate-limit call has a 200 ms timeout; a failure opens
+a 5-second circuit breaker and uses the bounded in-memory counter instead of
+stalling requests.
+
 ### Logs, metrics and frames
 
 | Variable | Default | Notes |
@@ -183,6 +188,7 @@ limits and error codes are documented in [Durable send queue](queue.md).
 | --- | --- | --- |
 | `WAYSTATION_VAPID_PUBLIC_KEY` / `WAYSTATION_VAPID_PRIVATE_KEY` | empty | VAPID key pair for browser push. If either is unset, the server generates **ephemeral** keys at startup and warns; existing subscriptions stop working after a restart |
 | `WAYSTATION_VAPID_SUBJECT` | `mailto:admin@example.com` | Subject claim sent with pushes |
+| `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` | empty | Comma-separated extra host patterns appended to the built-in push-service allowlist (`fcm.googleapis.com`, `updates.push.services.mozilla.com`, `*.push.services.mozilla.com`, `web.push.apple.com`, `*.push.apple.com`, `*.notify.windows.com`). A leading `*.` matches subdomains only. Endpoints must be `https://`; IP literals, credentials and local/private names are rejected |
 
 ### Locale
 
@@ -215,7 +221,7 @@ Connector. Its commands:
 | --- | --- |
 | `run` (default) | Scan, stream sessions, execute commands and stay connected |
 | `pair --pair-code <code>` | Pair this machine; `--force` replaces an existing pairing, `--device-name` sets the displayed name |
-| `doctor [--offline]` | Check state directory, token, server reachability and harnesses |
+| `doctor [--offline]` | Check state directory, token, server reachability, harnesses, DSH Web/Bridge configuration, ACP config, watcher health, outbox age and unsupported DSH session formats |
 | `status [--online]` | Show local status; `--online` adds a read-only server check |
 | `harness list` | List detected harnesses and their capabilities |
 | `session list [--limit N]` | List sessions found in local agent stores |
@@ -256,6 +262,7 @@ Where noted, an environment variable is used when the flag is omitted.
 | `--outbox-max-rows` | — | `10000` | Pending frames kept while offline |
 | `--outbox-max-bytes` | `WAYSTATION_CONNECTOR_OUTBOX_MAX_BYTES` | `134217728` (128 MiB) | Pending payload budget |
 | `--host-root` | `WAYSTATION_HOST_ROOT` | — | Read-only host filesystem root (e.g. `/host`) for disk monitoring in Docker |
+| `--notice-max-wait` | `WAYSTATION_NOTICE_MAX_WAIT` | `0` (wait until answered) | Optional cap on how long a no-TTL approval/question notice stays open; when set, an unanswered notice expires with a reason and the harness responder is notified of the timeout |
 
 Additional environment-only settings:
 
@@ -284,7 +291,12 @@ unless an explicit flag enables it.
 | `--dsh-bridge-request-timeout` | — | `30s` | Bounded timeout for one bridge start/create RPC (at most `5m`) |
 
 `waystation-connector dsh-bridge release` hands the DSH Desktop rendezvous back
-to its previous owner.
+to its previous owner. The bridge has no cancel RPC: while a bridge owns DSH
+prompts the Harness does not advertise `interrupt`, an accepted bridge turn
+stays active until the native session settles or a 30-minute timeout, and Stop
+returns an unsupported error. DSH Web-owned sessions persist their ownership
+and fail closed when DSH Web is unavailable instead of falling back to the CLI
+or bridge.
 
 ### Server URL precedence
 
@@ -318,7 +330,7 @@ Pairing persists the URL, so a paired machine only needs
 | ACP | the configured agent command, run with the configured `env` |
 
 The Connector never stores these credentials; it passes its process environment
-to the agent CLIs.
+to the agent CLIs after removing every `WAYSTATION_*` control-plane variable.
 
 ### ACP configuration
 
@@ -386,9 +398,10 @@ The first-run server URL is also build-time configuration
 packages point at the hosted instance; a fork sets the variable to its own
 server, and the value is never a secret. Users can override it at any time on
 the Connect screen (**Change server**), and the choice is stored in the
-WebView's local storage. Android accepts cleartext `http://` for LAN/loopback
-servers; use HTTPS beyond a trusted network. See [Desktop app](desktop.md) and
-[Android app](android.md).
+WebView's local storage. The Android build rejects cleartext traffic by default
+except for `localhost`/`127.0.0.1`; the Connect screen requires `https://` for
+any non-loopback server (bare LAN hosts default to https). See
+[Desktop app](desktop.md) and [Android app](android.md).
 
 ## While the agent is busy
 

@@ -20,9 +20,9 @@ func TestACPManagerMultipleAgentsUniqueDescriptors(t *testing.T) {
 	data := acpConfigJSON(t, map[string]any{
 		"agents": []map[string]any{
 			{"name": "pi", "displayName": "Pi", "command": []string{executable, "-test.run=^$"}, "cwd": root,
-				"env": map[string]string{"WAYSTATION_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": "full"}},
+				"env": map[string]string{"AW_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": "full"}},
 			{"name": "other", "displayName": "Other", "command": []string{executable, "-test.run=^$"}, "cwd": root,
-				"env": map[string]string{"WAYSTATION_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": "no_list"}},
+				"env": map[string]string{"AW_ACP_FAKE_SERVER": "1", "ACP_FAKE_SCENARIO": "no_list"}},
 		},
 	})
 	if err := os.WriteFile(configPath, data, 0o600); err != nil {

@@ -134,6 +134,29 @@ type HarnessDescriptor struct {
 	CatalogJson    string
 	ConfigRevision string
 	Entry          string
+	// NativeCapabilities preserves the native driver's own capability set
+	// before resolveHarnessDrivers merges a bound ACP driver's capabilities
+	// into Capabilities. Runtime routing that executes through the native
+	// driver must consult NativeCapabilities, not the merged union.
+	NativeCapabilities []string
+}
+
+// nativeHasCapability checks the capability advertised by this Harness's own
+// native driver, excluding capabilities contributed by a merged ACP driver.
+func (h *HarnessDescriptor) nativeHasCapability(capability string) bool {
+	if h == nil {
+		return false
+	}
+	capabilities := h.NativeCapabilities
+	if capabilities == nil {
+		capabilities = h.Capabilities
+	}
+	for _, value := range capabilities {
+		if value == capability {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *HarnessDescriptor) GetHarnessId() string {

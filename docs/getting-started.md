@@ -160,8 +160,9 @@ waystation-connector doctor
 ```
 
 `status --online` performs a read-only health check against the server;
-`doctor` checks the state directory, credentials, server reachability and the
-local harnesses.
+`doctor` checks the state directory, credentials, server reachability, the local
+harnesses, DSH Web/Bridge and ACP configuration, file watchers, outbox age and
+unsupported DSH session formats.
 
 ## 4. Check what the Connector found
 
@@ -247,9 +248,10 @@ copy accounts or history. The workspace UI is always the Server's web client
 (Android loads it into a content WebView after sign-in), and external `http(s)`
 links are opened in the system default browser through the Tauri opener plugin's
 `open_url` command rather than inside the app WebView; the remote capability is
-scoped to `http://` and `https://` URLs. The local Connect screen still uses the
-`open_external` app command for browser hand-offs such as Google sign-in. In a
-plain browser, external links open in a new tab.
+only the `opener:allow-open-url` grant, scoped to `http://` and `https://` URLs.
+The local Connect screen still uses the `open_external` app command for browser
+hand-offs such as Google sign-in. In a plain browser, external links open in a
+new tab.
 
 ![Desktop Connect screen](images/connect-desktop.png)
 
@@ -257,8 +259,9 @@ plain browser, external links open in a new tab.
   the machine it runs on can host sessions without a separate installer. It
   reuses the signed-in server session to pair the local Connector.
 - **Android**: a viewer/controller shell. It does **not** run a Connector or scan
-  files on the phone. Use the server machine's LAN address or an HTTPS domain —
-  `127.0.0.1` on a phone means the phone itself. File cards and `/api/file`
+  files on the phone. Serve the server over HTTPS for a LAN address (the app
+  rejects cleartext except `http://localhost`/`http://127.0.0.1`, and
+  `127.0.0.1` on a phone means the phone itself). File cards and `/api/file`
   links open the system **save as** picker.
 
 Both shells load the server's web client, so server and web-client updates appear

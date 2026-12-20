@@ -357,10 +357,11 @@ func (r *Runtime) noteInterruptSettled(sessionID string, events []*waystationv2.
 // publishSessionEvents converts one parsed session into canonical events,
 // uploads image assets, and enqueues them into the durable v2 outbox.
 func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessionID string, opts publishOptions) bool {
-	// One publish per runtime at a time: the pending client-message correlation
-	// is a read-modify-write across the build/filter/enqueue steps.
-	r.publishMu.Lock()
-	defer r.publishMu.Unlock()
+	// Serialize per session: the pending client-message correlation is a
+	// read-modify-write across the build/filter/enqueue steps, including asset
+	// uploads. Different sessions publish independently.
+	unlock := r.lockSessionPublish(sessionID)
+	defer unlock()
 	r.mu.Lock()
 	session := r.scan.ByID[sessionID]
 	r.mu.Unlock()
@@ -496,7 +497,7 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		// the run can finish right after the settlement item is appended, and
 		// closing from the previous scan snapshot would put the remaining items
 		// (for example the last multi-part approval message) after turn/end.
-		go r.publishAfterSettleFollowUp(sessionID)
+		r.goBackground(func() { r.publishAfterSettleFollowUp(sessionID) })
 	}
 	r.noteInterruptSettled(sessionID, resolved)
 	if err := r.index.MarkPublishedEvents(sessionID, published); err != nil {
@@ -830,12 +831,73 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 		return err
 	}
 	r.mu.Lock()
-	r.outboxPending[frame.GetBatchId()] = struct{}{}
+	// While a batch of this session is waiting for a retry backoff, a newer
+	// live frame must not overtake it. Keep the durable row and let flushOutbox
+	// deliver it in order after the retry is accepted.
+	blocked := sessionID != "" && r.outboxSessionBlockedLocked(sessionID)
+	if !blocked {
+		r.outboxPending[frame.GetBatchId()] = struct{}{}
+	}
 	r.mu.Unlock()
-	if peer != nil {
+	if peer != nil && !blocked {
 		peer.enqueue(frame)
 	}
 	return nil
+}
+
+// outboxRetryEntry tracks one durable outbox record rejected with a retryable
+// code. Attempts drives the exponential backoff.
+type outboxRetryEntry struct {
+	SessionID string
+	Attempts  int
+	NextAt    time.Time
+}
+
+var (
+	outboxRetryBaseDelay = 500 * time.Millisecond
+	outboxRetryMaxDelay  = 30 * time.Second
+)
+
+func outboxRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := outboxRetryBaseDelay
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay >= outboxRetryMaxDelay {
+			return outboxRetryMaxDelay
+		}
+	}
+	if delay > outboxRetryMaxDelay {
+		delay = outboxRetryMaxDelay
+	}
+	return delay
+}
+
+// outboxRetryableAckCode reports whether a rejected ack is transient. The
+// server's ingest worker rejects with server_busy when its per-session queue is
+// full; that batch stays durable and must be retried, not parked until the next
+// reconnect. Other rejections (for example event_too_large) are permanent and
+// keep the record out of rotation.
+func outboxRetryableAckCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "server_busy", "retryable", "unavailable", "overloaded", "timeout", "deadline_exceeded":
+		return true
+	default:
+		return false
+	}
+}
+
+// outboxSessionBlockedLocked reports whether any batch of the session is in
+// retry backoff. Caller holds r.mu.
+func (r *Runtime) outboxSessionBlockedLocked(sessionID string) bool {
+	for _, entry := range r.outboxRetries {
+		if entry.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 // acknowledgeOutbox applies one server ack to the durable v2 outbox. WTP v2
@@ -853,22 +915,65 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 	}
 	state := strings.ToLower(strings.TrimSpace(ack.GetState()))
 	switch state {
-	case "", "accepted":
+	case "accepted":
 		r.mu.Lock()
 		delete(r.outboxPending, batchID)
+		delete(r.outboxRetries, batchID)
 		r.mu.Unlock()
 		if err := r.index.DeleteOutbox(batchID); err != nil {
 			r.logger.Warn("delete acked v2 outbox record", "batchId", batchID, "error", err)
 		}
 	case "rejected":
-		r.logger.Warn("v2 outbox batch rejected; keeping it for replay after reconnect",
-			"batchId", batchID, "errorCode", ack.GetErrorCode(),
+		errorCode := strings.TrimSpace(ack.GetErrorCode())
+		if outboxRetryableAckCode(errorCode) {
+			r.scheduleOutboxRetry(batchID, ack)
+			return
+		}
+		r.logger.Warn("v2 outbox batch rejected permanently; keeping it out of rotation for replay after reconnect",
+			"batchId", batchID, "errorCode", errorCode,
 			"error", ack.GetErrorMessage(), "highestSeq", ack.GetHighestSeq())
+	case "":
+		// An ack without a state is not proof of delivery. Keep the durable
+		// record and the in-flight marker so it replays on the next connection.
+		r.logger.Warn("v2 outbox batch acked with an empty state; keeping it for replay after reconnect",
+			"batchId", batchID, "errorCode", ack.GetErrorCode(), "error", ack.GetErrorMessage())
 	default:
 		r.logger.Warn("v2 outbox batch acked with an unknown state; keeping it for replay after reconnect",
 			"batchId", batchID, "state", ack.GetState(),
 			"errorCode", ack.GetErrorCode(), "error", ack.GetErrorMessage())
 	}
+}
+
+// scheduleOutboxRetry moves a retryably rejected batch out of the in-flight set
+// and back into rotation after an exponential backoff. The durable row is never
+// deleted and the original batch_id is reused, so the server can deduplicate.
+func (r *Runtime) scheduleOutboxRetry(batchID string, ack *waystationv2.ConnectorAckFrame) {
+	sessionID, exists, lookupErr := r.index.OutboxSession(batchID)
+	if lookupErr == nil && !exists {
+		// The record was already accepted/removed under a concurrent ack; do
+		// not leave a retry entry that can never be delivered.
+		r.mu.Lock()
+		delete(r.outboxPending, batchID)
+		delete(r.outboxRetries, batchID)
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Lock()
+	delete(r.outboxPending, batchID)
+	if r.outboxRetries == nil {
+		r.outboxRetries = map[string]outboxRetryEntry{}
+	}
+	entry := r.outboxRetries[batchID]
+	if entry.SessionID == "" {
+		entry.SessionID = sessionID
+	}
+	entry.Attempts++
+	entry.NextAt = time.Now().Add(outboxRetryDelay(entry.Attempts))
+	r.outboxRetries[batchID] = entry
+	r.mu.Unlock()
+	r.logger.Warn("v2 outbox batch rejected with a retryable code; scheduling retry",
+		"batchId", batchID, "errorCode", ack.GetErrorCode(), "attempt", entry.Attempts,
+		"retryIn", time.Until(entry.NextAt).Round(time.Millisecond))
 }
 
 // flushOutbox replays every durable v2 outbox record in insertion order after
@@ -882,10 +987,26 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 		r.logger.Error("load connector v2 outbox", "error", err)
 		return
 	}
+	// A session whose head batch is waiting for retry backoff must not have a
+	// later batch delivered first. This map is recomputed for every pass in
+	// outbox sequence order.
+	blockedSessions := map[string]bool{}
+	now := time.Now()
 	for _, record := range records {
+		sessionID := record.SessionID
+		if sessionID != "" && blockedSessions[sessionID] {
+			continue
+		}
 		r.mu.Lock()
 		_, queued := r.outboxPending[record.ID]
+		retry, hasRetry := r.outboxRetries[record.ID]
 		r.mu.Unlock()
+		if hasRetry && now.Before(retry.NextAt) {
+			if sessionID != "" {
+				blockedSessions[sessionID] = true
+			}
+			continue
+		}
 		if queued {
 			continue
 		}
@@ -915,6 +1036,11 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 		r.mu.Lock()
 		r.outboxPending[record.ID] = struct{}{}
 		r.mu.Unlock()
+		if hasRetry && sessionID != "" {
+			// Keep later batches of this session behind the retried head until
+			// its ack arrives (accepted or rescheduled).
+			blockedSessions[sessionID] = true
+		}
 	}
 }
 
@@ -1012,6 +1138,11 @@ func (r *Runtime) publishEventDrafts(ctx context.Context, peer *wsPeer, sessionI
 	if len(drafts) == 0 {
 		return
 	}
+	// Notice/runtime events for a session share the published-event filter and
+	// pending-client-message state with the session converter, so they take the
+	// same per-session publish lock.
+	unlock := r.lockSessionPublish(sessionID)
+	defer unlock()
 	r.applyPendingClientMessages(sessionID, drafts)
 	SortEventDrafts(drafts)
 	events := make([]*waystationv2.ConversationEvent, 0, len(drafts))

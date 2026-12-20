@@ -31,16 +31,19 @@ import {
   type CommandFrame,
   type ServerFrame,
 } from "@waystation/protocol-bindings/v2/sync";
-import type { CommandResultFrame } from "@waystation/protocol-bindings/v2/common";
+import type { CommandResultFrame, ErrorFrame } from "@waystation/protocol-bindings/v2/common";
 import {
   SessionSyncController,
   WaystationV2Socket,
+  V2_PROTOCOL_MISMATCH_DETAIL,
+  V2_UNAUTHORIZED_DETAIL,
   type SessionSyncOptions,
   type V2ConnectionState,
   type V2FrameHandler,
   type V2StateHandler,
   type V2Transport,
 } from "@waystation/client-core";
+import { t } from "../i18n";
 import type { AwClient, AwHost, AwHostHarness, AwSessionRow } from "./aw-client";
 
 /* -------------------------------------------------------------------------- */
@@ -59,6 +62,13 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 20_000;
 const DEFAULT_CREATE_RESOLVE_TIMEOUT_MS = 60_000;
 const DEFAULT_CREATE_POLL_MS = 400;
 const MAX_CACHED_COMMAND_RESULTS = 256;
+/** Error-frame codes that trigger the single auth-refresh recovery path. */
+const AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
+  "unauthorized",
+  "unauthenticated",
+  "auth_required",
+  "authentication_failed",
+]);
 
 /** Server command states that mean "the request was written and admitted". */
 const COMMAND_ACCEPT_STATES: ReadonlySet<string> = new Set([
@@ -101,6 +111,21 @@ export interface AwV2ClientOptions {
    * transport owns connect/state and is bridged exactly like the socket.
    */
   transport?: V2Transport;
+  /**
+   * Override the terminal-unauthorized redirect (defaults to
+   * `/login?next=<current path>` with the `__AW_REDIRECTING__` guard).
+   */
+  redirectToLogin?: () => void;
+  /** Observe terminal auth/protocol failures after recovery has stopped. */
+  onTerminalError?: (error: AwV2TerminalError) => void;
+}
+
+export type AwV2TerminalErrorKind = "unauthorized" | "protocol_mismatch";
+
+export interface AwV2TerminalError {
+  readonly kind: AwV2TerminalErrorKind;
+  readonly code: string;
+  readonly message: string;
 }
 
 /** Normalized `command_result` state used by the session projection. */
@@ -131,7 +156,7 @@ export class AwV2CommandError extends Error {
 export class AwV2OfflineError extends Error {
   readonly code = "offline";
 
-  constructor(message = "实时连接尚未建立，请稍后重试。") {
+  constructor(message = t("实时连接尚未建立，请稍后重试。", "The realtime connection is not ready yet. Try again.")) {
     super(message);
     this.name = "AwV2OfflineError";
   }
@@ -219,6 +244,26 @@ function normalizeCommandResult(frame: CommandResultFrame): AwV2CommandResult {
     errorMessage: frame.errorMessage,
     resultJson: frame.resultJson,
   };
+}
+
+function errorCodeOf(error: unknown): string {
+  if (error === null || typeof error !== "object") return "";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code.trim() : "";
+}
+
+/** Default terminal-auth navigation; mirrors the boot checkSession redirect. */
+function defaultRedirectToLogin(): void {
+  const global = globalThis as Record<string, unknown>;
+  if (global.__AW_REDIRECTING__ === true) return;
+  try {
+    if (typeof location === "undefined" || typeof location.replace !== "function") return;
+    global.__AW_REDIRECTING__ = true;
+    const next = location.pathname + location.search;
+    location.replace("/login?next=" + encodeURIComponent(next));
+  } catch {
+    // Non-browser test environment: no navigation is possible.
+  }
 }
 
 function commandErrorFrom(result: AwV2CommandResult): AwV2CommandError {
@@ -311,6 +356,7 @@ export class SharedV2Transport implements V2Transport {
   private bridged = false;
   private connection: Promise<void> | null = null;
   private state: V2ConnectionState = "offline";
+  private stateDetail: string | undefined;
 
   constructor(options: SharedTransportOptions & { deviceIdProvider: () => Promise<string> }) {
     this.options = options;
@@ -398,10 +444,23 @@ export class SharedV2Transport implements V2Transport {
 
   onState(handler: V2StateHandler): () => void {
     this.stateHandlers.add(handler);
-    handler(this.state);
+    handler(this.state, this.stateDetail);
     return () => {
       this.stateHandlers.delete(handler);
     };
+  }
+
+  /**
+   * Publish a connection state observed above the transport (for example a
+   * terminal protocol mismatch detected from an ErrorFrame, or an auth
+   * rejection on an injected test transport). Real socket changes already
+   * flow through the normal bridge.
+   */
+  reportState(state: V2ConnectionState, detail?: string): void {
+    if (this.state === state && this.stateDetail === detail) return;
+    this.state = state;
+    this.stateDetail = detail;
+    for (const handler of [...this.stateHandlers]) handler(state, detail);
   }
 
   /* -------------------------------- accessors ----------------------------- */
@@ -446,6 +505,7 @@ export class SharedV2Transport implements V2Transport {
     });
     inner.onState?.((state, detail) => {
       this.state = state;
+      this.stateDetail = detail;
       for (const handler of [...this.stateHandlers]) handler(state, detail);
     });
   }
@@ -552,6 +612,7 @@ export class SessionScopedTransport implements V2Transport {
       case "snapshot":
       case "events":
       case "fetchResult":
+      case "transientDelta":
         return frame.body.value.sessionId === this.sessionId;
       case "resync":
         return frame.body.value.sessionId === "" || frame.body.value.sessionId === this.sessionId;
@@ -607,6 +668,15 @@ export class AwV2Client {
   private readonly commandWaiters = new Map<string, Set<CommandWaiter>>();
   private readonly commandResults = new Map<string, AwV2CommandResult>();
   private readonly unsubscribeFrames: () => void;
+  private readonly unsubscribeState: () => void;
+  private readonly redirectToLoginFn: (() => void) | undefined;
+  private readonly onTerminalErrorFn: ((error: AwV2TerminalError) => void) | undefined;
+  private terminalErrorValue: AwV2TerminalError | null = null;
+  private authRecoveryPromise: Promise<void> | null = null;
+  /** One automatic refresh per auth failure cycle; reset by hello or explicit connect. */
+  private authRefreshAttempted = false;
+  private transportStateValue: V2ConnectionState = "offline";
+  private transportStateDetail: string | undefined;
   private disposed = false;
   private idCounter = 0;
 
@@ -648,13 +718,24 @@ export class AwV2Client {
       },
     };
     this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
+    this.redirectToLoginFn = options.redirectToLogin;
+    this.onTerminalErrorFn = options.onTerminalError;
     this.unsubscribeFrames = this.transport.onEvents((frame) => this.handleFrame(frame));
+    this.unsubscribeState = this.transport.onState((state, detail) => this.handleTransportState(state, detail));
   }
 
   /* ------------------------------- connection ---------------------------- */
 
   /** Establish the shared connection (idempotent, single-flight). */
   connect(): Promise<void> {
+    // An explicit connect/retry clears a terminal auth/protocol state so a
+    // subsequent success can restore the connection.
+    const hadTerminal = this.terminalErrorValue !== null;
+    this.terminalErrorValue = null;
+    this.authRefreshAttempted = false;
+    // Drop the old socket/connection state before retrying after a terminal
+    // rejection (the transport may still report `open` until closed).
+    if (hadTerminal) this.transport.disconnect();
     return this.transport.connect();
   }
 
@@ -672,6 +753,11 @@ export class AwV2Client {
 
   helloFrame(): ReturnType<SharedV2Transport["helloFrame"]> {
     return this.transport.helloFrame();
+  }
+
+  /** Terminal auth/protocol rejection, or null while retrying/online. */
+  terminalError(): AwV2TerminalError | null {
+    return this.terminalErrorValue;
   }
 
   /* ------------------------------ registry ------------------------------- */
@@ -719,6 +805,7 @@ export class AwV2Client {
   /** Tear down every controller and the shared socket (logout/teardown). */
   /** Wake the shared transport after the page/app became visible again. */
   wake(force = false): void {
+    if (this.terminalErrorValue !== null) return;
     this.transport.wake(force);
   }
 
@@ -729,6 +816,7 @@ export class AwV2Client {
     this.sessions.clear();
     this.rejectAllWaiters("v2 client disposed");
     this.unsubscribeFrames();
+    this.unsubscribeState();
     this.transport.disconnect();
   }
 
@@ -880,11 +968,14 @@ export class AwV2Client {
       if (chosen !== undefined) sessionId = chosen.id;
     }
     if (sessionId === "") {
-      throw new AwV2CommandError("会话已创建但服务端未返回 session id", {
+      throw new AwV2CommandError(
+        t("会话已创建但服务端未返回 session id", "The session was created but the server did not return a session id."),
+        {
         commandId,
         state: accepted.state,
         code: "invalid_response",
-      });
+        },
+      );
     }
     return { sessionId, commandId };
   }
@@ -910,6 +1001,13 @@ export class AwV2Client {
       // The v2 hello is the only negotiated capability source now that the v1
       // socket is deleted; the REST adapter reads this for queue.v2 etc.
       this.client.setServerCapabilities?.(frame.body.value.capabilities);
+      // A negotiated hello proves the connection authenticated successfully;
+      // a later rejection starts a fresh single-refresh cycle.
+      this.authRefreshAttempted = false;
+      return;
+    }
+    if (frame.body.case === "error") {
+      this.handleServerError(frame.body.value);
       return;
     }
     if (frame.body.case !== "commandResult") return;
@@ -932,6 +1030,139 @@ export class AwV2Client {
       } else if (COMMAND_FAILURE_STATES.has(result.state)) {
         this.settleWaiter(result.commandId, waiter, result, commandErrorFrom(result));
       }
+    }
+  }
+
+  /* --------------------------- fatal auth/protocol ------------------------ */
+
+  private handleServerError(frame: ErrorFrame): void {
+    const code = frame.code.trim().toLowerCase();
+    if (AUTH_ERROR_CODES.has(code)) {
+      this.triggerAuthRecovery();
+      return;
+    }
+    if (code === "protocol_mismatch") {
+      this.markTerminal({
+        kind: "protocol_mismatch",
+        code,
+        message:
+          frame.message.trim() !== ""
+            ? frame.message
+            : t("服务端协议版本不匹配，请刷新或升级客户端。", "The server protocol version does not match this client. Refresh or update the app."),
+      });
+    }
+    // Other error frames are request-scoped or retryable; the socket/controller
+    // keep their normal retry behavior.
+  }
+
+  private handleTransportState(state: V2ConnectionState, detail?: string): void {
+    this.transportStateValue = state;
+    this.transportStateDetail = detail;
+    if (this.disposed) return;
+    if (state === "error" && detail === V2_PROTOCOL_MISMATCH_DETAIL) {
+      this.markTerminal({
+        kind: "protocol_mismatch",
+        code: "protocol_mismatch",
+        message: t("服务端协议版本不匹配，请刷新或升级客户端。", "The server protocol version does not match this client. Refresh or update the app."),
+      });
+      return;
+    }
+    if (state === "error" && detail === V2_UNAUTHORIZED_DETAIL && this.terminalErrorValue === null) {
+      this.triggerAuthRecovery();
+    }
+  }
+
+  /**
+   * Single-flight auth recovery: refresh/verify through the REST client's
+   * 401-refresh path (`ensureAuth` + `me`), then reopen the socket once. A
+   * failure (or a second rejection after a successful refresh) is terminal:
+   * emit the unauthorized state and navigate to login.
+   */
+  private triggerAuthRecovery(): void {
+    if (this.disposed || this.authRecoveryPromise !== null || this.terminalErrorValue !== null) return;
+    if (this.authRefreshAttempted) {
+      this.failAuth({
+        kind: "unauthorized",
+        code: "unauthorized",
+        message: t("登录状态已失效，请重新登录。", "Your session has expired. Please sign in again."),
+      });
+      return;
+    }
+    this.authRefreshAttempted = true;
+    const run = (async (): Promise<void> => {
+      try {
+        const ensureAuth = this.client.ensureAuth;
+        if (typeof ensureAuth === "function") await ensureAuth.call(this.client);
+        await this.client.me();
+      } catch (error) {
+        if (!this.disposed) this.failAuthFromError(error);
+        return;
+      }
+      if (this.disposed || this.terminalErrorValue !== null) return;
+      try {
+        // Drop any half-open/terminal socket before opening a fresh
+        // authenticated connection with the refreshed cookie.
+        this.transport.disconnect();
+        await this.transport.connect();
+      } catch {
+        // The transport reports failure through its state; afterAuthRecovery
+        // decides whether the rejection is terminal.
+      }
+    })();
+    this.authRecoveryPromise = run;
+    const settle = (): void => {
+      if (this.authRecoveryPromise === run) this.authRecoveryPromise = null;
+      this.afterAuthRecovery();
+    };
+    void run.then(settle, settle);
+  }
+
+  private afterAuthRecovery(): void {
+    if (this.disposed || this.terminalErrorValue !== null) return;
+    if (this.transportStateValue === "error" && this.transportStateDetail === V2_UNAUTHORIZED_DETAIL) {
+      // A rejection landed while the recovery promise was finishing.
+      this.triggerAuthRecovery();
+    }
+  }
+
+  private failAuthFromError(error: unknown): void {
+    const code = errorCodeOf(error) || "unauthorized";
+    const message =
+      error instanceof Error && error.message.trim() !== ""
+        ? error.message
+        : t("登录状态已失效，请重新登录。", "Your session has expired. Please sign in again.");
+    this.failAuth({ kind: "unauthorized", code, message });
+  }
+
+  private failAuth(error: AwV2TerminalError): void {
+    if (this.terminalErrorValue !== null) return;
+    this.markTerminal(error);
+    this.redirectToLogin();
+  }
+
+  private markTerminal(error: AwV2TerminalError): void {
+    if (this.disposed || this.terminalErrorValue !== null) return;
+    this.terminalErrorValue = error;
+    this.transport.reportState(
+      "error",
+      error.kind === "unauthorized" ? V2_UNAUTHORIZED_DETAIL : V2_PROTOCOL_MISMATCH_DETAIL,
+    );
+    try {
+      this.onTerminalErrorFn?.(error);
+    } catch {
+      // Observers must not break connection teardown.
+    }
+  }
+
+  private redirectToLogin(): void {
+    try {
+      if (this.redirectToLoginFn !== undefined) {
+        this.redirectToLoginFn();
+        return;
+      }
+      defaultRedirectToLogin();
+    } catch {
+      // A failed navigation must not leave the client in a broken state.
     }
   }
 
@@ -1051,11 +1282,14 @@ async function resolveCreateTarget(
       if (harnessSupportsCreate(harness)) return { hostId: host.id, harnessId: harness.id };
     }
   }
-  throw new AwV2CommandError("没有可用的 Host/Harness 支持新建会话", {
+  throw new AwV2CommandError(
+    t("没有可用的 Host/Harness 支持新建会话", "No Host/Harness is available to create a new session."),
+    {
     commandId: "",
     state: "failed",
     code: "unsupported_capability",
-  });
+    },
+  );
 }
 
 /* -------------------------------------------------------------------------- */

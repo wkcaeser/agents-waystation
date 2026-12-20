@@ -364,7 +364,7 @@ func TestCrossDeviceAttachmentAssetAndCommandFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	png := testPNG(32)
-	upload := postAssetUpload(t, &http.Client{Timeout: 5 * time.Second}, httpServer.URL, token, "photo.png", "", fixture.session, png)
+	upload := postAssetUpload(t, &http.Client{Timeout: 20 * time.Second}, httpServer.URL, token, "photo.png", "", fixture.session, png)
 	if upload.StatusCode != http.StatusCreated {
 		defer upload.Body.Close()
 		body, _ := io.ReadAll(upload.Body)

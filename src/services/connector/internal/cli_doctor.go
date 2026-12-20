@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -124,6 +125,13 @@ func (c *CLI) runDoctorChecks(ctx context.Context, cfg Config, offline bool, tim
 				Message: info.Reason})
 		}
 	}
+
+	add(doctorDSHWebCheck(cfg))
+	add(doctorDSHBridgeCheck(cfg))
+	add(doctorACPCheck(cfg))
+	add(doctorDSHVersionCheck(cfg))
+	add(doctorWatcherCheck(cfg.StateDir))
+	add(doctorOutboxAgeCheck(cfg.StateDir))
 
 	if offline {
 		add(doctorCheck{Name: "network", Status: doctorWarn, Code: "offline", Message: "network checks skipped (--offline)"})
@@ -379,4 +387,168 @@ func (c *CLI) doctorVersionCheck(ctx context.Context, cfg Config, timeout time.D
 	}
 	return doctorCheck{Name: "server_version", Status: doctorPass, Code: "ok",
 		Message: fmt.Sprintf("connector %s is compatible with server API/protocol v1", ConnectorVersion)}
+}
+
+// doctorDSHWebCheck reports whether DSH Web control is configured and usable
+// enough to own DSH sessions (loopback URL + token log), without contacting it.
+func doctorDSHWebCheck(cfg Config) doctorCheck {
+	rawURL := strings.TrimSpace(cfg.DSHWebURL)
+	if rawURL == "" {
+		return doctorCheck{Name: "dsh_web", Status: doctorPass, Code: "disabled", Message: "DSH Web control is disabled"}
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" || !isLoopbackHost(parsed.Hostname()) {
+		return doctorCheck{Name: "dsh_web", Status: doctorFail, Code: "dsh_web_invalid_url",
+			Message: "DSH Web URL must be a loopback http(s) URL"}
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return doctorCheck{Name: "dsh_web", Status: doctorFail, Code: "dsh_web_invalid_url",
+			Message: "DSH Web URL must be a loopback http(s) URL"}
+	}
+	tokenLog := strings.TrimSpace(cfg.DSHWebTokenLog)
+	if tokenLog == "" {
+		tokenLog = filepath.Join(cfg.DSHHome, "web.log")
+	}
+	info, err := os.Stat(tokenLog)
+	if err != nil {
+		return doctorCheck{Name: "dsh_web", Status: doctorWarn, Code: "dsh_web_token_log_missing",
+			Message: "DSH Web token log is not readable at " + tokenLog}
+	}
+	if !info.Mode().IsRegular() {
+		return doctorCheck{Name: "dsh_web", Status: doctorWarn, Code: "dsh_web_token_log_invalid",
+			Message: "DSH Web token log is not a regular file: " + tokenLog}
+	}
+	return doctorCheck{Name: "dsh_web", Status: doctorPass, Code: "ok",
+		Message: fmt.Sprintf("DSH Web control configured at %s (token log %s)", parsed.Redacted(), tokenLog)}
+}
+
+// doctorDSHBridgeCheck validates explicit Desktop Bridge configuration without
+// reading the rendezvous secret or contacting the plugin.
+func doctorDSHBridgeCheck(cfg Config) doctorCheck {
+	configured := cfg.DSHBridgeAuto || cfg.DSHBridgeOwnRouter || strings.TrimSpace(cfg.DSHBridgeURL) != "" ||
+		strings.TrimSpace(cfg.DSHBridgeRendezvous) != ""
+	if !configured {
+		return doctorCheck{Name: "dsh_bridge", Status: doctorPass, Code: "disabled",
+			Message: "DSH Desktop Bridge is not configured (headless/DSH Web transports only)"}
+	}
+	if _, err := validateDSHBridgeOptions(cfg); err != nil {
+		return doctorCheck{Name: "dsh_bridge", Status: doctorFail, Code: "dsh_bridge_invalid", Message: err.Error()}
+	}
+	options, err := newDSHBridgeOptions(cfg, "doctor")
+	if err != nil {
+		return doctorCheck{Name: "dsh_bridge", Status: doctorFail, Code: "dsh_bridge_invalid", Message: err.Error()}
+	}
+	if !options.enabled {
+		return doctorCheck{Name: "dsh_bridge", Status: doctorWarn, Code: "dsh_bridge_unavailable",
+			Message: "DSH Desktop Bridge is configured but no rendezvous or endpoint was found"}
+	}
+	if options.rendezvousPath != "" && !options.ownRouter {
+		if info, statErr := os.Lstat(options.rendezvousPath); statErr != nil || !info.Mode().IsRegular() {
+			return doctorCheck{Name: "dsh_bridge", Status: doctorWarn, Code: "dsh_bridge_rendezvous_missing",
+				Message: "DSH Bridge rendezvous file is missing or not a regular file: " + options.rendezvousPath + " (bridge turns have no cancel channel and interrupt is not advertised)"}
+		}
+	}
+	mode := "rendezvous " + options.rendezvousPath
+	if options.ownRouter {
+		mode = "connector-owned router"
+	} else if options.endpoint != "" {
+		mode = "explicit endpoint"
+	}
+	return doctorCheck{Name: "dsh_bridge", Status: doctorPass, Code: "ok",
+		Message: "DSH Desktop Bridge configured (" + mode + "); interrupt is not advertised while the bridge owns DSH prompts"}
+}
+
+func doctorACPCheck(cfg Config) doctorCheck {
+	if strings.TrimSpace(cfg.ACPConfig) == "" {
+		return doctorCheck{Name: "acp", Status: doctorPass, Code: "disabled", Message: "ACP drivers are not configured"}
+	}
+	agents, err := LoadConfiguredACPAgents(cfg)
+	if err != nil {
+		return doctorCheck{Name: "acp", Status: doctorFail, Code: "acp_config_invalid", Message: err.Error()}
+	}
+	enabled := 0
+	for _, agent := range agents {
+		if agent.IsEnabled() {
+			enabled++
+		}
+	}
+	if enabled == 0 {
+		return doctorCheck{Name: "acp", Status: doctorWarn, Code: "acp_no_enabled_agents",
+			Message: "ACP config has no enabled agents: " + cfg.ACPConfig}
+	}
+	return doctorCheck{Name: "acp", Status: doctorPass, Code: "ok",
+		Message: fmt.Sprintf("%d enabled ACP agent(s) configured in %s", enabled, cfg.ACPConfig)}
+}
+
+// doctorDSHVersionCheck reports known-but-unsupported DSH session files (for
+// example a future session.v5.jsonl.zstd) instead of letting them silently look
+// like missing sessions.
+func doctorDSHVersionCheck(cfg Config) doctorCheck {
+	sessionsRoot := filepath.Join(dshSessionRoot(cfg.DSHHome), "sessions")
+	var unsupported []string
+	walkErr := filepath.WalkDir(sessionsRoot, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry == nil || entry.IsDir() {
+			return nil
+		}
+		_, supported, known := classifyDSHSessionFile(entry.Name())
+		if known && !supported {
+			unsupported = append(unsupported, path)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return doctorCheck{Name: "dsh_format", Status: doctorWarn, Code: "dsh_sessions_unreadable",
+			Message: "DSH sessions directory could not be inspected: " + walkErr.Error()}
+	}
+	if len(unsupported) > 0 {
+		return doctorCheck{Name: "dsh_format", Status: doctorWarn, Code: "dsh_unsupported_version",
+			Message: fmt.Sprintf("%d DSH session file(s) use a format this Connector cannot read (for example %s); upgrade the Connector",
+				len(unsupported), unsupported[0])}
+	}
+	return doctorCheck{Name: "dsh_format", Status: doctorPass, Code: "ok",
+		Message: fmt.Sprintf("DSH session format v%d is supported", dshSupportedSessionVersion)}
+}
+
+func doctorWatcherCheck(stateDir string) doctorCheck {
+	status, ok := readStatusFile(stateDir)
+	if !ok || len(status.Watchers) == 0 {
+		return doctorCheck{Name: "watchers", Status: doctorWarn, Code: "watcher_status_missing",
+			Message: "connector has not reported watcher health in status.json"}
+	}
+	var unavailable []string
+	for harness, state := range status.Watchers {
+		if strings.HasPrefix(state, "unavailable") {
+			unavailable = append(unavailable, harness+": "+state)
+		}
+	}
+	if len(unavailable) > 0 {
+		sort.Strings(unavailable)
+		return doctorCheck{Name: "watchers", Status: doctorWarn, Code: "watcher_unavailable",
+			Message: "file watcher unavailable, periodic reconcile remains active: " + strings.Join(unavailable, "; ")}
+	}
+	return doctorCheck{Name: "watchers", Status: doctorPass, Code: "ok", Message: "file watchers active"}
+}
+
+func doctorOutboxAgeCheck(stateDir string) doctorCheck {
+	count, oldestMS, ok := outboxStatsReadOnly(stateDir)
+	if !ok {
+		return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok", Message: "outbox not initialized yet"}
+	}
+	if count == 0 {
+		return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok", Message: "outbox is empty"}
+	}
+	age := time.Since(time.UnixMilli(oldestMS))
+	if oldestMS <= 0 {
+		return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok",
+			Message: fmt.Sprintf("outbox has %d pending frame(s)", count)}
+	}
+	if age > 10*time.Minute {
+		return doctorCheck{Name: "outbox_age", Status: doctorWarn, Code: "outbox_stale",
+			Message: fmt.Sprintf("outbox has %d pending frame(s); oldest is %s old", count, age.Round(time.Second))}
+	}
+	return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok",
+		Message: fmt.Sprintf("outbox has %d pending frame(s); oldest is %s old", count, age.Round(time.Second))}
 }

@@ -94,3 +94,29 @@ func TestStaticDoesNotSwallowAPI(t *testing.T) {
 		t.Fatal("static handler served index.html for an /api/ path")
 	}
 }
+
+func TestStaticSecurityHeaders(t *testing.T) {
+	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
+	for _, target := range []string{"/", "/assets/app-abc.js", "/some/spa/route"} {
+		recorder := httptest.NewRecorder()
+		server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", target, recorder.Code)
+		}
+		if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q, want nosniff", target, got)
+		}
+		if got := recorder.Header().Get("Referrer-Policy"); got == "" {
+			t.Errorf("%s: Referrer-Policy is missing", target)
+		}
+		csp := recorder.Header().Get("Content-Security-Policy")
+		for _, want := range []string{"frame-ancestors 'none'", "base-uri 'none'", "object-src 'none'"} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("%s: CSP %q missing %q", target, csp, want)
+			}
+		}
+		if strings.Contains(csp, "script-src") {
+			t.Errorf("%s: CSP %q must not set script-src (would break inline boot scripts)", target, csp)
+		}
+	}
+}

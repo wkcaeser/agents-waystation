@@ -279,7 +279,7 @@ func TestQueueDispatchResultLifecycle(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	running, err := store.ApplyCommandResult(ctx, command.ID, commandRunning, nil, nil)
+	running, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandRunning, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestQueueDispatchResultLifecycle(t *testing.T) {
 	if !outcome.Changed || outcome.SessionID != fx.session || outcome.Revision <= revision {
 		t.Fatalf("running outcome = %+v (revision %d)", outcome, revision)
 	}
-	succeeded, err := store.ApplyCommandResult(ctx, command.ID, commandSucceeded, []byte(`{"status":"ok"}`), nil)
+	succeeded, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandSucceeded, []byte(`{"status":"ok"}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +329,7 @@ func TestQueueSessionBusyRetriesThenSucceeds(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := store.ApplyCommandResult(ctx, command.ID, commandFailed, nil, queueItemErrorJSON("session_busy", "busy"))
+	failed, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandFailed, nil, queueItemErrorJSON("session_busy", "busy"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +400,7 @@ func TestQueueUnknownOutcomeIsCompensated(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	unknown, err := store.ApplyCommandResult(ctx, command.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
+	unknown, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +425,7 @@ func TestQueueUnknownOutcomeIsCompensated(t *testing.T) {
 	if second.ID != item.ID || second.DispatchAttempts != 2 || secondCommand.ID == command.ID {
 		t.Fatalf("retry claim = %+v / %s", second, secondCommand.ID)
 	}
-	succeeded, err := store.ApplyCommandResult(ctx, secondCommand.ID, commandSucceeded, []byte(`{"status":"ok"}`), nil)
+	succeeded, err := store.ApplyCommandResult(ctx, secondCommand.HostID, secondCommand.UserID, secondCommand.ID, commandSucceeded, []byte(`{"status":"ok"}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +445,7 @@ func TestQueueUnknownOutcomeIsCompensated(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueDeliverPrompt(t, store, fx, deliveredItem, deliveredItem.ClientItemID)
-	deliveredUnknown, err := store.ApplyCommandResult(ctx, deliveredCommand.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
+	deliveredUnknown, err := store.ApplyCommandResult(ctx, deliveredCommand.HostID, deliveredCommand.UserID, deliveredCommand.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func TestQueueUnknownOutcomeIsCompensated(t *testing.T) {
 	if _, err := store.pool.Exec(ctx, `UPDATE session_queue SET dispatch_attempts=$2 WHERE id=$1`, exhausted.ID, queueMaxDispatchTries); err != nil {
 		t.Fatal(err)
 	}
-	exhaustedUnknown, err := store.ApplyCommandResult(ctx, exhaustedCommand.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
+	exhaustedUnknown, err := store.ApplyCommandResult(ctx, exhaustedCommand.HostID, exhaustedCommand.UserID, exhaustedCommand.ID, commandResultUnknown, nil, queueItemErrorJSON("result_unknown", "unknown"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -794,7 +794,7 @@ func TestQueueSteerClaimAndResult(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	running, err := store.ApplyCommandResult(ctx, command.ID, commandRunning, nil, nil)
+	running, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandRunning, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -829,7 +829,7 @@ func TestQueueSteerFailureFallsBackToQueued(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := store.ApplyCommandResult(ctx, command.ID, commandFailed, nil, queueItemErrorJSON("session/steer-unavailable", "not steerable"))
+	failed, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandFailed, nil, queueItemErrorJSON("session/steer-unavailable", "not steerable"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -989,7 +989,7 @@ func TestSessionQueueMigrationIsAdditiveAndReversible(t *testing.T) {
 	if _, err := store.GetSession(ctx, user.ID, sessionID); err != nil {
 		t.Fatalf("old session read after rollback: %v", err)
 	}
-	if _, err := store.ListSessions(ctx, user.ID, "", 10); err != nil {
+	if _, _, err := store.ListSessions(ctx, user.ID, "", "", 10, ""); err != nil {
 		t.Fatalf("old session list after rollback: %v", err)
 	}
 }
@@ -1015,7 +1015,7 @@ func TestQueueFailedItemRetainsAssetsUntilDelete(t *testing.T) {
 	if _, err := store.MarkCommandDispatched(ctx, command.ID); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := store.ApplyCommandResult(ctx, command.ID, commandFailed, nil, queueItemErrorJSON("command_failed", "boom"))
+	failed, err := store.ApplyCommandResult(ctx, command.HostID, command.UserID, command.ID, commandFailed, nil, queueItemErrorJSON("command_failed", "boom"))
 	if err != nil {
 		t.Fatal(err)
 	}

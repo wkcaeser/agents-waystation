@@ -284,7 +284,7 @@ func TestCompletedCommandWithDeletedAttachmentRemainsQueryable(t *testing.T) {
 		t.Fatalf("create command created=%v err=%v", isNew, err)
 	}
 	resultJSON := `{"status":"ok"}`
-	if _, err := store.ApplyCommandResult(ctx, created.ID, commandSucceeded, []byte(resultJSON), nil); err != nil {
+	if _, err := store.ApplyCommandResult(ctx, created.HostID, created.UserID, created.ID, commandSucceeded, []byte(resultJSON), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.DeleteAttachment(ctx, fixture.user.ID, attachment.ID); err != nil {

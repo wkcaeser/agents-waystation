@@ -57,6 +57,7 @@ func (r *Runtime) runConnection(ctx context.Context, networkChanges <-chan struc
 	r.mu.Lock()
 	r.peer = peer
 	r.outboxPending = map[string]struct{}{}
+	r.outboxRetries = map[string]outboxRetryEntry{}
 	r.lastRuntime = map[string]string{}
 	r.mu.Unlock()
 
@@ -84,6 +85,8 @@ func (r *Runtime) runConnection(ctx context.Context, networkChanges <-chan struc
 		}
 	}()
 	r.logger.Info("connector connected (v2)", "server", r.cfg.ServerURL, "host", r.state.Hostname)
+	r.statusConnected()
+	r.refreshOutboxStatus()
 
 	r.sendHello(peer)
 	r.flushOutbox(connCtx, peer)
@@ -435,17 +438,17 @@ func (r *Runtime) notePendingClientMessage(sessionID, clientMessageID string) {
 func (r *Runtime) handleServerFrame(ctx context.Context, peer *wsPeer, frame *waystationv2.ServerToConnectorFrame) {
 	switch body := frame.GetBody().(type) {
 	case *waystationv2.ServerToConnectorFrame_Backfill:
-		go r.handleBackfill(ctx, peer, body.Backfill)
+		r.goBackground(func() { r.handleBackfill(ctx, peer, body.Backfill) })
 	case *waystationv2.ServerToConnectorFrame_HistoryPageRequest:
-		go r.handleHistoryPage(ctx, peer, frame.GetRequestId(), body.HistoryPageRequest)
+		r.goBackground(func() { r.handleHistoryPage(ctx, peer, frame.GetRequestId(), body.HistoryPageRequest) })
 	case *waystationv2.ServerToConnectorFrame_Uninstall:
-		go r.handleUninstall(ctx, peer, frame.GetRequestId(), body.Uninstall)
+		r.goBackground(func() { r.handleUninstall(ctx, peer, frame.GetRequestId(), body.Uninstall) })
 	case *waystationv2.ServerToConnectorFrame_Command:
 		command := v2Command(body.Command)
 		if command == nil {
 			return
 		}
-		go r.handleCommand(ctx, peer, command)
+		r.goBackground(func() { r.handleCommand(ctx, peer, command) })
 	case *waystationv2.ServerToConnectorFrame_Ack:
 		r.acknowledgeOutbox(body.Ack)
 	case *waystationv2.ServerToConnectorFrame_Error:
@@ -453,11 +456,11 @@ func (r *Runtime) handleServerFrame(ctx context.Context, peer *wsPeer, frame *wa
 	case *waystationv2.ServerToConnectorFrame_Ping:
 		// Liveness only.
 	case *waystationv2.ServerToConnectorFrame_HostDetails:
-		go r.handleHostDetails(ctx, peer, frame.GetRequestId(), body.HostDetails)
+		r.goBackground(func() { r.handleHostDetails(ctx, peer, frame.GetRequestId(), body.HostDetails) })
 	case *waystationv2.ServerToConnectorFrame_HostFile:
-		go r.handleHostFile(ctx, peer, frame.GetRequestId(), body.HostFile)
+		r.goBackground(func() { r.handleHostFile(ctx, peer, frame.GetRequestId(), body.HostFile) })
 	case *waystationv2.ServerToConnectorFrame_HostFileStat:
-		go r.handleHostFileStat(ctx, peer, frame.GetRequestId(), body.HostFileStat)
+		r.goBackground(func() { r.handleHostFileStat(ctx, peer, frame.GetRequestId(), body.HostFileStat) })
 	case *waystationv2.ServerToConnectorFrame_Hello:
 		// Server hello carries no negotiation the connector must act on.
 	}
