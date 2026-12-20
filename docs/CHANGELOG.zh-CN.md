@@ -40,8 +40,9 @@
   Tauri 不可配置的 `__TAURI_INTERNALS__`，文档明确以受限远程 ACL 为安全边界。
 - **桌面与 Android 外壳信任。** Connector 令牌复用同时要求外壳配对记录与 `state.json` 中令牌的 `serverUrl` 匹配已配置源站；
   配对记录只在来源确认之后同步，失败的重配对不会把旧服务器的令牌发给新服务器。导航守卫改为所有 webview 生效的 Tauri 插件
-  （覆盖 Android 由配置创建的主 WebView）；`authorize_navigation`/`remember_server`/`remember_resume_server` 只允许本地连接页调用，
-  且目标必须是外壳已知源站。退出登录会在内容 WebView 实际所在的已配置/已授权源站撤销会话。外壳拒绝非环回明文 HTTP（仅
+  （覆盖 Android 由配置创建的主 WebView）；`authorize_navigation`/`remember_server`/`remember_resume_server`
+  通过 Tauri ACL 仅限本地页面调用，目标必须是外壳已知源站；这些命令不再调用 `Webview::url()`，
+  避免 Android UI 线程事件循环等待主线程 pipe 造成阻塞/超时。退出登录会在内容 WebView 实际所在的已配置/已授权源站撤销会话。外壳拒绝非环回明文 HTTP（仅
   `localhost`/`127.0.0.1` 可用 `http://`，与 Android 和连接页一致），清理遗留的局域网 HTTP 设置，macOS/iOS 本地页面改用 WebKit 源站。
 - **文档一致性。** 架构、安全、配置、运维、桌面、Android、API、README 与变更日志已统一共享的 HTTPS/环回策略、深链
   `base-uri 'self'`、基于 ACL 的远程沙箱说明、Unix 0600 与 Windows ACL 文件保护、最右侧可信代理 IP、推送发送前校验、审计保留

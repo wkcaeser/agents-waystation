@@ -76,14 +76,6 @@ pub(crate) fn is_local_app_url(url: &Url) -> bool {
     }
 }
 
-/// True only for the bundled Connect screen (`connect.html`) on the local app
-/// origin. Used by the shell trust commands so even a compromised local page
-/// (settings, shell chrome, or the bundled client) cannot rewrite the server
-/// trust root or grant navigation to an arbitrary origin.
-pub(crate) fn is_local_connect_page(url: &Url) -> bool {
-    is_local_app_url(url) && url.path().ends_with("/connect.html")
-}
-
 /// True for the server's login/registration/portal routes. The monitor stops
 /// the Connector while the content view is on these paths.
 pub(crate) fn is_login_path(url: &Url) -> bool {
@@ -782,22 +774,5 @@ mod tests {
         assert!(is_login_path(&url("https://aw.example/register")));
         assert!(!is_login_path(&url("https://aw.example/workspace")));
         assert!(!is_login_path(&url("https://aw.example/auth/app/boot")));
-    }
-
-    #[test]
-    fn only_the_local_connect_page_can_use_trust_commands() {
-        assert!(is_local_connect_page(&url(
-            "http://tauri.localhost/connect.html?resume=failed"
-        )));
-        assert!(is_local_connect_page(&url(
-            "tauri://localhost/connect.html"
-        )));
-        assert!(!is_local_connect_page(&url(
-            "http://tauri.localhost/settings.html"
-        )));
-        assert!(!is_local_connect_page(&url("http://tauri.localhost/")));
-        assert!(!is_local_connect_page(&url(
-            "https://aw.example/connect.html"
-        )));
     }
 }

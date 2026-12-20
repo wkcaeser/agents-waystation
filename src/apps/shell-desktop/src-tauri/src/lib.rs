@@ -11,10 +11,10 @@ use tauri_plugin_shell::ShellExt;
 
 mod trust;
 use trust::{
-    decide_connector_start, is_local_connect_page, is_login_path, navigation_allowed,
-    normalize_server_origin, pairing_matches_server, parse_connector_state, server_origin_allowed,
-    trusted_content_origin, trusted_logout_origin, ConnectorBlockReason, ConnectorStartDecision,
-    ConnectorStartMode, ConnectorTokenState,
+    decide_connector_start, is_login_path, navigation_allowed, normalize_server_origin,
+    pairing_matches_server, parse_connector_state, server_origin_allowed, trusted_content_origin,
+    trusted_logout_origin, ConnectorBlockReason, ConnectorStartDecision, ConnectorStartMode,
+    ConnectorTokenState,
 };
 
 #[cfg(desktop)]
@@ -1423,21 +1423,18 @@ async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
 /// Persists the server origin chosen on the local Connect screen. This is the
 /// trust root for automatic Connector start/pairing and the content webview's
 /// navigation guard, so the value is validated and a changed server stops the
-/// currently running Connector immediately.
+/// currently running Connector immediately. Do not read `webview.url()` here:
+/// on Android the Tao event loop runs on the UI thread and `Webview::url()`
+/// waits on a main-pipe callback served by that same thread, so it blocks
+/// until timeout. Tauri's ACL already rejects custom commands from remote
+/// origins, and the local Connect page never takes a server from a query
+/// string, so only shell-owned local pages can reach this command.
 #[tauri::command]
 fn remember_server(
     app: AppHandle,
     state: State<'_, SettingsState>,
-    webview: tauri::Webview,
     server_url: String,
 ) -> Result<(), String> {
-    if !webview
-        .url()
-        .ok()
-        .is_some_and(|url| is_local_connect_page(&url))
-    {
-        return Err("the server can only be remembered by the local Connect page".to_string());
-    }
     let input = server_url.trim();
     if input.is_empty() {
         return Err("invalid server url".to_string());
@@ -1469,16 +1466,8 @@ fn remember_server(
 fn remember_resume_server(
     app: AppHandle,
     state: State<'_, SettingsState>,
-    webview: tauri::Webview,
     server_url: String,
 ) -> Result<(), String> {
-    if !webview
-        .url()
-        .ok()
-        .is_some_and(|url| is_local_connect_page(&url))
-    {
-        return Err("resume origins can only be set by the local Connect page".to_string());
-    }
     let origin =
         normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
     let mut settings = state
@@ -1496,24 +1485,18 @@ fn remember_resume_server(
 }
 
 /// Runtime-only navigation grant for the local Connect screen's hand-off.
-/// Only the local page can call it, and only for a server the shell already
-/// knows about (configured server, remembered resume origin, pairing record,
-/// or the workspace it came from before "Change server"). A server supplied in
-/// a query string is therefore never authorized.
+/// Only a server the shell already knows about is accepted (configured server,
+/// remembered resume origin, pairing record, or the workspace it came from
+/// before "Change server"). A server supplied in a query string is never in
+/// that set; custom commands are additionally local-page-only under Tauri's
+/// ACL. This command does not call `webview.url()` (unsafe on Android's UI
+/// thread event loop).
 #[tauri::command]
 fn authorize_navigation(
     app: AppHandle,
     state: State<'_, SettingsState>,
-    webview: tauri::Webview,
     server_url: String,
 ) -> Result<(), String> {
-    if !webview
-        .url()
-        .ok()
-        .is_some_and(|url| is_local_connect_page(&url))
-    {
-        return Err("navigation can only be authorized by the local Connect page".to_string());
-    }
     let origin =
         normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
     let configured = configured_server_origin(&app).unwrap_or_default();

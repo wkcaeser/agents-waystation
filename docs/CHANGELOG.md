@@ -82,8 +82,10 @@ wire shape:
   exists, so a failed re-pair cannot present the old server's token to a new
   server. The navigation guard runs as a Tauri plugin for all webviews
   (including Android's config-created main WebView), and
-  `authorize_navigation`/`remember_server`/`remember_resume_server` require the
-  local Connect page and a shell-known origin. Logout revokes the session on
+  `authorize_navigation`/`remember_server`/`remember_resume_server` are
+  local-page-only under Tauri's ACL and accept only shell-known origins;
+  they avoid `Webview::url()` because Android's UI-thread event loop can
+  deadlock on the main-pipe wait. Logout revokes the session on
   whichever configured/authorized origin the content WebView is actually on.
   The shell rejects non-loopback plain HTTP (loopback `localhost`/`127.0.0.1`
   only, matching Android and the Connect page), clears legacy LAN HTTP
