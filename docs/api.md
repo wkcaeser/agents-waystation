@@ -380,8 +380,11 @@ the row.
   with a chunk still in flight, the Server removes the gate immediately without
   DB I/O, records a repair obligation/epoch in memory and a bounded-retry
   worker persists `needs_repair`; no unlocked fallback snapshot is broadcast.
-  The returning chunk's repair resets/materializes and publishes a `Final`
-  snapshot; a successful `Final` clears speculative `needs_repair` only while
+  While the old multi-chunk stream is still open, reset/rebuild and a new gate
+  wait until that stream ends (its `Final` for Final-capable Connectors,
+  idle/quiescence for legacy Connectors, or Connector loss); old chunks and
+  `Final` never close or clear the repair gate. Repair then resets/materializes
+  and publishes a `Final` snapshot; a successful `Final` clears speculative `needs_repair` only while
   the gate still exists, the epoch is unchanged and no watchdog repair is owed.
   An accepted materialization re-arms the initial timeout/generation; a
   legacy Connector without

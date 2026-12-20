@@ -18,7 +18,9 @@
 - **priming 与扫描协调。** Connector 公布 `events.materialization.final`。支持该能力的 Connector 只在收到
   `EventBatch.Final` 时完成 priming（10 秒初始/兜底超时，分块到达会延长，并带在途看门狗）。若看门狗在分块仍在途时到期，
   Server 会立即移除 priming 门控且不进行数据库 I/O，先在内存记录修复义务/epoch，再由有界重试工作线程持久化
-  `needs_repair`；不会广播未加锁的回退快照。卡住的分块返回后，修复会重置/物化窗口并发布 `Final` 快照。成功的 `Final`
+  `needs_repair`；不会广播未加锁的回退快照。只要看门狗触发前的多分块流仍打开，重置/重建和新门控会推迟到该流结束：
+  Final-capable Connector 等到 `Final`，旧版 Connector 等到空闲/静默，或 Connector 断开。旧流的分块和 `Final` 绝不会关闭或
+  清除新的修复门控；Connector 断开也会结束旧流并调度修复。流结束后修复会重置/物化窗口并发布 `Final` 快照。成功的 `Final`
   仅在门控仍存在、修复 epoch 未变且没有待处理看门狗修复时清除推测性的 `needs_repair`。没有该能力的旧 Connector
   仍通过 2 秒分块空闲回退完成。Connector hello 之后，Server 会等待首个完整的非 delta 会话快照（`Complete=true`），
   最多 10 秒后兜底，再重新派发命令。Connector 在连接 Server 前完成初始扫描，并在 hello 之后立即发送最新元数据
@@ -35,7 +37,8 @@
   `outboxQuarantined` 计数；`status`/`doctor` 也能读取隔离列出现之前的 index.db 结构）。Harness/会话元数据快照按类型全局有序，
   旧快照在途或等待重试时新快照不会越过它；`upsert_failed` 元数据拒绝会重试而不是隔离。永久拒绝的事件批次会立即触发合并的
   全窗口物化重同步，并在重同步被接受前暂扣该会话的后续事件帧；持久化的 `outbox_resync` 标记只在所有重放物化批次
-  （使用 Materialization 和 Final）都被确认后清除。每个连接都会根据持久标记和发件箱行重建内存重同步状态，
+  （使用 Materialization 和 Final）都在一轮完整重放中被确认后清除；重放期间若发生快速永久拒绝或裁剪，该轮重放会中止、
+  丢弃部分重放行并保留/重写持久标记，因此被拒绝、部分完成或被裁剪的重放分块绝不能被误认为已接受。每个连接都会根据持久标记和发件箱行重建内存重同步状态，
   被裁剪的重放行会再次重放，重启后重同步重放仍排在后续事件行之前。来自旧对端的过期帧会把会话标记为积压，避免后续帧越过它；
   在 `StartTurn` 期间到达的 Bridge Stop 会等待启动完成，只中断已接受的回合；接受前的 Stop 会取消暂存，不会启动回合。
 - **Web 客户端。** 只有一个恢复唤醒负责方：`aw.services` 负责套接字唤醒（`visibilitychange`、仅离线时的 `online`、

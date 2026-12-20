@@ -30,8 +30,13 @@ Connector outbox/ACP/Bridge ordering, client recovery and Android OAuth trust.
   still in flight, the Server removes the priming gate immediately without DB
   I/O, records an in-memory repair obligation/epoch and a bounded-retry worker
   persists `needs_repair`; no unlocked fallback snapshot is broadcast. When the
-  stuck chunk returns, repair resets/materializes and publishes a `Final`
-  snapshot. A successful `Final` clears speculative `needs_repair` only while
+  pre-watchdog multi-chunk stream is still open, reset/rebuild and a new gate
+  are deferred until that stream ends: `Final` for Final-capable Connectors,
+  idle/quiescence for legacy Connectors, or Connector loss. Old-stream chunks
+  and `Final` never close or clear the new repair gate; Connector loss ends the
+  old stream and schedules repair. Once the stream ends, repair
+  resets/materializes and publishes a `Final` snapshot. A successful `Final`
+  clears speculative `needs_repair` only while
   the gate exists, the repair epoch is unchanged and no watchdog repair is owed.
   Legacy Connectors without the capability still complete behind the 2-second
   chunk-idle fallback. After Connector hello the Server waits for the first
@@ -66,8 +71,11 @@ Connector outbox/ACP/Bridge ordering, client recovery and Android OAuth trust.
   quarantining. Permanently rejected event batches trigger an immediate
   coalesced full-window materialization resync and hold later session event
   frames until it is accepted; the durable `outbox_resync` marker clears only
-  after all replay materialization batches (using Materialization and Final)
-  are acknowledged. Each connection rebuilds in-memory resync state from
+  when a complete replay pass has every replay materialization batch (using
+  Materialization and Final) acknowledged; a fast permanent rejection or trim
+  during a pass aborts it, discards partial replay rows and keeps/re-marks the
+  durable marker, so rejected, partial or trimmed replay chunks cannot be
+  mistaken for acceptance. Each connection rebuilds in-memory resync state from
   durable markers and rows, trimmed replay rows are replayed again, and resync
   replay stays ahead of later event rows across restart. A stale frame from an
   old peer marks the session backlog so later frames do not overtake it; a

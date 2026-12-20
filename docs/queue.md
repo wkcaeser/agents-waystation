@@ -172,8 +172,11 @@ shares the same delivery contract:
   records an `outbox_resync` marker and triggers an immediate coalesced
   full-window materialization resync; later session event frames are held
   until that resync is accepted. The resync uses `Materialization=true` and
-  `Final`; the durable marker clears only after all replay materialization
-  batches are acknowledged. Each connection rebuilds in-memory resync state
+  `Final`; the durable marker clears only when a complete replay pass has all
+  replay materialization batches acknowledged. A fast permanent rejection or
+  trim during a pass aborts it, discards partial replay rows and keeps/rebuilds
+  the durable marker, so rejected, partial or trimmed replay chunks cannot be
+  mistaken for acceptance. Each connection rebuilds in-memory resync state
   from durable markers and rows, trimmed replay rows are replayed again, and
   resync replay stays ahead of later event rows across restart.
   `status` and `doctor` report the quarantined count as `outboxQuarantined`

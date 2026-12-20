@@ -114,8 +114,13 @@ viewer/controller only.
   while a chunk is still in flight, the Server removes the priming gate
   immediately without DB I/O, records an in-memory repair obligation and
   epoch, and a bounded-retry persistence worker marks `needs_repair`; no
-  unlocked fallback snapshot is broadcast. When the stuck chunk returns, repair
-  resets/materializes the window and publishes a `Final` snapshot. A successful
+  unlocked fallback snapshot is broadcast. While the pre-watchdog multi-chunk
+  stream is still open, reset/rebuild and creation of a new gate are deferred
+  until that stream ends: `Final` for Final-capable Connectors, idle/quiescence
+  for legacy Connectors, or Connector loss. Old-stream chunks and `Final` are
+  drained without closing or clearing the new repair gate; once the stream
+  ends, repair resets/materializes the window and publishes a `Final` snapshot.
+  Connector loss ends the old stream and schedules repair. A successful
   `Final` clears speculative `needs_repair` only while the gate still exists,
   the repair epoch is unchanged and no watchdog repair is owed. Legacy
   Connectors without the capability complete via a 2-second chunk-idle timer
@@ -192,11 +197,14 @@ viewer/controller only.
   older snapshot is in flight or awaiting retry. A permanent event-batch
   rejection triggers an immediate coalesced full-window materialization resync
   and holds later session event frames until the resync is accepted. The
-  durable `outbox_resync` marker clears only after all replay materialization
-  batches (using Materialization and Final) are acknowledged; per-connection
-  in-memory resync state is rebuilt from durable markers and rows, trimmed
-  replay rows are replayed again, and resync replay stays ahead of later event
-  rows across restart. A stale frame from an
+  durable `outbox_resync` marker clears only when a complete replay pass has
+  every replay materialization batch (using Materialization and Final)
+  acknowledged; a fast permanent rejection or trim during a pass aborts it,
+  discards partial replay rows and keeps/re-marks the durable marker, so
+  rejected, partial or trimmed replay chunks cannot be mistaken for acceptance.
+  Per-connection in-memory resync state is rebuilt from durable markers and
+  rows, trimmed replay rows are replayed again, and resync replay stays ahead
+  of later event rows across restart. A stale frame from an
   old peer marks the session backlog so later frames do not overtake it; a
   completion from a closed prior connection is not marked in flight on the new
   connection. Read-only `status`/`doctor` inspect an index.db schema from before
@@ -613,7 +621,10 @@ capabilities `host.metrics.docker`, `host.metrics.gpu.nvidia`,
   and an in-flight watchdog. On watchdog expiry with a stuck chunk the gate is
   removed immediately without DB I/O, a repair obligation/epoch is recorded in
   memory and a bounded-retry worker persists `needs_repair`; no unlocked
-  fallback snapshot is broadcast, and the returning chunk's repair
+  fallback snapshot is broadcast. Reset/rebuild and a new gate are deferred
+  while the old multi-chunk stream is still open, until its `Final`
+  (Final-capable), idle/quiescence (legacy) or Connector loss ends it; old
+  chunks and `Final` never close or clear the repair gate, after which repair
   resets/materializes with a `Final` snapshot. A successful `Final` clears
   speculative `needs_repair` only while the gate still exists, the repair epoch
   is unchanged and no watchdog repair is owed. An accepted materialization
