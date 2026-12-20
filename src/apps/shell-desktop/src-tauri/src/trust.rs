@@ -132,6 +132,33 @@ pub(crate) fn trusted_logout_origin(
     None
 }
 
+/// Origin to persist as the configured server on desktop exit.
+///
+/// A signed-out shell (`configured_server` empty) must not promote a resume
+/// grant or a transient page URL into the configured trust root. Login,
+/// registration, portal and non-page routes are also never persisted; only a
+/// real http(s) server page while a server is already configured is eligible.
+pub(crate) fn persistable_server_origin(
+    configured_server: &str,
+    content_url: &Url,
+) -> Option<String> {
+    normalize_server_origin(configured_server)?;
+    if is_login_path(content_url) {
+        return None;
+    }
+    let path = content_url.path();
+    const NON_PAGE_PREFIXES: [&str; 5] = ["/api/", "/auth/", "/assets/", "/plugins/", "/shell/"];
+    const NON_PAGE_PATHS: [&str; 3] = ["/sw.js", "/favicon.ico", "/icon.png"];
+    if NON_PAGE_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(*prefix))
+        || NON_PAGE_PATHS.contains(&path)
+    {
+        return None;
+    }
+    normalize_server_origin(content_url.as_str())
+}
+
 /// True when `requested` is one of the server origins the shell already knows
 /// about. Used by `authorize_navigation` so the local Connect page can only
 /// grant a hand-off to a server the shell remembered, never an arbitrary URL
@@ -528,6 +555,73 @@ mod tests {
                 "https://configured.example",
                 Some("https://previous.example"),
                 &url("https://evil.example/")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn exit_persistence_skips_signed_out_and_login_routes() {
+        // Signed-out shell: must not promote the resume server into configured.
+        assert_eq!(
+            persistable_server_origin("", &url("https://saved.example/workspace")),
+            None
+        );
+        // Login/registration/portal routes are never persisted, with or without
+        // query parameters.
+        let configured = "https://aw.example";
+        for target in [
+            "https://aw.example/login",
+            "https://aw.example/login?next=/&origin=http://tauri.localhost",
+            "https://aw.example/register?code=abc",
+            "https://aw.example/portal",
+            "https://aw.example/portal/login?next=/",
+        ] {
+            assert_eq!(
+                persistable_server_origin(configured, &url(target)),
+                None,
+                "{target}"
+            );
+        }
+        // Non-page and non-http(s) URLs are ignored.
+        for target in [
+            "https://aw.example/api/v1/meta",
+            "https://aw.example/auth/app/boot?code=abc",
+            "https://aw.example/assets/app.js",
+            "https://aw.example/sw.js",
+            "http://tauri.localhost/connect.html",
+            "tauri://localhost/connect.html",
+            "about:blank",
+        ] {
+            assert_eq!(
+                persistable_server_origin(configured, &url(target)),
+                None,
+                "{target}"
+            );
+        }
+        // Real workspace/server pages refresh the origin only while configured.
+        assert_eq!(
+            persistable_server_origin(configured, &url("https://aw.example/s/session-1"))
+                .as_deref(),
+            Some("https://aw.example")
+        );
+        assert_eq!(
+            persistable_server_origin(configured, &url("https://aw.example/")).as_deref(),
+            Some("https://aw.example")
+        );
+        assert_eq!(
+            persistable_server_origin(
+                "https://aw.example",
+                &url("https://previous.example/s/session-2")
+            )
+            .as_deref(),
+            Some("https://previous.example")
+        );
+        // Legacy LAN cleartext is still rejected by the URL policy.
+        assert_eq!(
+            persistable_server_origin(
+                "https://aw.example",
+                &url("http://192.168.1.20:8080/s/session-1")
             ),
             None
         );

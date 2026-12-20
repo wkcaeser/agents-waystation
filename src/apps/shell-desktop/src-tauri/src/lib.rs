@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::webview::PageLoadEvent;
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
@@ -12,9 +13,9 @@ use tauri_plugin_shell::ShellExt;
 mod trust;
 use trust::{
     decide_connector_start, is_login_path, navigation_allowed, normalize_server_origin,
-    pairing_matches_server, parse_connector_state, server_origin_allowed, trusted_content_origin,
-    trusted_logout_origin, ConnectorBlockReason, ConnectorStartDecision, ConnectorStartMode,
-    ConnectorTokenState,
+    pairing_matches_server, parse_connector_state, persistable_server_origin,
+    server_origin_allowed, trusted_content_origin, trusted_logout_origin, ConnectorBlockReason,
+    ConnectorStartDecision, ConnectorStartMode, ConnectorTokenState,
 };
 
 #[cfg(desktop)]
@@ -90,6 +91,39 @@ struct Connector {
 
 #[derive(Clone, Default)]
 struct ConnectorState(Arc<Mutex<Connector>>);
+
+/// Serializes Connector start attempts between the background monitor and the
+/// manual reconnect command. The flag is held from before the slow pairing-code
+/// POST until the sidecar spawn has finished, so both paths cannot mint pairing
+/// codes or spawn sidecars concurrently.
+#[derive(Clone, Default)]
+struct ConnectorAttempt(Arc<AtomicBool>);
+
+struct ConnectorAttemptGuard(Arc<AtomicBool>);
+
+impl Drop for ConnectorAttemptGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn begin_connector_attempt(flag: &Arc<AtomicBool>) -> Option<ConnectorAttemptGuard> {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| ConnectorAttemptGuard(flag.clone()))
+}
+
+/// Contention policy when another attempt already holds the slot: the monitor
+/// skips silently (it will observe status/backoff on its next tick), while an
+/// explicit user reconnect reports a transient error without touching the
+/// in-progress attempt.
+fn connector_attempt_contention(explicit: bool) -> Result<(), String> {
+    if explicit {
+        Err("connector start is already in progress; try again".to_string())
+    } else {
+        Ok(())
+    }
+}
 
 /// Locally persisted launch preferences (settings.json in the app config
 /// directory). `auto_start` and `silent_start` default to off; the connector's
@@ -688,6 +722,10 @@ async fn start_connector(
             );
         }
     }
+    let attempt_flag = app.state::<ConnectorAttempt>().0.clone();
+    let Some(_attempt_guard) = begin_connector_attempt(&attempt_flag) else {
+        return Err("connector start is already in progress".to_string());
+    };
     start_connector_impl(app, state.0.clone(), server, pair_code).await
 }
 
@@ -984,7 +1022,14 @@ fn create_pairing_code(server: &str, cookie: &str) -> Result<String, String> {
         "{}/api/v1/devices/pairing-code",
         server.trim_end_matches('/')
     );
-    let response = ureq::post(&url)
+    // The monitor/UI thread calling this must never hang on a stalled server:
+    // ureq defaults to no read/write timeout.
+    let agent = ureq::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .build();
+    let response = agent
+        .post(&url)
         .set("Cookie", cookie)
         .call()
         .map_err(|error| match error {
@@ -1049,8 +1094,16 @@ async fn ensure_connector_running(
     server: &str,
     explicit: bool,
 ) -> Result<(), String> {
+    let attempt_flag = app.state::<ConnectorAttempt>().0.clone();
+    let Some(_attempt_guard) = begin_connector_attempt(&attempt_flag) else {
+        return connector_attempt_contention(explicit);
+    };
     let shared = app.state::<ConnectorState>().0.clone();
-    {
+    if explicit {
+        // The manual reconnect must supersede a running or errored Connector,
+        // but only after serializing against the monitor.
+        stop_connector_now(app);
+    } else {
         let connector = shared.lock().map_err(|_| STATE_POISONED)?;
         if matches!(
             connector.status.status,
@@ -1091,6 +1144,15 @@ async fn ensure_connector_running(
         ConnectorStartDecision::Start(mode) => {
             let mut pair_code = String::new();
             if matches!(mode, ConnectorStartMode::Pair) {
+                // Do not mint a single-use pairing code when the bundled
+                // sidecar cannot be started at all; the monitor would otherwise
+                // burn codes (and server rate limit) on every retry.
+                if let Err(error) = app.shell().sidecar(CONNECTOR_SIDECAR) {
+                    return Err(fail_connector(
+                        &shared,
+                        format!("connector sidecar unavailable: {error}"),
+                    ));
+                }
                 let cookie = match cookie_header_for(app, server) {
                     Some(cookie) => cookie,
                     None => {
@@ -1125,15 +1187,24 @@ fn remove_legacy_connector_entry() {
     }
 }
 
+#[cfg(desktop)]
+fn next_monitor_retry_delay(current: std::time::Duration) -> std::time::Duration {
+    (current.saturating_mul(2)).min(std::time::Duration::from_secs(120))
+}
+
 /// The Connector is only allowed to run while the app process is alive and the
 /// content webview sits on the configured server's logged-in workspace. A
 /// background thread watches that state, starts the Connector (pairing it on
 /// first use) and stops it on sign-out or server change. Switching servers
 /// leaves an old pairing record behind, which blocks silent re-pairing until
-/// the user hits "重连" in the local settings.
+/// the user hits "重连" in the local settings. Retries back off exponentially
+/// (12s to 120s) so a stalled server or failing sidecar does not spin.
 #[cfg(desktop)]
 fn spawn_connector_monitor(app: AppHandle) {
     std::thread::spawn(move || {
+        let initial_retry = std::time::Duration::from_secs(12);
+        let mut retry_delay = initial_retry;
+        let mut running_since: Option<std::time::Instant> = None;
         let mut last_attempt = std::time::Instant::now() - std::time::Duration::from_secs(60);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1145,18 +1216,38 @@ fn spawn_connector_monitor(app: AppHandle) {
                 .unwrap_or(ConnectorPhase::Stopped);
             match content_server(&app) {
                 Some(server) => {
-                    if matches!(phase, ConnectorPhase::Stopped | ConnectorPhase::Error)
-                        && last_attempt.elapsed() > std::time::Duration::from_secs(12)
-                    {
+                    if phase == ConnectorPhase::Running {
+                        let since = running_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() > std::time::Duration::from_secs(60) {
+                            retry_delay = initial_retry;
+                        }
+                        continue;
+                    }
+                    running_since = None;
+                    if matches!(phase, ConnectorPhase::Stopped | ConnectorPhase::Error) {
+                        if last_attempt.elapsed() <= retry_delay {
+                            continue;
+                        }
+                        if phase == ConnectorPhase::Error {
+                            retry_delay = next_monitor_retry_delay(retry_delay);
+                        }
                         last_attempt = std::time::Instant::now();
                         if let Err(error) = tauri::async_runtime::block_on(
                             ensure_connector_running(&app, &server, false),
                         ) {
                             eprintln!("[connector] monitor: {error}");
+                            if phase != ConnectorPhase::Error {
+                                retry_delay = next_monitor_retry_delay(retry_delay);
+                            }
                         }
                     }
                 }
                 None => {
+                    running_since = None;
+                    retry_delay = initial_retry;
+                    // Retry immediately when content returns to a server after
+                    // having been away from the configured origin.
+                    last_attempt = std::time::Instant::now() - std::time::Duration::from_secs(60);
                     if matches!(phase, ConnectorPhase::Running | ConnectorPhase::Starting) {
                         stop_connector_now(&app);
                     }
@@ -1170,9 +1261,10 @@ fn spawn_connector_monitor(app: AppHandle) {
 async fn connector_reconnect(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        stop_connector_now(&app);
         let server = content_server(&app)
             .ok_or_else(|| "not logged in on the configured server".to_string())?;
+        // `ensure_connector_running` acquires the attempt slot and stops the
+        // current sidecar only after it is serialized against the monitor.
         return ensure_connector_running(&app, &server, true).await;
     }
     #[cfg(not(desktop))]
@@ -1609,32 +1701,35 @@ async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Resu
 }
 
 /// Remembers the server origin the main window ended on so the next launch can
-/// re-open it directly. Runs on app exit; the connect page (app origin) and a
-/// signed-out state are ignored.
+/// re-open it directly. Runs on app exit; only a configured shell may refresh
+/// its configured origin, and login/register/portal/API/asset URLs and local
+/// app pages are ignored so a signed-out shell never promotes a resume grant or
+/// transient page into the configured server.
+#[cfg(desktop)]
 fn persist_current_server(app: &AppHandle) {
-    #[cfg(desktop)]
-    let url = content_webview(app).and_then(|webview| webview.url().ok());
-    #[cfg(not(desktop))]
-    let url: Option<tauri::Url> = None;
-    let url = match url {
-        Some(url) => url,
-        None => match app
-            .get_webview("main")
-            .and_then(|webview| webview.url().ok())
-        {
-            Some(url) => url,
-            None => return,
-        },
-    };
-    // Apply the same policy as the Connect screen: local app pages and
-    // non-loopback cleartext HTTP servers are never persisted as the server.
-    let Some(origin) = trust::origin_of(&url).and_then(|origin| normalize_server_origin(&origin))
-    else {
+    // Never call Webview::url() on Android: the Tao event loop runs on the UI
+    // thread and the wry getter blocks on a MainPipe callback serviced by that
+    // same thread until the 10s timeout. Android always starts at the local
+    // Connect page and persists trusted origins through remember_server /
+    // remember_resume_server instead.
+    let url = content_webview(app)
+        .and_then(|webview| webview.url().ok())
+        .or_else(|| {
+            app.get_webview("main")
+                .and_then(|webview| webview.url().ok())
+        });
+    let Some(url) = url else {
         return;
     };
     let state = app.state::<SettingsState>();
     let loaded = state.0.lock().map(|settings| settings.clone());
     let Ok(mut settings) = loaded else {
+        return;
+    };
+    // Apply the Connect-screen URL policy and refuse login/register/portal/
+    // non-page routes. An empty `server_url` (signed out) is never populated
+    // from the current page, even when that page is a resume-authorized server.
+    let Some(origin) = persistable_server_origin(&settings.server_url, &url) else {
         return;
     };
     if settings.server_url == origin && settings.last_server_url == origin {
@@ -1676,6 +1771,23 @@ fn navigation_guard_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             let app = webview.app_handle();
             navigation_guard_allows(app, url)
         })
+        // Defense in depth for navigations the platform navigation handler
+        // never reports (notably Android POST 307/308 redirects, which wry's
+        // WebViewClient does not route through shouldOverrideUrlLoading). The
+        // page-load Started hook still sees the committed URL; replace a
+        // disallowed page with the shell's local page rather than leaving a
+        // third-party document running with the remote capability.
+        .on_page_load(|webview, payload| {
+            if payload.event() != PageLoadEvent::Started {
+                return;
+            }
+            if navigation_guard_allows(webview.app_handle(), payload.url()) {
+                return;
+            }
+            if let Ok(fallback) = connect_page_url() {
+                let _ = webview.navigate(fallback);
+            }
+        })
         .build()
 }
 
@@ -1698,6 +1810,7 @@ pub fn run() {
     }
     builder
         .manage(ConnectorState::default())
+        .manage(ConnectorAttempt::default())
         .manage(SettingsState::default())
         .manage(ExitState::default())
         .manage(PreviousServerState::default())
@@ -1777,8 +1890,14 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 #[cfg(desktop)]
-                stop_connector_now(app_handle);
-                persist_current_server(app_handle);
+                {
+                    stop_connector_now(app_handle);
+                    persist_current_server(app_handle);
+                }
+                #[cfg(not(desktop))]
+                {
+                    let _ = app_handle;
+                }
             }
         });
 }
@@ -1837,5 +1956,50 @@ mod tests {
         let mut loaded = settings("", "http://192.168.1.20:8080");
         assert!(sanitize_settings(&mut loaded));
         assert_eq!(loaded.last_server_url, "");
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn monitor_retry_backoff_doubles_and_is_capped() {
+        use std::time::Duration;
+
+        assert_eq!(
+            next_monitor_retry_delay(Duration::from_secs(12)),
+            Duration::from_secs(24)
+        );
+        assert_eq!(
+            next_monitor_retry_delay(Duration::from_secs(48)),
+            Duration::from_secs(96)
+        );
+        assert_eq!(
+            next_monitor_retry_delay(Duration::from_secs(96)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            next_monitor_retry_delay(Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn connector_start_attempts_are_serialized() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = begin_connector_attempt(&flag).expect("first attempt starts");
+        assert!(begin_connector_attempt(&flag).is_none());
+        // While held, the monitor skips and the manual reconnect reports a
+        // transient error; neither can start a second pairing/spawn.
+        assert_eq!(connector_attempt_contention(false), Ok(()));
+        assert!(connector_attempt_contention(true).is_err());
+        drop(first);
+        let second = begin_connector_attempt(&flag).expect("attempt can start after release");
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(begin_connector_attempt(&flag).is_none());
+        drop(second);
+        assert!(!flag.load(Ordering::SeqCst));
+        // Dropping a failed/early-return guard must release the slot promptly.
+        {
+            let _early_return = begin_connector_attempt(&flag).expect("slot released");
+        }
+        assert!(begin_connector_attempt(&flag).is_some());
     }
 }
