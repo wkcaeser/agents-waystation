@@ -147,22 +147,23 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 		CatalogJson: catalogJSON, ConfigRevision: catalogRevision,
 	}
 	rootExists := false
-	walkIncomplete := false
+	keepAllMissing := false
+	failedPaths := map[string]struct{}{}
+	uncertainDirs := map[string]struct{}{}
 	if info, err := os.Stat(root); err == nil && info.IsDir() {
 		rootExists = true
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		walkIncomplete = true
+		keepAllMissing = true
 		slog.Warn("DSH sessions root could not be inspected; keeping previous session states", "root", root, "error", err)
 	}
 	seen := map[string]struct{}{}
 	observedByPath := map[string]string{}
-	unsupportedSeen := false
 	if rootExists {
 		sessionsRoot := filepath.Join(root, "sessions")
 		walkErr := filepath.WalkDir(sessionsRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if !errors.Is(walkErr, fs.ErrNotExist) {
-					walkIncomplete = true
+					failedPaths[filepath.Clean(path)] = struct{}{}
 					slog.Warn("DSH session directory walk failed; keeping previous session states", "path", path, "error", walkErr)
 				}
 				return nil
@@ -181,7 +182,10 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 				return nil
 			}
 			if !supported {
-				unsupportedSeen = true
+				// A future-format file in this session directory may be the
+				// upgraded form of a cached v4 session; keep only sessions in
+				// this directory from being marked missing.
+				uncertainDirs[filepath.Dir(filepath.Clean(path))] = struct{}{}
 				s.noteUnsupportedDSHFile(path, version)
 				return nil
 			}
@@ -196,7 +200,7 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 			session, changed, err := s.scanFile(ctx, path)
 			if err != nil || session == nil {
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					walkIncomplete = true
+					failedPaths[filepath.Clean(path)] = struct{}{}
 					slog.Warn("DSH session file could not be read; keeping previous session states", "path", path, "error", err)
 				}
 				return nil
@@ -233,7 +237,7 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 	// Only mark unseen sessions missing when the scan actually completed. A
 	// transient permission/I/O failure or an unsupported future DSH file
 	// version must keep the previous state instead of fabricating missing rows.
-	if !walkIncomplete && !unsupportedSeen {
+	if !keepAllMissing {
 		for id, session := range s.byID {
 			if _, ok := seen[id]; ok {
 				continue
@@ -243,6 +247,12 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 				continue
 			}
 			if _, ok := observed[id]; ok {
+				continue
+			}
+			if failedPathCovers(failedPaths, session.Path) {
+				continue
+			}
+			if _, uncertain := uncertainDirs[filepath.Dir(filepath.Clean(session.Path))]; uncertain {
 				continue
 			}
 			if session.SourceState != "missing" {

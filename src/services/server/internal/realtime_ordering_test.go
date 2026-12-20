@@ -767,3 +767,45 @@ func TestWindowResetAndGCDropRespectSessionWriteLock(t *testing.T) {
 		t.Fatal("DropSessionDetails did not complete after unlock")
 	}
 }
+
+func TestRuntimeBroadcastSerializesWithSessionWrites(t *testing.T) {
+	store, userID, _, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	viewer, err := store.UpsertViewerDevice(ctx, userID, fmt.Sprintf("runtime-viewer-%d", time.Now().UnixNano()), "Viewer", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newV2TestServer(t, store)
+	client := newClientConnV2(nil, userID, viewer.ID)
+	client.send = make(chan []byte, 8)
+	server.hubV2.AddClient(client)
+	sub := server.hubV2.Subscribe(client, sessionID)
+	if !sub.finish(0) {
+		t.Fatal("subscription did not activate")
+	}
+
+	unlock := store.LockSessionWrite(sessionID)
+	done := make(chan error, 1)
+	go func() {
+		done <- server.broadcastV2RuntimeFrame(ctx, &waystationv2.RuntimeStatusFrame{
+			SessionId: sessionID, State: stateRunning, UpdatedAtUnixMs: time.Now().UnixMilli(),
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("runtime broadcast bypassed the session write lock: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runtime broadcast after unlock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runtime broadcast did not finish after the session write lock was released")
+	}
+	if runtime := nextV2Frame(t, client).GetRuntime(); runtime == nil || runtime.GetSessionId() != sessionID {
+		t.Fatalf("runtime frame = %+v, want session %s", runtime, sessionID)
+	}
+}

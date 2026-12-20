@@ -307,3 +307,46 @@ func TestDSHSelectionUpdatePreservesWebOwnership(t *testing.T) {
 	}
 	runtime.Close()
 }
+
+func TestDSHUnsupportedFileDoesNotFreezeOtherMissingSessions(t *testing.T) {
+	home := t.TempDir()
+	path := compressDSHJSONL(t, home, "session-11111111-1111-7111-8111-111111111111", dshFixtureLines())
+	scanner, _ := newTestDSHScanner(t, home)
+	result, err := scanner.Scan(context.Background())
+	if err != nil || len(result.Sessions) != 1 {
+		t.Fatalf("initial scan = %+v err=%v", result.Sessions, err)
+	}
+	futureDir := filepath.Join(home, "sessions", "--tmp-dsh-project--", "session-future")
+	if err := os.MkdirAll(futureDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(futureDir, "session.v5.jsonl.zstd"), []byte("future"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The existing v4 session disappears while an unrelated future-format file
+	// remains. It must still be marked missing rather than freezing every
+	// session in the home.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	result, err = scanner.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Sessions) != 1 || result.Sessions[0].SourceState != "missing" {
+		t.Fatalf("deleted DSH session was not marked missing: %+v", result.Sessions)
+	}
+}
+
+func TestFailedPathCoversOnlyAffectedSubtree(t *testing.T) {
+	failed := map[string]struct{}{"/home/user/projects/bad": {}}
+	if !failedPathCovers(failed, "/home/user/projects/bad/session.jsonl") {
+		t.Fatal("failed directory did not cover child session")
+	}
+	if !failedPathCovers(failed, "/home/user/projects/bad") {
+		t.Fatal("failed path did not cover itself")
+	}
+	if failedPathCovers(failed, "/home/user/projects/good/session.jsonl") {
+		t.Fatal("failed directory froze an unrelated session")
+	}
+}

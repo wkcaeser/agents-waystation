@@ -533,7 +533,7 @@ func TestACPSessionEventsStableIDsAcrossEarlierTurn(t *testing.T) {
 		t.Fatalf("turn id = %q, want %q", got, want)
 	}
 	stepStart := acpEventSingle(t, baseDrafts, EventStepStart)
-	stepID := nativeStepID("acp", sessionID, "acp_msg:m-late")
+	stepID := nativeStepID("acp", sessionID, "acp_turn:"+userItemID+":acp_msg:m-late")
 	if got := stepStart.GetStepId(); got != stepID {
 		t.Fatalf("step id = %q, want %q", got, stepID)
 	}

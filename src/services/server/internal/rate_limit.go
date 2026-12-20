@@ -15,6 +15,7 @@ const (
 	rateLimitScopeLogin         = "auth.login"
 	rateLimitScopeRegister      = "auth.register"
 	rateLimitScopeRefresh       = "auth.refresh"
+	rateLimitScopeLogout        = "auth.logout"
 	rateLimitScopeAppOAuthToken = "auth.app_oauth_token"
 	rateLimitScopeEmailVerify   = "auth.email_verify"
 	rateLimitScopeEmailResend   = "auth.email_resend"
@@ -41,6 +42,7 @@ type rateLimitRules struct {
 	Login         rateLimitRule
 	Register      rateLimitRule
 	Refresh       rateLimitRule
+	Logout        rateLimitRule
 	AppOAuthToken rateLimitRule
 	EmailVerify   rateLimitRule
 	EmailResend   rateLimitRule
@@ -58,6 +60,7 @@ func defaultRateLimitRules() rateLimitRules {
 		Login:         rateLimitRule{Limit: 10, Window: time.Minute},
 		Register:      rateLimitRule{Limit: 5, Window: 10 * time.Minute},
 		Refresh:       rateLimitRule{Limit: 60, Window: time.Minute},
+		Logout:        rateLimitRule{Limit: 30, Window: time.Minute},
 		AppOAuthToken: rateLimitRule{Limit: 30, Window: time.Minute},
 		EmailVerify:   rateLimitRule{Limit: 20, Window: time.Minute},
 		EmailResend:   rateLimitRule{Limit: 3, Window: 10 * time.Minute},
@@ -339,14 +342,19 @@ func (s *Server) allowCommandRateLimit(ctx context.Context, c *clientConnV2, req
 // clientIP returns the peer address by default. X-Forwarded-For is honored
 // only when WAYSTATION_TRUST_PROXY is explicitly enabled, and only for valid
 // IP literals; otherwise an attacker could rotate the rate-limit key at will.
+// The deployment contract is one trusted reverse proxy that appends the real
+// peer address to any client-supplied X-Forwarded-For value. Only the rightmost
+// hop is therefore trusted: a spoofed leftmost value can never select the
+// rate-limit key or audit IP.
 func (s *Server) clientIP(r *http.Request) string {
 	if r == nil {
 		return "unknown"
 	}
 	if s.cfg.TrustProxy {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			first := strings.TrimSpace(strings.Split(forwarded, ",")[0])
-			if ip := net.ParseIP(first); ip != nil {
+			parts := strings.Split(forwarded, ",")
+			rightmost := strings.TrimSpace(parts[len(parts)-1])
+			if ip := net.ParseIP(rightmost); ip != nil {
 				return ip.String()
 			}
 		}

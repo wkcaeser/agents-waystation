@@ -101,9 +101,10 @@ func codexSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventD
 		synth = append(synth, *converted)
 	}
 	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "codex"), session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
 )
 
 func newACPTestState(t *testing.T, sessionID string) *acpSessionState {
@@ -366,4 +367,76 @@ func acpLowerHex(value string) bool {
 		}
 	}
 	return true
+}
+
+func TestACPStreamingMessageIDAppearsMidStreamDoesNotSplit(t *testing.T) {
+	state := newACPTestState(t, "midstream")
+	_, first := applyACPTestUpdate(t, state, acpTestTextChunk("agent_message_chunk", "hello "), 1000)
+	if len(first) != 1 || first[0].ItemID != "acp:midstream:assistant:1" {
+		t.Fatalf("first chunk = %+v", first)
+	}
+	_, second := applyACPTestUpdate(t, state, acpTestMessageChunkWithID("agent_message_chunk", "m-late", "world"), 1001)
+	if len(second) != 1 {
+		t.Fatalf("second chunk emitted %d items, want 1 rekeyed item", len(second))
+	}
+	if second[0].ItemID != "acp:midstream:assistant:msg:m-late" || second[0].Ordinal != 1 {
+		t.Fatalf("rekeyed item = %+v", second[0])
+	}
+	if got := acpTestMessageText(t, second[0]); got != "hello world" {
+		t.Fatalf("accumulated text = %q", got)
+	}
+	if len(state.items) != 1 {
+		t.Fatalf("items = %d, want one logical message", len(state.items))
+	}
+}
+
+func TestACPOptimisticUserEchoAdoptsNativeMessageID(t *testing.T) {
+	const sessionID = "echo-native-id"
+	live := newACPSessionState("native-echo", sessionID, "harness-1", "/tmp", "demo", 1000)
+	optimisticID := live.addOptimisticUser("hello", nil, 1000)
+	adapter := &ACPAdapter{activePrompts: map[string]*acpActivePrompt{
+		"native-echo": {text: "hello", userItemID: optimisticID},
+	}}
+	raw := json.RawMessage(`{"sessionUpdate":"user_message_chunk","messageId":"u-1","content":{"type":"text","text":"hello"}}`)
+	if !adapter.consumeUserEchoLocked(live, raw) {
+		t.Fatal("matching native echo was not suppressed")
+	}
+	wantID := "acp:" + sessionID + ":user:msg:u-1"
+	if _, ok := live.itemIndex[optimisticID]; ok {
+		t.Fatalf("positional optimistic item %q survived native identity adoption", optimisticID)
+	}
+	if _, ok := live.itemIndex[wantID]; !ok {
+		t.Fatalf("live item ids = %+v, want %q", live.itemIndex, wantID)
+	}
+	if got := acpTestPayloadMap(t, live.items[live.itemIndex[wantID]])["messageId"]; got != "u-1" {
+		t.Fatalf("adopted messageId = %v", got)
+	}
+	replay := newACPSessionState("native-echo", sessionID, "harness-1", "/tmp", "demo", 2000)
+	replay.applyUpdate(raw, 2000)
+	liveDrafts, err := acpSessionEvents(live.snapshot(), converterContext{FallbackTS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayDrafts, err := acpSessionEvents(replay.snapshot(), converterContext{FallbackTS: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveUser, liveTurn := acpDraftByType(liveDrafts, EventUserMessage), acpDraftByType(liveDrafts, EventTurnStart)
+	replayUser, replayTurn := acpDraftByType(replayDrafts, EventUserMessage), acpDraftByType(replayDrafts, EventTurnStart)
+	if liveUser == nil || replayUser == nil || liveTurn == nil || replayTurn == nil {
+		t.Fatalf("missing user/turn drafts: live=%v replay=%v", liveDrafts, replayDrafts)
+	}
+	if liveUser.GetEventId() != replayUser.GetEventId() || liveTurn.GetTurnId() != replayTurn.GetTurnId() {
+		t.Fatalf("live/replay identity differs: user %q/%q turn %q/%q",
+			liveUser.GetEventId(), replayUser.GetEventId(), liveTurn.GetTurnId(), replayTurn.GetTurnId())
+	}
+}
+
+func acpDraftByType(drafts []*EventDraft, eventType string) *waystationv2.ConversationEvent {
+	for _, draft := range drafts {
+		if draft != nil && draft.Event != nil && draft.Event.GetType() == eventType {
+			return draft.Event
+		}
+	}
+	return nil
 }

@@ -292,6 +292,34 @@ describe("WaystationV2Socket", () => {
     expect(socket.isOpen()).toBe(true);
   });
 
+  it("closes the old socket and ignores its frames when retrying after a fatal error", async () => {
+    const frames: string[] = [];
+    const socket = newSocket({ onFrame: (frame) => frames.push(frame.body.case ?? "") });
+    void socket.connect();
+    const first = FakeWebSocket.instances[0]!;
+    first.accept();
+    first.emit(errorFrame("unauthorized", "authentication failed"));
+    expect(socket.fatalError()?.kind).toBe("unauthorized");
+
+    const retry = socket.connect();
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+    const second = FakeWebSocket.instances[1]!;
+    expect(second).toBeDefined();
+    second.accept();
+    await retry;
+    expect(socket.isOpen()).toBe(true);
+    expect(socket.fatalError()).toBeNull();
+
+    // Frames delivered by the abandoned socket must not reach the client or
+    // flip the replacement connection into a terminal error.
+    const delivered = frames.length;
+    first.emit(errorFrame("unauthorized", "authentication failed"));
+    first.emit(errorFrame("protocol_mismatch", "stale"));
+    expect(frames.length).toBe(delivered);
+    expect(socket.fatalError()).toBeNull();
+    expect(socket.isOpen()).toBe(true);
+  });
+
   it("writes commands, fetches and acks when authenticated", () => {
     const socket = newSocket();
     void socket.connect();

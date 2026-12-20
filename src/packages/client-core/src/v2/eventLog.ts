@@ -295,6 +295,8 @@ export class EventLogStore {
       this.replaceAll([], 0n, 0n);
       this.older = hasOlder;
       this.coverageValue = coverage;
+      this.lastPrependLimitReached = false;
+      this.revisionValue += 1;
       return;
     }
 

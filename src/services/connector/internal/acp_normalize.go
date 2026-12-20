@@ -127,6 +127,61 @@ func (s *acpSessionState) currentItem(itemID string) (ParsedItem, bool) {
 	return s.items[index], true
 }
 
+// rekeyItem changes the stable id of an existing in-memory item (for example a
+// positional streaming message that receives its native messageId mid-stream).
+// Existing references are updated so later chunks and the converter see one
+// message identity rather than two fragments.
+func (s *acpSessionState) rekeyItem(oldID, newID, messageID string) bool {
+	oldID = strings.TrimSpace(oldID)
+	newID = strings.TrimSpace(newID)
+	if oldID == "" || newID == "" || oldID == newID {
+		return oldID != "" && oldID == newID
+	}
+	index, ok := s.itemIndex[oldID]
+	if !ok {
+		return false
+	}
+	if _, exists := s.itemIndex[newID]; exists {
+		return false
+	}
+	item := s.items[index]
+	if messageID = strings.TrimSpace(messageID); messageID != "" {
+		var payload map[string]any
+		if json.Unmarshal(item.PayloadJSON, &payload) == nil {
+			payload["messageId"] = messageID
+			if data, err := json.Marshal(payload); err == nil {
+				item.PayloadJSON = data
+				item.ContentHash = contentHash(data)
+			}
+		}
+	}
+	item.ItemID = newID
+	s.items[index] = item
+	delete(s.itemIndex, oldID)
+	s.itemIndex[newID] = index
+	if s.latestNativeMsgID == oldID {
+		s.latestNativeMsgID = newID
+	}
+	for role, segment := range s.currentSegments {
+		if segment == oldID {
+			s.currentSegments[role] = ""
+		}
+	}
+	return true
+}
+
+// adoptNativeUserIdentity gives an optimistic user message the stable identity
+// of the agent's echoed user update when it carries a native messageId. Replay
+// after a connector restart then produces the same item/turn identity.
+func (s *acpSessionState) adoptNativeUserIdentity(oldID, messageID string) bool {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return false
+	}
+	newID := fmt.Sprintf("acp:%s:user:msg:%s", s.sessionID, messageID)
+	return s.rekeyItem(oldID, newID, messageID)
+}
+
 func (s *acpSessionState) appendMessageChunk(role, nativeType, text, messageID string, nowMS int64) (ParsedItem, bool) {
 	if strings.TrimSpace(text) == "" {
 		return ParsedItem{}, false
@@ -139,6 +194,14 @@ func (s *acpSessionState) appendMessageChunk(role, nativeType, text, messageID s
 		// positional segment for the role so a later id-less chunk starts a
 		// fresh positional segment instead of extending an unrelated message.
 		itemID = fmt.Sprintf("acp:%s:%s:msg:%s", s.sessionID, role, messageID)
+		// A message may start without the optional messageId and receive it on
+		// a later update. Re-key the active positional segment instead of
+		// splitting one message into two items with different identities.
+		if _, exists := s.itemIndex[itemID]; !exists && s.currentRole == role {
+			if oldID := s.currentSegments[role]; oldID != "" {
+				s.rekeyItem(oldID, itemID, messageID)
+			}
+		}
 		s.currentSegments[role] = ""
 	} else {
 		itemID = s.currentSegments[role]
@@ -376,6 +439,14 @@ func acpUpdateMessageID(fields map[string]json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func acpRawUpdateMessageID(raw json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return ""
+	}
+	return acpUpdateMessageID(fields)
 }
 
 func (s *acpSessionState) applyPlan(fields map[string]json.RawMessage, nowMS int64) (ParsedItem, bool) {

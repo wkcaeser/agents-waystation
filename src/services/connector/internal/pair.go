@@ -72,6 +72,7 @@ func Pair(ctx context.Context, cfg Config, state State) (State, error) {
 		return state, fmt.Errorf("pairing returned no token")
 	}
 	state.Token = paired.Token
+	state.ServerURL = normalizedServerURL(cfg.ServerURL)
 	if paired.DeviceID != "" {
 		state.DeviceID = paired.DeviceID
 	}

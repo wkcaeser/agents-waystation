@@ -85,6 +85,39 @@ func (s *Server) runAttachmentGC(ctx context.Context) {
 	}
 }
 
+// runAuditGC deletes audit rows older than the configured retention at most
+// once per hour. It runs on the event-GC ticker so no separate lifecycle is
+// needed; a zero retention disables it.
+func (s *Server) runAuditGC(ctx context.Context) {
+	if s == nil || s.store == nil || s.cfg.AuditRetention <= 0 {
+		return
+	}
+	s.eventGCMu.Lock()
+	if !s.lastAuditGC.IsZero() && time.Since(s.lastAuditGC) < time.Hour {
+		s.eventGCMu.Unlock()
+		return
+	}
+	s.lastAuditGC = time.Now()
+	s.eventGCMu.Unlock()
+
+	cutoff := time.Now().UTC().Add(-s.cfg.AuditRetention)
+	var total int64
+	for batch := 0; batch < 10; batch++ {
+		deleted, err := s.store.DeleteAuditEventsBefore(ctx, cutoff, 1000)
+		if err != nil {
+			s.requestLogger(ctx).Warn("audit gc delete", "error", err)
+			break
+		}
+		total += deleted
+		if deleted < 1000 {
+			break
+		}
+	}
+	if total > 0 && s.logger != nil {
+		s.logger.Info("audit gc deleted expired events", "events", total)
+	}
+}
+
 // runEventGC executes one idle pass and, when the payload budget is exceeded,
 // one budget pass. Sessions with a live subscription are never touched: a
 // subscriber is reading that exact window.
@@ -135,6 +168,7 @@ func (s *Server) runEventGC(ctx context.Context) {
 	}
 
 	s.runAttachmentGC(ctx)
+	s.runAuditGC(ctx)
 
 	if s.cfg.EventGlobalBytes > 0 {
 		bytes, err := s.store.EventBytes(ctx)

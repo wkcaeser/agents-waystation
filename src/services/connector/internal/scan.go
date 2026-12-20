@@ -200,13 +200,13 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 	}
 	seen := map[string]struct{}{}
 	observedByPath := map[string]string{}
-	walkIncomplete := false
+	failedPaths := map[string]struct{}{}
 	roots := []string{filepath.Join(root, "sessions"), filepath.Join(root, "archived_sessions")}
 	for _, sessionRoot := range roots {
 		walkErr := filepath.WalkDir(sessionRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if !errors.Is(walkErr, fs.ErrNotExist) {
-					walkIncomplete = true
+					failedPaths[filepath.Clean(path)] = struct{}{}
 					slog.Warn("Codex session directory walk failed; keeping previous session states", "path", path, "error", walkErr)
 				}
 				return nil
@@ -231,7 +231,7 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 			session, changed, err := s.scanFile(ctx, root, path)
 			if err != nil || session == nil {
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					walkIncomplete = true
+					failedPaths[filepath.Clean(path)] = struct{}{}
 					slog.Warn("Codex session file could not be read; keeping previous session states", "path", path, "error", err)
 				}
 				return nil
@@ -256,23 +256,24 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 	for _, id := range observedByPath {
 		observed[id] = struct{}{}
 	}
-	if !walkIncomplete {
-		for id, session := range s.byID {
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			if _, ok := observed[id]; ok {
-				continue
-			}
-			if session.SourceState != "missing" {
-				// Publish a copy so an in-flight metadata or timeline send that
-				// still references the previous ScanResult never observes mutation.
-				missing := *session
-				missing.SourceState = "missing"
-				s.byID[id] = &missing
-				if s.index != nil {
-					_ = s.index.MarkSessionMissing(id)
-				}
+	for id, session := range s.byID {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		if _, ok := observed[id]; ok {
+			continue
+		}
+		if failedPathCovers(failedPaths, session.Path) {
+			continue
+		}
+		if session.SourceState != "missing" {
+			// Publish a copy so an in-flight metadata or timeline send that
+			// still references the previous ScanResult never observes mutation.
+			missing := *session
+			missing.SourceState = "missing"
+			s.byID[id] = &missing
+			if s.index != nil {
+				_ = s.index.MarkSessionMissing(id)
 			}
 		}
 	}
@@ -283,6 +284,23 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 	}
 	sort.Slice(result.Sessions, func(i, j int) bool { return result.Sessions[i].UpdatedAtMS > result.Sessions[j].UpdatedAtMS })
 	return result, nil
+}
+
+// failedPathCovers reports whether one cached session path is under a path
+// whose walk/read failed. Missing-session detection can still proceed for every
+// other session instead of being frozen by one unreadable entry.
+func failedPathCovers(failedPaths map[string]struct{}, sessionPath string) bool {
+	if len(failedPaths) == 0 || strings.TrimSpace(sessionPath) == "" {
+		return false
+	}
+	clean := filepath.Clean(sessionPath)
+	for failed := range failedPaths {
+		failed = filepath.Clean(failed)
+		if clean == failed || strings.HasPrefix(clean, failed+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanFile returns the current session and whether this pass changed it. A

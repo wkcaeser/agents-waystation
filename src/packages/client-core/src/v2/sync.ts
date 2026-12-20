@@ -1012,7 +1012,11 @@ export class SessionSyncController {
         ),
       );
       const clientMessageId = entry?.clientMessageId || frame.clientMessageId;
-      if (clientMessageId) this.optimistic.delete(clientMessageId);
+      if (clientMessageId && this.optimistic.delete(clientMessageId)) {
+        // Dropping the local echo changes the fold input even though no
+        // durable event arrived; invalidate the cached view.
+        this.optimisticRevision += 1;
+      }
       this.emit();
       return;
     }

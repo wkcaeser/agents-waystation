@@ -244,17 +244,15 @@ func (s *Server) requestTailMaterialization(ctx context.Context, session Session
 	// and open the priming gate so queued live batches can flow.
 	if !containsString(s.hostCapabilities(session.HostID), "history.relay.v1") {
 		s.endPriming(session.ID)
-		connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
+		return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
 			Body: &waystationv2.ServerToConnectorFrame_Backfill{Backfill: &waystationv2.BackfillRequest{
 				SessionId: session.ID, Full: true,
 			}}})
-		return true
 	}
-	connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
+	return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
 		Body: &waystationv2.ServerToConnectorFrame_Backfill{Backfill: &waystationv2.BackfillRequest{
 			SessionId: session.ID, TargetTurns: uint32(turns), Materialization: true,
 		}}})
-	return true
 }
 
 // repairDamagedWindows rebuilds damaged live windows as soon as their Host

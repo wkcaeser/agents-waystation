@@ -78,6 +78,11 @@ func (s *Server) serveConnectorWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleClientCommand(ctx context.Context, c *clientConnV2, cmd *waystationv2.CommandFrame, requestID string) {
 	ctx = frameContext(ctx, requestID)
+	if err := s.revalidateClientAuth(ctx, c, true); err != nil {
+		c.enqueueError(requestID, "unauthorized", "authentication expired", false)
+		c.close(websocket.StatusPolicyViolation, "authentication expired")
+		return
+	}
 	if !s.allowCommandRateLimit(ctx, c, requestID) {
 		return
 	}

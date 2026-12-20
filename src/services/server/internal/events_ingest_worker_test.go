@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
@@ -242,5 +243,136 @@ func TestIngestWorkerDoesNotLoseJobsAroundIdleRetirement(t *testing.T) {
 			t.Fatalf("committed %d events (%v), want %d", count, err, batches)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestFailedTailMaterializationClearsPendingSnapshot(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	viewer, err := store.UpsertViewerDevice(ctx, userID, uuid.NewString(), "Viewer", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newV2TestServer(t, store)
+	connector := newConnectorConnV2(nil, hostID, userID, hostID)
+	connector.setCapabilities([]string{"history.relay.v1"})
+	connector.send = make(chan []byte) // full: no writer, so the backfill request fails
+	server.hubV2.AddConnector(connector)
+
+	client := newClientConnV2(nil, userID, viewer.ID)
+	client.send = make(chan []byte, 8)
+	server.hubV2.AddClient(client)
+	server.handleV2Subscribe(ctx, client, &waystationv2.SubscribeFrame{SessionId: sessionID})
+
+	first := nextV2Frame(t, client).GetSnapshot()
+	if first == nil || !first.GetPending() {
+		t.Fatalf("first snapshot = %+v, want pending empty snapshot", first)
+	}
+	second := nextV2Frame(t, client).GetSnapshot()
+	if second == nil {
+		t.Fatal("failed materialization request did not send a refreshed snapshot")
+	}
+	if second.GetPending() {
+		t.Fatal("refreshed snapshot still pending after the request failed")
+	}
+	if server.isPriming(sessionID) {
+		t.Fatal("priming gate leaked after the materialization request failed")
+	}
+}
+
+func TestChunkedMaterializationWaitsForFinalBatch(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	viewer, err := store.UpsertViewerDevice(ctx, userID, uuid.NewString(), "Viewer", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newV2TestServer(t, store)
+	connector := newConnectorConnV2(nil, hostID, userID, hostID)
+	connector.setCapabilities([]string{"history.relay.v1"})
+	connector.send = make(chan []byte, 64)
+	server.hubV2.AddConnector(connector)
+
+	client := newClientConnV2(nil, userID, viewer.ID)
+	client.send = make(chan []byte, 4096)
+	server.hubV2.AddClient(client)
+	server.handleV2Subscribe(ctx, client, &waystationv2.SubscribeFrame{SessionId: sessionID})
+	if snapshot := nextV2Frame(t, client).GetSnapshot(); snapshot == nil || !snapshot.GetPending() {
+		t.Fatalf("initial subscribe snapshot = %+v, want pending empty snapshot", snapshot)
+	}
+
+	const ts = 1_700_000_000_000
+	first := &waystationv2.EventBatch{
+		SessionId: sessionID, Events: ev2TurnEvents(1, ts, true),
+		Materialization: true, Final: false,
+	}
+	server.handleConnectorEventsV2(ctx, connector, &waystationv2.ConnectorFrame{
+		BatchId: "mat-1", Body: &waystationv2.ConnectorFrame_Events{Events: first},
+	}, first)
+	if !server.isPriming(sessionID) {
+		t.Fatal("priming ended after a non-final materialization chunk")
+	}
+	if count, err := store.SessionEventsCount(ctx, sessionID); err != nil || count != 4 {
+		t.Fatalf("events after first materialization chunk = %d, err=%v; want 4", count, err)
+	}
+	assertNoV2Frame(t, client)
+
+	live := &waystationv2.EventBatch{SessionId: sessionID, Events: ev2TurnEvents(3, ts, true), Final: true}
+	server.handleConnectorEventsV2(ctx, connector, &waystationv2.ConnectorFrame{
+		BatchId: "live-after-mat", Body: &waystationv2.ConnectorFrame_Events{Events: live},
+	}, live)
+	time.Sleep(80 * time.Millisecond)
+	if count, err := store.SessionEventsCount(ctx, sessionID); err != nil || count != 4 {
+		t.Fatalf("live batch committed before final materialization chunk: count=%d err=%v", count, err)
+	}
+
+	second := &waystationv2.EventBatch{
+		SessionId: sessionID, Events: ev2TurnEvents(2, ts, true),
+		Materialization: true, Final: true,
+	}
+	server.handleConnectorEventsV2(ctx, connector, &waystationv2.ConnectorFrame{
+		BatchId: "mat-2", Body: &waystationv2.ConnectorFrame_Events{Events: second},
+	}, second)
+	if server.isPriming(sessionID) {
+		t.Fatal("priming gate leaked after final materialization chunk")
+	}
+
+	snapshot := nextV2Frame(t, client).GetSnapshot()
+	if snapshot == nil {
+		t.Fatal("final materialization chunk did not publish a snapshot")
+	}
+	if snapshot.GetPending() {
+		t.Fatal("materialized snapshot still pending")
+	}
+	if len(snapshot.GetEvents()) != 8 {
+		t.Fatalf("materialized snapshot events = %d, want 8", len(snapshot.GetEvents()))
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		count, err := store.SessionEventsCount(ctx, sessionID)
+		if err == nil && count == 12 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued live batch did not commit after final materialization: count=%d err=%v", count, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var seqs []int64
+	for len(seqs) < 4 {
+		frame := nextV2Frame(t, client)
+		events := frame.GetEvents()
+		if events == nil {
+			continue
+		}
+		for _, event := range events.GetEvents() {
+			seqs = append(seqs, event.GetSeq())
+		}
+	}
+	for index, seq := range seqs {
+		if want := int64(9 + index); seq != want {
+			t.Fatalf("live seq[%d] = %d, want %d (all=%v)", index, seq, want, seqs)
+		}
 	}
 }

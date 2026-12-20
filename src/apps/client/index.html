@@ -167,13 +167,20 @@
       (() => {
         // The desktop/Android shell loads this page from a remote Waystation
         // server after the local Connect screen. Tauri injects its IPC globals
-        // into remote content too; hide them so the web client behaves exactly
-        // like a browser instead of hitting the shell ACL (for example
-        // plugin:notification|is_permission_granted not allowed by ACL).
+        // (`__TAURI_INTERNALS__`, `__TAURI__`) into remote content and defines
+        // `__TAURI_INTERNALS__` non-configurable, so a page script cannot hide
+        // it: `delete` and `Object.defineProperty` both fail silently (and the
+        // same hiding attempt for `__TAURI__` is unreliable). Security therefore
+        // comes from the shell's remote capability, which grants only the
+        // opener command plus the notification permission-check/request/notify
+        // commands the injected Notification shim needs; the rest of the shell
+        // API stays local-only. Capture the narrow opener entry point so the
+        // client's own external-link handling keeps working even if a plugin
+        // replaces the global later.
         const captureHostInvoke = () => {
-          // Tauri's IPC entry points are captured before they are hidden from
-          // the remote page. Only the one narrow command below is ever called,
-          // so a compromised server cannot reach the rest of the shell API.
+          // Only the opener command below is called through this captured
+          // reference; the capability (not global visibility) bounds what a
+          // compromised remote page can invoke.
           try {
             const internals = window.__TAURI_INTERNALS__
             if (internals && typeof internals.invoke === 'function') return internals.invoke.bind(internals)
@@ -183,27 +190,6 @@
           return null
         }
         let hostInvoke = captureHostInvoke()
-        const hideHostGlobals = () => {
-          // Android may inject the IPC globals after the document starts.
-          // Capture them whenever they appear, then keep them hidden from the
-          // remote page so plugin calls do not hit the shell ACL.
-          if (hostInvoke === null) hostInvoke = captureHostInvoke()
-          if (location.protocol === 'http:' || location.protocol === 'https:') {
-            for (const key of ['__TAURI_INTERNALS__', '__TAURI__']) {
-              try {
-                delete window[key]
-              } catch {}
-              if (key in window) {
-                try {
-                  Object.defineProperty(window, key, { value: undefined, configurable: true })
-                } catch {}
-              }
-            }
-          }
-        }
-        hideHostGlobals()
-        window.addEventListener('DOMContentLoaded', hideHostGlobals, { once: true })
-        setTimeout(hideHostGlobals, 250)
         const resolveHostInvoke = () => {
           if (hostInvoke === null) hostInvoke = captureHostInvoke()
           return hostInvoke

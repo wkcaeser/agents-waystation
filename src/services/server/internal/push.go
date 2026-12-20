@@ -26,8 +26,11 @@ type pushService struct {
 	privateKey string
 	subject    string
 	enabled    bool
-	mu         sync.Mutex
-	last       map[string]time.Time
+	// client overrides webpush's per-request HTTP client in tests. Production
+	// leaves it nil so webpush uses its normal client/transport.
+	client *http.Client
+	mu     sync.Mutex
+	last   map[string]time.Time
 }
 
 func newPushService(cfg Config, store *Store, logger *slog.Logger) *pushService {
@@ -113,12 +116,26 @@ func (p *pushService) notify(ctx context.Context, userID, title, body, tag, url 
 		return
 	}
 	for _, item := range subscriptions {
-		response, err := webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{
-			Endpoint: item.Endpoint, Keys: webpush.Keys{P256dh: item.P256dh, Auth: item.Auth},
-		}, &webpush.Options{
+		// The subscription endpoint allowlist is enforced on send as well as on
+		// subscribe. Rows created before the allowlist existed (or by an older
+		// server) must never become an SSRF primitive when a notification fires.
+		if err := validatePushEndpoint(item.Endpoint); err != nil {
+			if p.logger != nil {
+				p.logger.Warn("dropping invalid push subscription", "endpoint_host", endpointHost(item.Endpoint), "error", err)
+			}
+			_ = p.store.DeletePushSubscription(ctx, userID, item.Endpoint)
+			continue
+		}
+		options := &webpush.Options{
 			VAPIDPublicKey: p.publicKey, VAPIDPrivateKey: p.privateKey,
 			Subscriber: p.subject, TTL: 300,
-		})
+		}
+		if p.client != nil {
+			options.HTTPClient = p.client
+		}
+		response, err := webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{
+			Endpoint: item.Endpoint, Keys: webpush.Keys{P256dh: item.P256dh, Auth: item.Auth},
+		}, options)
 		if response != nil {
 			_ = response.Body.Close()
 			if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone || response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {

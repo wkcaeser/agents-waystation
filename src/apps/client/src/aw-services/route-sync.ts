@@ -94,6 +94,8 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let openToken = 0
   let pendingRoute: string | null = null
+  /** Selection observed when the pending route open started (restored/stale). */
+  let pendingSelection: string | null = null
   let workspaceWaiters: Array<(workspace: RouteWorkspaceLike | undefined) => void> = []
   const historyWrite = (method: 'push' | 'replace', pathname: string): boolean => {
     if (history === undefined) return false
@@ -122,11 +124,13 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   const openRoute = (sessionId: string): void => {
     const token = ++openToken
     pendingRoute = sessionId
+    pendingSelection = readSelection()
     void (async () => {
       const ws = await waitForWorkspace()
       if (disposed || token !== openToken) return
       if (ws === undefined) {
         pendingRoute = null
+        pendingSelection = null
         return
       }
       let canonical: string | null = null
@@ -155,7 +159,10 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       } catch (error) {
         onError('route/openSession', error)
       }
-      if (pendingRoute === target) pendingRoute = null
+      if (pendingRoute === target) {
+        pendingRoute = null
+        pendingSelection = null
+      }
     })()
   }
 
@@ -164,10 +171,21 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     const next = readSelection()
     if (next !== null && next.startsWith('draft:')) return
     if (pendingRoute !== null) {
-      // A deep link / route-driven open is in flight: only its own selection
-      // acknowledges it, so a restored or stale selection cannot clobber it.
-      if (next === pendingRoute) pendingRoute = null
-      return
+      // A deep link / route-driven open is in flight. Its own selection
+      // acknowledges it, and the selection that was already active when the
+      // open started is a restored/stale value that must not clobber it.
+      if (next === pendingRoute) {
+        pendingRoute = null
+        pendingSelection = null
+        return
+      }
+      if (next === null || next === pendingSelection) return
+      // The user picked a different session while the route open was still
+      // resolving (for example during the canonical-id fetch): the user's
+      // choice wins, so cancel the in-flight open and follow the selection.
+      pendingRoute = null
+      pendingSelection = null
+      openToken += 1
     }
     const plan = planSessionRoute(loc.pathname, next)
     if (plan.method === 'none') return
@@ -183,6 +201,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     publish()
     if (id === null || id === '') {
       pendingRoute = null
+      pendingSelection = null
       openToken += 1
       try {
         workspace?.clearMain?.()
@@ -193,6 +212,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     }
     if (readSelection() === id) {
       pendingRoute = null
+      pendingSelection = null
       return
     }
     openRoute(id)
@@ -217,6 +237,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     if (pendingRoute !== null) {
       if (readSelection() === pendingRoute) {
         pendingRoute = null
+        pendingSelection = null
       } else {
         openRoute(pendingRoute)
       }
@@ -259,6 +280,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       if (disposed) return
       disposed = true
       pendingRoute = null
+      pendingSelection = null
       openToken += 1
       if (pollTimer !== undefined) {
         clearTimeout(pollTimer)

@@ -151,6 +151,16 @@ func OpenIndex(stateDir string) (*Index, error) {
 			web_owned INTEGER NOT NULL DEFAULT 0,
 			updated_at_ms INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS bridge_pending_runs (
+			session_id TEXT PRIMARY KEY,
+			native_session_id TEXT NOT NULL,
+			platform_session_id TEXT NOT NULL,
+			baseline_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+			baseline_native_msg_id TEXT NOT NULL DEFAULT '',
+			open_seen INTEGER NOT NULL DEFAULT 0,
+			started_at_ms INTEGER NOT NULL,
+			updated_at_ms INTEGER NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS published_events (
 			session_id TEXT NOT NULL,
 			event_id TEXT NOT NULL,
@@ -587,6 +597,70 @@ func (i *Index) SaveSessionSelection(sessionID string, selection SessionSelectio
 	return err
 }
 
+// BridgePendingRunRecord is the durable identity needed to stop a DSH Desktop
+// Bridge turn after a Connector restart. The Bridge exposes no run listing, so
+// without this record Stop could only report already_stopped while the native
+// DSH turn kept running.
+type BridgePendingRunRecord struct {
+	SessionID           string
+	NativeSessionID     string
+	PlatformSessionID   string
+	BaselineUpdatedAtMS int64
+	BaselineNativeMsgID string
+	OpenSeen            bool
+	StartedAtMS         int64
+}
+
+func (i *Index) SaveBridgePendingRun(record BridgePendingRunRecord) error {
+	if strings.TrimSpace(record.SessionID) == "" || strings.TrimSpace(record.NativeSessionID) == "" ||
+		strings.TrimSpace(record.PlatformSessionID) == "" {
+		return errors.New("bridge pending run identity is incomplete")
+	}
+	openSeen := 0
+	if record.OpenSeen {
+		openSeen = 1
+	}
+	startedAt := record.StartedAtMS
+	if startedAt <= 0 {
+		startedAt = nowMS()
+	}
+	_, err := i.db.Exec(`INSERT INTO bridge_pending_runs(session_id,native_session_id,platform_session_id,baseline_updated_at_ms,baseline_native_msg_id,open_seen,started_at_ms,updated_at_ms)
+		VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,platform_session_id=excluded.platform_session_id,baseline_updated_at_ms=excluded.baseline_updated_at_ms,baseline_native_msg_id=excluded.baseline_native_msg_id,open_seen=excluded.open_seen,started_at_ms=excluded.started_at_ms,updated_at_ms=excluded.updated_at_ms`,
+		record.SessionID, record.NativeSessionID, record.PlatformSessionID, record.BaselineUpdatedAtMS,
+		record.BaselineNativeMsgID, openSeen, startedAt, nowMS())
+	return err
+}
+
+func (i *Index) DeleteBridgePendingRun(sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	_, err := i.db.Exec(`DELETE FROM bridge_pending_runs WHERE session_id=?`, sessionID)
+	return err
+}
+
+func (i *Index) LoadBridgePendingRuns() ([]BridgePendingRunRecord, error) {
+	rows, err := i.db.Query(`SELECT session_id,native_session_id,platform_session_id,baseline_updated_at_ms,baseline_native_msg_id,open_seen,started_at_ms
+		FROM bridge_pending_runs ORDER BY started_at_ms ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BridgePendingRunRecord, 0, 4)
+	for rows.Next() {
+		var record BridgePendingRunRecord
+		var openSeen int
+		if err := rows.Scan(&record.SessionID, &record.NativeSessionID, &record.PlatformSessionID,
+			&record.BaselineUpdatedAtMS, &record.BaselineNativeMsgID, &openSeen, &record.StartedAtMS); err != nil {
+			return nil, err
+		}
+		record.OpenSeen = openSeen != 0
+		out = append(out, record)
+	}
+	return out, rows.Err()
+}
+
 func (i *Index) CommandResult(commandID string) (CommandResultRecord, bool) {
 	var record CommandResultRecord
 	err := i.db.QueryRow(`SELECT state,result_json,error_code,error_message FROM command_results WHERE command_id=?`, commandID).
@@ -792,6 +866,18 @@ func (i *Index) DeleteOutbox(outboxID string) error {
 	}
 	_, err := i.db.Exec(`DELETE FROM outbox WHERE id=?`, outboxID)
 	return err
+}
+
+// CountOutboxForSession returns how many durable frames exist for one session.
+// flushOutbox uses it to know whether the loaded window covered the whole
+// backlog before clearing the session's in-memory ordering barrier.
+func (i *Index) CountOutboxForSession(sessionID string) (int, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0, nil
+	}
+	var count int
+	err := i.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE session_id=?`, sessionID).Scan(&count)
+	return count, err
 }
 
 // OutboxStats returns the number of durable outbox rows and the timestamp of

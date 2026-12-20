@@ -252,6 +252,20 @@ function errorCodeOf(error: unknown): string {
   return typeof code === "string" ? code.trim() : "";
 }
 
+/**
+ * True only for an actual authentication rejection. Network failures, HTTP
+ * 5xx/429 and other transport errors leave the session's auth state unknown,
+ * so they must not be converted into a terminal logout.
+ */
+function isAuthFailure(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown; status?: unknown };
+  if (record.name === "AwAuthError") return true;
+  if (record.status === 401 || record.code === 401) return true;
+  const code = typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
+  return AUTH_ERROR_CODES.has(code);
+}
+
 /** Default terminal-auth navigation; mirrors the boot checkSession redirect. */
 function defaultRedirectToLogin(): void {
   const global = globalThis as Record<string, unknown>;
@@ -675,6 +689,9 @@ export class AwV2Client {
   private authRecoveryPromise: Promise<void> | null = null;
   /** One automatic refresh per auth failure cycle; reset by hello or explicit connect. */
   private authRefreshAttempted = false;
+  /** Backoff state for reconnecting after a transient auth-verification failure. */
+  private transientRecoveryAttempts = 0;
+  private transientRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private transportStateValue: V2ConnectionState = "offline";
   private transportStateDetail: string | undefined;
   private disposed = false;
@@ -733,6 +750,8 @@ export class AwV2Client {
     const hadTerminal = this.terminalErrorValue !== null;
     this.terminalErrorValue = null;
     this.authRefreshAttempted = false;
+    this.clearTransientRecovery();
+    this.transientRecoveryAttempts = 0;
     // Drop the old socket/connection state before retrying after a terminal
     // rejection (the transport may still report `open` until closed).
     if (hadTerminal) this.transport.disconnect();
@@ -806,12 +825,15 @@ export class AwV2Client {
   /** Wake the shared transport after the page/app became visible again. */
   wake(force = false): void {
     if (this.terminalErrorValue !== null) return;
+    // A pending transient-recovery timer owns the reconnect (the socket is in
+    // its terminal state until that reconnect replaces it); keep it alive.
     this.transport.wake(force);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearTransientRecovery();
     for (const entry of [...this.sessions.values()]) entry.dispose();
     this.sessions.clear();
     this.rejectAllWaiters("v2 client disposed");
@@ -1004,6 +1026,8 @@ export class AwV2Client {
       // A negotiated hello proves the connection authenticated successfully;
       // a later rejection starts a fresh single-refresh cycle.
       this.authRefreshAttempted = false;
+      this.transientRecoveryAttempts = 0;
+      this.clearTransientRecovery();
       return;
     }
     if (frame.body.case === "error") {
@@ -1069,6 +1093,11 @@ export class AwV2Client {
     }
     if (state === "error" && detail === V2_UNAUTHORIZED_DETAIL && this.terminalErrorValue === null) {
       this.triggerAuthRecovery();
+      return;
+    }
+    if (state === "online") {
+      this.transientRecoveryAttempts = 0;
+      this.clearTransientRecovery();
     }
   }
 
@@ -1089,13 +1118,25 @@ export class AwV2Client {
       return;
     }
     this.authRefreshAttempted = true;
+    let transientFailure = false;
     const run = (async (): Promise<void> => {
       try {
         const ensureAuth = this.client.ensureAuth;
         if (typeof ensureAuth === "function") await ensureAuth.call(this.client);
         await this.client.me();
       } catch (error) {
-        if (!this.disposed) this.failAuthFromError(error);
+        if (!this.disposed) {
+          if (isAuthFailure(error)) {
+            this.failAuthFromError(error);
+          } else {
+            // A network/5xx failure is not an auth verdict. Keep the session
+            // state intact and put the socket back into its normal reconnect
+            // loop (with backoff) so a later rejection can retry the refresh.
+            transientFailure = true;
+            this.authRefreshAttempted = false;
+            this.scheduleTransientReconnect();
+          }
+        }
         return;
       }
       if (this.disposed || this.terminalErrorValue !== null) return;
@@ -1112,9 +1153,40 @@ export class AwV2Client {
     this.authRecoveryPromise = run;
     const settle = (): void => {
       if (this.authRecoveryPromise === run) this.authRecoveryPromise = null;
-      this.afterAuthRecovery();
+      if (!transientFailure) this.afterAuthRecovery();
     };
     void run.then(settle, settle);
+  }
+
+  /**
+   * Reopen the transport after a transient auth-verification failure. The
+   * first retry is immediate; repeated failures back off up to 30 seconds so a
+   * reachable-but-broken server cannot be hammered in a tight loop.
+   */
+  private scheduleTransientReconnect(): void {
+    if (this.disposed || this.terminalErrorValue !== null || this.transientRecoveryTimer !== null) return;
+    const attempt = this.transientRecoveryAttempts;
+    this.transientRecoveryAttempts += 1;
+    const delayMs = attempt === 0 ? 0 : Math.min(1_000 * 2 ** Math.min(attempt - 1, 5), 30_000);
+    this.transientRecoveryTimer = setTimeout(() => {
+      this.transientRecoveryTimer = null;
+      if (this.disposed || this.terminalErrorValue !== null) return;
+      try {
+        this.transport.disconnect();
+      } catch {
+        // Best effort; connect below replaces the socket.
+      }
+      void Promise.resolve()
+        .then(() => this.transport.connect())
+        .catch(() => undefined);
+    }, delayMs);
+  }
+
+  private clearTransientRecovery(): void {
+    if (this.transientRecoveryTimer !== null) {
+      clearTimeout(this.transientRecoveryTimer);
+      this.transientRecoveryTimer = null;
+    }
   }
 
   private afterAuthRecovery(): void {
@@ -1126,6 +1198,7 @@ export class AwV2Client {
   }
 
   private failAuthFromError(error: unknown): void {
+    if (!isAuthFailure(error)) return;
     const code = errorCodeOf(error) || "unauthorized";
     const message =
       error instanceof Error && error.message.trim() !== ""

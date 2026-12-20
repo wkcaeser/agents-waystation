@@ -27,6 +27,8 @@ func TestFilterControlPlaneEnvRemovesWaystationAndKeepsUserValues(t *testing.T) 
 		"WAYSTATION_DSH_WEB_URL=http://127.0.0.1:3080",
 		"WAYSTATION_CONNECTOR_SECRET=shh",
 		"WAYSTATION_STATE_DIR=/tmp/state",
+		"Waystation_Token=mixed-case-secret",
+		"waystation_pair_code=lower-case-secret",
 		"OPENCODE_GO_API_KEY=user-key",
 		"ANTHROPIC_API_KEY=sk-ant",
 		"DEEPSEEK_API_KEY=deep",
@@ -34,7 +36,7 @@ func TestFilterControlPlaneEnvRemovesWaystationAndKeepsUserValues(t *testing.T) 
 	}
 	filtered := filterControlPlaneEnv(input)
 	for _, item := range filtered {
-		if strings.HasPrefix(item, "WAYSTATION_") {
+		if strings.HasPrefix(strings.ToUpper(item), "WAYSTATION_") {
 			t.Fatalf("control-plane variable leaked into child env: %q", item)
 		}
 	}
@@ -92,9 +94,10 @@ func TestHarnessEnvBuildersRemoveControlPlaneSecrets(t *testing.T) {
 		"WAYSTATION_CONNECTOR_TOKEN":   "leaked-sentinel",
 		"WAYSTATION_PAIR_CODE":         "leaked-pair",
 		"WAYSTATION_DSH_WEB_TOKEN_LOG": "/tmp/x",
+		"Waystation_Token":             "mixed-case-sentinel",
 	})
 	for _, item := range acpWithSecret {
-		if strings.HasPrefix(item, "WAYSTATION_") {
+		if strings.HasPrefix(strings.ToUpper(item), "WAYSTATION_") {
 			t.Fatalf("acp env override leaked control-plane variable: %q", item)
 		}
 	}

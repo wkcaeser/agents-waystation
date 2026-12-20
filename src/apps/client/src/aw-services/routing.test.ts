@@ -287,6 +287,40 @@ describe('startRouteSync: stock selection ↔ URL', () => {
     handle.dispose()
   })
 
+  it('lets a user selection supersede a deep-link canonical fetch still in flight', async () => {
+    const selection = fakeSelection('restored')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical: (id: string | null) => void = () => {}
+    const canonical = new Promise<string | null>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: () => canonical,
+    })
+    await flush()
+    // The canonical fetch is still pending; the user picks another session.
+    selection.set('other')
+    expect(browser.location.pathname).toBe('/s/other')
+    expect(getActiveSession()).toBe('other')
+
+    // The late canonical answer must not reopen the abandoned deep link.
+    resolveCanonical('canonical')
+    await flush()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(browser.location.pathname).toBe('/s/other')
+    expect(getActiveSession()).toBe('other')
+    handle.dispose()
+  })
+
   it('swallows history failures and stops syncing after dispose', async () => {
     const selection = fakeSelection('A')
     const workspace = {

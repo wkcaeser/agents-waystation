@@ -114,9 +114,10 @@ func claudeSessionEvents(session *ParsedSession, ctx converterContext) ([]*Event
 		synth = append(synth, *converted)
 	}
 	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "claude"), session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 

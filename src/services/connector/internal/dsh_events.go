@@ -90,9 +90,10 @@ func dshSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventDra
 	// turn land after turn/end.
 	running := ctx.Running || (session.NativeTurnOpen && !ctx.Interrupted)
 	return BuildConversationEvents(session.HarnessKind, session.SessionID, synth, SynthOptions{
-		Running:     running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 

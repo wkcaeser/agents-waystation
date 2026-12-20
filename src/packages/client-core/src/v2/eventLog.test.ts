@@ -344,6 +344,17 @@ describe("EventLogStore", () => {
     expect(store.getWindow()).toEqual(second);
   });
 
+  it("bumps revision for an empty snapshot and clears the prepend limit flag", () => {
+    const store = new EventLogStore();
+    store.applySnapshot(1n, 4n, linearLog(4), true);
+    const before = store.revision;
+    store.applySnapshot(0n, 0n, [], false);
+    expect(store.revision).toBeGreaterThan(before);
+    expect(store.size).toBe(0);
+    expect(store.hasOlder).toBe(false);
+    expect(store.prependLimitReached).toBe(false);
+  });
+
   it("rejects snapshots whose range does not match the events", () => {
     const events = linearLog(3);
     const store = new EventLogStore();

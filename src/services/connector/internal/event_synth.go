@@ -119,16 +119,22 @@ type SynthOptions struct {
 	// DSH renders aborted turns as a clean "Stopped" state, while the
 	// interrupted reason is reserved for a crashed/restarted agent process.
 	Interrupted bool
+	// SuppressRunningAssistant keeps a still-growing native assistant message
+	// out of the durable log until it settles. ACP streams text as transient
+	// deltas so the final settlement is published once with its final chunk
+	// layout, avoiding an unsplit event whose id later changes to ":part0".
+	SuppressRunningAssistant bool
 }
 
 // BuildConversationEvents turns ordered synth items into canonical events.
 func BuildConversationEvents(harnessKind, sessionID string, items []SynthItem, opts SynthOptions) []*EventDraft {
 	builder := &conversationBuilder{
-		harnessKind: harnessKind,
-		sessionID:   sessionID,
-		running:     opts.Running,
-		interrupted: opts.Interrupted,
-		fallbackTS:  eventTS(opts.FallbackTS),
+		harnessKind:              harnessKind,
+		sessionID:                sessionID,
+		running:                  opts.Running,
+		interrupted:              opts.Interrupted,
+		suppressRunningAssistant: opts.SuppressRunningAssistant,
+		fallbackTS:               eventTS(opts.FallbackTS),
 	}
 	for _, item := range items {
 		builder.consume(item)
@@ -138,12 +144,13 @@ func BuildConversationEvents(harnessKind, sessionID string, items []SynthItem, o
 }
 
 type conversationBuilder struct {
-	harnessKind string
-	sessionID   string
-	running     bool
-	interrupted bool
-	fallbackTS  int64
-	drafts      []*EventDraft
+	harnessKind              string
+	sessionID                string
+	running                  bool
+	interrupted              bool
+	suppressRunningAssistant bool
+	fallbackTS               int64
+	drafts                   []*EventDraft
 
 	turnIndex int
 	stepIndex int
@@ -269,12 +276,16 @@ func (b *conversationBuilder) beginStepWithKey(ts int64, ordinal, nativeStepKey 
 	}
 	b.stepIndex++
 	if nativeStepKey != "" {
+		// Step ids must be scoped by the turn: native message ids can repeat
+		// across turns (ACP's optional messageId has no session-wide uniqueness
+		// contract), and an unscoped step id would collide with the earlier turn.
+		scopedKey := b.turnKey + ":" + nativeStepKey
 		if _, used := b.usedStepKeys[nativeStepKey]; !used {
-			b.stepKey = nativeStepKey
+			b.stepKey = scopedKey
 		} else {
 			// A tool->assistant transition reopens a step; never repeat an
 			// already used native step id within the same turn.
-			b.stepKey = fmt.Sprintf("%s.step:%d", nativeStepKey, b.stepIndex)
+			b.stepKey = fmt.Sprintf("%s.step:%d", scopedKey, b.stepIndex)
 		}
 		if b.usedStepKeys == nil {
 			b.usedStepKeys = map[string]struct{}{}
@@ -479,7 +490,9 @@ func (b *conversationBuilder) finish() {
 	}
 	if b.running {
 		// A live turn shows its partial answer but stays open.
-		b.flushAssistant()
+		if !b.suppressRunningAssistant {
+			b.flushAssistant()
+		}
 		return
 	}
 	reason := TurnReasonCompleted

@@ -21,7 +21,10 @@ func filterControlPlaneEnv(env []string) []string {
 		if index := strings.IndexByte(item, '='); index >= 0 {
 			key = item[:index]
 		}
-		if strings.HasPrefix(key, waystationEnvPrefix) {
+		// Environment variable names are case-insensitive on Windows; match the
+		// control-plane prefix case-insensitively on every platform so a
+		// mixed/lower-case `WAYSTATION_*` entry cannot bypass the filter.
+		if strings.HasPrefix(strings.ToUpper(key), waystationEnvPrefix) {
 			continue
 		}
 		out = append(out, item)

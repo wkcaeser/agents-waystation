@@ -171,7 +171,33 @@ type activeRun struct {
 	// scoped timeout expires.
 	bridgePending    bool
 	bridgeBaselineMS int64
-	bridgeTimer      *time.Timer
+	// bridgeBaselineMsgID is the native session's latest message id at the time
+	// the bridge accepted the turn. A metadata-only UpdatedAtMS change (title,
+	// rewrite, file mtime) must not look like turn completion.
+	bridgeBaselineMsgID string
+	bridgeOpenSeen      bool
+	bridgeStartedAtMS   int64
+	bridgeTimer         *time.Timer
+}
+
+// stopRequest records a Stop command's receive ordering so it can cancel only
+// the session.send command that was already in flight when the Stop arrived,
+// never a later independent send.
+type stopRequest struct {
+	At       time.Time
+	Sequence int64
+}
+
+type commandSequenceKey struct{}
+
+func commandSequenceFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if sequence, ok := ctx.Value(commandSequenceKey{}).(int64); ok {
+		return sequence
+	}
+	return 0
 }
 
 type Runtime struct {
@@ -279,6 +305,11 @@ type Runtime struct {
 	// (for example server_busy). The durable row stays in SQLite and the
 	// in-flight marker is dropped so flushOutbox replays it after NextAt.
 	outboxRetries map[string]outboxRetryEntry
+	// outboxBacklog marks sessions with durable frames that were deliberately
+	// not handed to the live peer queue (retry backoff or an older queued head).
+	// New live frames for such a session stay durable until flushOutbox drains
+	// the backlog in order.
+	outboxBacklog map[string]bool
 	// publishedIDs caches the connector-local de-duplication index per session.
 	publishedIDs map[string]map[string]struct{}
 	// activeEventSessions are sessions the server asked to keep streaming
@@ -318,7 +349,11 @@ type Runtime struct {
 	// stopRequested records a user stop that arrived while no adapter run was
 	// registered yet; the next create/send for that session is cancelled as soon
 	// as its cancel handle exists.
-	stopRequested map[string]time.Time
+	stopRequested map[string]stopRequest
+	// commandSeq orders server frames synchronously as they are received. It
+	// lets Stop distinguish an earlier in-flight send from a later send even
+	// though both handlers run in separate goroutines.
+	commandSeq int64
 	// pendingClientMessages associates a send command's client_message_id with
 	// the next native user message of the session, so the durable user/message
 	// event can resolve the client's optimistic bubble by id.
@@ -340,10 +375,11 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 		lastRuntime:           map[string]string{},
 		outboxPending:         map[string]struct{}{},
 		outboxRetries:         map[string]outboxRetryEntry{},
+		outboxBacklog:         map[string]bool{},
 		publishedIDs:          map[string]map[string]struct{}{},
 		pendingReply:          map[string]time.Time{},
 		pendingCommandCancel:  map[string]context.CancelFunc{},
-		stopRequested:         map[string]time.Time{},
+		stopRequested:         map[string]stopRequest{},
 		claudeFileSessions:    map[string]*ParsedSession{},
 		codexHistory:          map[string]codexHistoryEntry{},
 		activeEventSessions:   map[string]bool{},
@@ -396,6 +432,7 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 	if index != nil {
 		runtime.notices.SetRevisionStore(index)
 	}
+	runtime.restoreBridgePendingRuns()
 	return runtime
 }
 
@@ -815,6 +852,14 @@ func (r *Runtime) acpSessionUpdated(session *ParsedSession) {
 	materialized := r.materialized[session.SessionID]
 	r.mu.Unlock()
 	if peer != nil && materialized {
+		r.mu.Lock()
+		active := r.running[session.SessionID] != nil
+		r.mu.Unlock()
+		if active {
+			if itemID, text, revision, ok := acpStreamingAssistant(updated); ok {
+				r.publishStreamingAssistantRevision(session.SessionID, itemID, text, revision)
+			}
+		}
 		r.publishSessionEvents(context.Background(), peer, session.SessionID, publishOptions{Final: true, Source: "acp-update"})
 	}
 }
@@ -949,6 +994,10 @@ func (r *Runtime) claudePartialMessages() bool {
 // publishStreamingAssistant emits the unsent suffix of a streamed assistant
 // answer as v2 assistant/delta events while a turn is still running.
 func (r *Runtime) publishStreamingAssistant(sessionID, itemID, text string) {
+	r.publishStreamingAssistantRevision(sessionID, itemID, text, 0)
+}
+
+func (r *Runtime) publishStreamingAssistantRevision(sessionID, itemID, text string, revision int64) {
 	if sessionID == "" || itemID == "" {
 		return
 	}
@@ -960,7 +1009,7 @@ func (r *Runtime) publishStreamingAssistant(sessionID, itemID, text string) {
 		// Nobody is mirroring this session yet; the final scan will deliver it.
 		return
 	}
-	r.publishStreamingDelta(peer, sessionID, itemID, text, 0)
+	r.publishStreamingDelta(peer, sessionID, itemID, text, revision)
 }
 
 func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessionID string) {
@@ -1270,7 +1319,19 @@ func (r *Runtime) waitForRunEnd(sessionID string, timeout time.Duration) {
 	}
 }
 
+func (r *Runtime) nextCommandSequence() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.commandSeq++
+	return r.commandSeq
+}
+
 func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command) {
+	r.handleCommandSeq(ctx, peer, cmd, r.nextCommandSequence())
+}
+
+func (r *Runtime) handleCommandSeq(ctx context.Context, peer *wsPeer, cmd *Command, sequence int64) {
+	ctx = context.WithValue(ctx, commandSequenceKey{}, sequence)
 	commandID := cmd.GetCommandId()
 	if commandID == "" {
 		r.sendCommandResult(peer, cmd, &CommandResult{
@@ -1351,9 +1412,18 @@ func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command)
 		}
 		r.pendingCommandCancel[cmd.GetSessionId()] = cancel
 		// A stop that arrived before this command started executing must apply to
-		// it, not be lost as "already_stopped".
-		if stopAt, stopped := r.stopRequested[cmd.GetSessionId()]; stopped && time.Since(stopAt) < 10*time.Second {
-			cancel()
+		// it, not be lost as "already_stopped". A stop is scoped by receive order:
+		// only sends received before the Stop are cancelled; a later independent
+		// send must run normally.
+		if stop, stopped := r.stopRequested[cmd.GetSessionId()]; stopped {
+			switch {
+			case time.Since(stop.At) >= 10*time.Second:
+				delete(r.stopRequested, cmd.GetSessionId())
+			case stop.Sequence > 0 && sequence > stop.Sequence:
+				delete(r.stopRequested, cmd.GetSessionId())
+			case stop.Sequence == 0 || sequence < stop.Sequence:
+				cancel()
+			}
 		}
 		r.mu.Unlock()
 		defer func() {
@@ -1706,12 +1776,16 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 			r.scan = scan
 			r.mu.Unlock()
 		}
+		stopSequence := commandSequenceFromContext(ctx)
+		if stopSequence == 0 {
+			stopSequence = r.nextCommandSequence()
+		}
 		r.mu.Lock()
 		r.interrupted[cmd.GetSessionId()] = true
 		if targetUsers, ok := r.countSessionUserDrafts(r.scan.ByID[cmd.GetSessionId()]); ok {
 			r.interruptTarget[cmd.GetSessionId()] = targetUsers
 		}
-		r.stopRequested[cmd.GetSessionId()] = time.Now()
+		r.stopRequested[cmd.GetSessionId()] = stopRequest{At: time.Now(), Sequence: stopSequence}
 		delete(r.pendingReply, cmd.GetSessionId())
 		pendingCancel := r.pendingCommandCancel[cmd.GetSessionId()]
 		if pendingCancel != nil {

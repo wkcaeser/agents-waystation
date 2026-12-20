@@ -59,6 +59,7 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 		r.mu.Unlock()
 	}()
 	baselineUpdatedAtMS := session.UpdatedAtMS
+	baselineMsgID := session.LatestNativeMsgID
 
 	result := codexRunResult{
 		NativeSessionID: session.NativeSessionID, SessionID: session.SessionID,
@@ -99,7 +100,10 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 	// second prompt cannot race the running turn; Stop uses interruptSession,
 	// while the native scan (or the scoped timeout) releases it when the turn
 	// actually settles.
-	r.retainBridgePendingRun(session.SessionID, run, baselineUpdatedAtMS, platformID, turn.NativeSessionID)
+	if !r.retainBridgePendingRun(session.SessionID, run, baselineUpdatedAtMS, baselineMsgID, platformID, turn.NativeSessionID) {
+		return result, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
+	}
+	r.persistBridgePendingRun(session.SessionID, run)
 	accepted = true
 	return result, nil
 }
@@ -110,7 +114,7 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 // run. The platform and native identities are stored on the run so Stop works
 // before the new session appears in the native scan. Returns false when another
 // active run already owns the session.
-func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, baselineUpdatedAtMS int64, platformSessionID, nativeSessionID string) bool {
+func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, baselineUpdatedAtMS int64, baselineMsgID, platformSessionID, nativeSessionID string) bool {
 	if sessionID == "" || run == nil {
 		return false
 	}
@@ -123,6 +127,8 @@ func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, basel
 	nativeSessionID = strings.TrimSpace(nativeSessionID)
 	run.bridgePending = true
 	run.bridgeBaselineMS = baselineUpdatedAtMS
+	run.bridgeBaselineMsgID = strings.TrimSpace(baselineMsgID)
+	run.bridgeStartedAtMS = nowMS()
 	run.interruptFailClosed = true
 	run.bridgePlatformID = platformSessionID
 	run.bridgeNativeID = nativeSessionID
@@ -145,6 +151,96 @@ func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, basel
 	return true
 }
 
+func (r *Runtime) bridgeInterruptFunc(platformSessionID, nativeSessionID string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if r.dshBridge == nil {
+			return &dshBridgeRPCError{Code: "unsupported_capability", Message: "the DSH Desktop Bridge is not configured"}
+		}
+		return r.dshBridge.Interrupt(ctx, dshBridgeInterruptRequest{
+			PlatformSessionID: platformSessionID,
+			NativeSessionID:   nativeSessionID,
+		})
+	}
+}
+
+func (r *Runtime) persistBridgePendingRun(sessionID string, run *activeRun) {
+	if r == nil || r.index == nil || run == nil {
+		return
+	}
+	record := BridgePendingRunRecord{
+		SessionID: sessionID, NativeSessionID: run.bridgeNativeID, PlatformSessionID: run.bridgePlatformID,
+		BaselineUpdatedAtMS: run.bridgeBaselineMS, BaselineNativeMsgID: run.bridgeBaselineMsgID,
+		OpenSeen: run.bridgeOpenSeen, StartedAtMS: run.bridgeStartedAtMS,
+	}
+	if err := r.index.SaveBridgePendingRun(record); err != nil && r.logger != nil {
+		r.logger.Warn("persist DSH bridge pending run", "session", sessionID, "error", err)
+	}
+}
+
+func (r *Runtime) deleteBridgePendingRun(sessionID string) {
+	if r == nil || r.index == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	if err := r.index.DeleteBridgePendingRun(sessionID); err != nil && r.logger != nil {
+		r.logger.Warn("delete DSH bridge pending run", "session", sessionID, "error", err)
+	}
+}
+
+// restoreBridgePendingRuns rehydrates Bridge-owned pending turns after a
+// Connector restart so Stop can still reach interruptSession. Without this the
+// in-memory pending run is lost and Stop would report already_stopped while DSH
+// keeps running.
+func (r *Runtime) restoreBridgePendingRuns() {
+	if r == nil || r.index == nil {
+		return
+	}
+	records, err := r.index.LoadBridgePendingRuns()
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("load DSH bridge pending runs", "error", err)
+		}
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+	if r.dshBridge == nil {
+		for _, record := range records {
+			r.deleteBridgePendingRun(record.SessionID)
+		}
+		return
+	}
+	now := nowMS()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, record := range records {
+		if _, exists := r.running[record.SessionID]; exists {
+			continue
+		}
+		run := &activeRun{
+			cancel:              func() {},
+			interruptFailClosed: true,
+			bridgePending:       true,
+			bridgeBaselineMS:    record.BaselineUpdatedAtMS,
+			bridgeBaselineMsgID: strings.TrimSpace(record.BaselineNativeMsgID),
+			bridgeOpenSeen:      record.OpenSeen,
+			bridgeStartedAtMS:   record.StartedAtMS,
+			bridgePlatformID:    record.PlatformSessionID,
+			bridgeNativeID:      record.NativeSessionID,
+		}
+		run.interrupt = r.bridgeInterruptFunc(record.PlatformSessionID, record.NativeSessionID)
+		remaining := dshBridgePendingTimeout - time.Duration(now-record.StartedAtMS)*time.Millisecond
+		if remaining <= 0 {
+			remaining = time.Millisecond
+		}
+		sessionID, restored := record.SessionID, run
+		run.bridgeTimer = time.AfterFunc(remaining, func() {
+			r.finishBridgePendingRun(sessionID, restored, "timeout", dshBridgePendingTimeout)
+		})
+		r.running[sessionID] = run
+	}
+}
+
 // interruptBridgeRun stops an accepted Bridge turn through interruptSession.
 // The stop fails closed: when the RPC fails the pending run, its timer and the
 // stop/reply markers stay untouched so the session keeps reporting active and
@@ -160,6 +256,7 @@ func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt
 	if err != nil {
 		return "failed", nil, dshBridgeCommandError(err)
 	}
+	released := false
 	r.mu.Lock()
 	if r.running[sessionID] == run {
 		if run.bridgeTimer != nil {
@@ -167,15 +264,18 @@ func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt
 			run.bridgeTimer = nil
 		}
 		delete(r.running, sessionID)
+		released = true
 	}
 	if run != nil {
 		run.interrupted = true
 	}
 	r.interrupted[sessionID] = true
-	r.stopRequested[sessionID] = time.Now()
 	delete(r.pendingReply, sessionID)
 	pendingCancel := r.pendingCommandCancel[sessionID]
 	r.mu.Unlock()
+	if released {
+		r.deleteBridgePendingRun(sessionID)
+	}
 	if pendingCancel != nil {
 		pendingCancel()
 	}
@@ -191,12 +291,25 @@ func bridgeTurnSettled(run *activeRun, session *ParsedSession) bool {
 		return false
 	}
 	if session.NativeTurnOpen {
+		run.bridgeOpenSeen = true
 		return false
 	}
-	if run.bridgeBaselineMS <= 0 {
-		return session.UpdatedAtMS > 0
+	if run.bridgeOpenSeen {
+		if run.bridgeBaselineMS <= 0 {
+			return session.UpdatedAtMS > 0
+		}
+		return session.UpdatedAtMS > run.bridgeBaselineMS
 	}
-	return session.UpdatedAtMS > run.bridgeBaselineMS
+	// Never saw the turn open: a metadata-only mtime update must not look like
+	// completion. Require a new native message identity after the baseline.
+	latest := strings.TrimSpace(session.LatestNativeMsgID)
+	if latest == "" || latest == strings.TrimSpace(run.bridgeBaselineMsgID) {
+		return false
+	}
+	if run.bridgeBaselineMS > 0 && session.UpdatedAtMS > 0 && session.UpdatedAtMS <= run.bridgeBaselineMS {
+		return false
+	}
+	return true
 }
 
 // reconcileBridgeRuns releases Bridge-owned active runs whose native session
@@ -221,10 +334,12 @@ func (r *Runtime) reconcileBridgeRuns(scan ScanResult) {
 			run.bridgeTimer = nil
 		}
 		delete(r.running, sessionID)
+		delete(r.pendingReply, sessionID)
 		done = append(done, finished{sessionID: sessionID, run: run})
 	}
 	r.mu.Unlock()
 	for _, item := range done {
+		r.deleteBridgePendingRun(item.sessionID)
 		r.logger.Info("DSH Desktop Bridge turn settled in native session", "session", item.sessionID)
 		peer := r.currentPeer()
 		if peer == nil {
@@ -250,7 +365,9 @@ func (r *Runtime) finishBridgePendingRun(sessionID string, run *activeRun, reaso
 		run.bridgeTimer = nil
 	}
 	delete(r.running, sessionID)
+	delete(r.pendingReply, sessionID)
 	r.mu.Unlock()
+	r.deleteBridgePendingRun(sessionID)
 	if r.logger != nil {
 		if reason == "timeout" {
 			r.logger.Warn("DSH Desktop Bridge turn did not report completion before the scoped timeout; releasing the active state without cancelling the native turn",
@@ -329,9 +446,10 @@ func (r *Runtime) runDSHBridgeCreate(ctx context.Context, commandID, requestID, 
 	// native session settles so Stop after create is truthful and cannot race
 	// the running turn.
 	run := &activeRun{cancel: func() {}}
-	if !r.retainBridgePendingRun(sessionID, run, 0, platformID, nativeID) {
+	if !r.retainBridgePendingRun(sessionID, run, 0, "", platformID, nativeID) {
 		return codexRunResult{}, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
 	}
+	r.persistBridgePendingRun(sessionID, run)
 	return codexRunResult{NativeSessionID: nativeID, SessionID: sessionID, Runtime: "dsh_bridge", Status: "created"}, nil
 }
 

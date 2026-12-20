@@ -164,7 +164,21 @@ export class WaystationV2Socket implements V2Transport {
     }
     // Replace any pending backoff timer with an immediate explicit attempt.
     this.clearReconnect();
-    if (this.ws !== null && this.ws.readyState === 0) return this.waitForConnect();
+    // Drop any previous socket (for example one the Server has not closed yet
+    // after a fatal error frame). Detaching it first means its close handler
+    // cannot clobber the replacement and its message handler cannot deliver
+    // stale frames into the new connection.
+    if (this.ws !== null) {
+      const previous = this.ws;
+      this.ws = null;
+      this.authSent = false;
+      this.clearPing();
+      try {
+        previous.close(1000, "reconnect");
+      } catch {
+        // Already closed.
+      }
+    }
     const promise = this.waitForConnect();
     this.open();
     return promise;
@@ -324,6 +338,7 @@ export class WaystationV2Socket implements V2Transport {
     this.ws = socket;
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
+      if (this.ws !== socket) return;
       this.terminalErrorValue = null;
       this.reconnectAttempt = 0;
       this.authSent = false;
@@ -360,6 +375,7 @@ export class WaystationV2Socket implements V2Transport {
       this.flushQueued();
     };
     socket.onmessage = (event: MessageEvent) => {
+      if (this.ws !== socket) return;
       if (!(event.data instanceof ArrayBuffer)) return;
       let frame: ServerFrame;
       try {

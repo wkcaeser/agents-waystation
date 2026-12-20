@@ -26,6 +26,7 @@ type Metrics struct {
 	CommandsCreated            *CounterVec
 	CommandTransitions         *CounterVec
 	ConversationEventsIngested *Counter
+	HistoryEventsFiltered      *Counter
 	CommandsCleaned            *Counter
 	QueueDepth                 *Gauge
 	QueueWaitSeconds           *HistogramVec
@@ -173,6 +174,7 @@ func NewMetrics() *Metrics {
 	m.CommandsCreated = m.newCounterVec("waystation_commands_created_total", "Commands accepted into the durable outbox.", "kind")
 	m.CommandTransitions = m.newCounterVec("waystation_command_transitions_total", "Command state transitions applied by the server.", "kind", "state")
 	m.ConversationEventsIngested = m.newCounter("waystation_conversation_events_ingested_total", "Conversation events accepted from connectors.")
+	m.HistoryEventsFiltered = m.newCounter("waystation_conversation_events_history_filtered_total", "Incoming events dropped by the older-history prefilter.")
 	m.CommandsCleaned = m.newCounter("waystation_commands_cleaned_total", "Terminal commands deleted by retention cleanup.")
 	m.QueueDepth = m.newGauge("waystation_queue_depth", "Total inbox-visible queue items across sessions.")
 	m.QueueWaitSeconds = m.newHistogramVec("waystation_queue_wait_seconds", "Time from enqueue to dispatch.",

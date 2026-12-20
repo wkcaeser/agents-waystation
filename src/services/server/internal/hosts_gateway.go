@@ -47,7 +47,7 @@ func (g *gatewayRuntime) register(mux *http.ServeMux) {
 	// API login/register routes so the two entry points cannot multiply the
 	// credential-guessing budget.
 	mux.HandleFunc("POST /portal/login", g.server.limitIP(rateLimitScopeLogin, g.server.rateLimits.Login)(g.portal.LoginSubmit))
-	mux.HandleFunc("POST /portal/logout", g.portal.Logout)
+	mux.HandleFunc("POST /portal/logout", g.server.limitIP(rateLimitScopeLogout, g.server.rateLimits.Logout)(g.portal.Logout))
 	// Server-rendered login is the single login entry for navigations; the
 	// fused client at "/" keeps its own login UI for API-driven flows.
 	mux.HandleFunc("GET /login", g.portal.LoginPage)
@@ -273,7 +273,9 @@ func (g *gatewayRuntime) Logout(w http.ResponseWriter, r *http.Request) {
 			g.server.requestLogger(r.Context()).Warn("portal logout revoke", "error", err)
 		}
 	}
-	g.server.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
+	if userID != "" {
+		g.server.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
+	}
 	g.server.clearAuthCookies(w)
 }
 

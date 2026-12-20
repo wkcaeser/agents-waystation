@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -498,5 +499,91 @@ drained:
 	}
 	if assistants != 3 {
 		t.Fatalf("full backfill published %d assistant settlements, want all 3 native turns", assistants)
+	}
+}
+
+// TestBackfillMaterializationMarksOnlyLastChunkFinal guards the server priming
+// handshake: every chunk of a window materialization carries the
+// Materialization marker, but only the last chunk (and the empty-session frame)
+// may carry Final=true so the server ends its pending snapshot once.
+func TestBackfillMaterializationMarksOnlyLastChunkFinal(t *testing.T) {
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := newV2TestRuntime(t, index)
+	items := make([]ParsedItem, 0, 5)
+	items = append(items, ParsedItem{
+		ItemID: "u1", Kind: "message", Ordinal: 1,
+		PayloadJSON: []byte(`{"role":"user","blocks":[{"type":"text","text":"go"}]}`),
+	})
+	for i := 0; i < 5; i++ {
+		payload, _ := json.Marshal(map[string]any{
+			"role": "assistant", "blocks": []map[string]any{{"type": "text", "text": fmt.Sprintf("%s-%d", strings.Repeat("x", 80*1024), i)}},
+		})
+		items = append(items, ParsedItem{
+			ItemID: fmt.Sprintf("a%d", i), Kind: "message", Ordinal: 2 + i, PayloadJSON: payload,
+		})
+	}
+	session := &ParsedSession{
+		SessionID: "mock-materialize-chunks", NativeSessionID: "native-mock-mat",
+		HarnessID: "mock-1", HarnessKind: "mock", Title: "mat", Cwd: "/tmp",
+		UpdatedAtMS: 1760000000000, Items: items,
+	}
+	runtime.mu.Lock()
+	runtime.scan = ScanResult{
+		Sessions: []*ParsedSession{session},
+		ByID:     map[string]*ParsedSession{session.SessionID: session},
+	}
+	runtime.mu.Unlock()
+	peer := newV2TestPeer()
+	runtime.handleBackfill(context.Background(), peer, &waystationv2.BackfillRequest{
+		SessionId: session.SessionID, TargetTurns: 2, Materialization: true,
+	})
+	var batches []*waystationv2.EventBatch
+	for len(peer.send) > 0 {
+		frame := <-peer.send
+		if batch := frame.GetEvents(); batch != nil {
+			batches = append(batches, batch)
+		}
+	}
+	if len(batches) < 2 {
+		t.Fatalf("materialization frames = %d, want multiple chunks", len(batches))
+	}
+	for i, batch := range batches {
+		if !batch.GetMaterialization() {
+			t.Fatalf("batch %d missing materialization marker", i)
+		}
+		wantFinal := i == len(batches)-1
+		if batch.GetFinal() != wantFinal {
+			t.Fatalf("batch %d Final=%v, want %v", i, batch.GetFinal(), wantFinal)
+		}
+	}
+
+	// An empty native session still sends the terminal materialization marker.
+	empty := &ParsedSession{
+		SessionID: "mock-materialize-empty", NativeSessionID: "native-mock-empty",
+		HarnessID: "mock-1", HarnessKind: "mock", Cwd: "/tmp", UpdatedAtMS: 1760000000000,
+	}
+	runtime.mu.Lock()
+	runtime.scan = ScanResult{
+		Sessions: []*ParsedSession{empty},
+		ByID:     map[string]*ParsedSession{empty.SessionID: empty},
+	}
+	runtime.mu.Unlock()
+	emptyPeer := newV2TestPeer()
+	runtime.handleBackfill(context.Background(), emptyPeer, &waystationv2.BackfillRequest{
+		SessionId: empty.SessionID, TargetTurns: 2, Materialization: true,
+	})
+	var emptyBatch *waystationv2.EventBatch
+	for len(emptyPeer.send) > 0 {
+		frame := <-emptyPeer.send
+		if batch := frame.GetEvents(); batch != nil {
+			emptyBatch = batch
+		}
+	}
+	if emptyBatch == nil || !emptyBatch.GetMaterialization() || !emptyBatch.GetFinal() {
+		t.Fatalf("empty materialization frame = %+v", emptyBatch)
 	}
 }

@@ -1136,8 +1136,18 @@ func (a *ACPAdapter) consumeUserEchoLocked(state *acpSessionState, raw json.RawM
 	if prompt == nil || prompt.userItemID == "" || prompt.echoConsumed {
 		return false
 	}
+	messageID := acpRawUpdateMessageID(raw)
+	adopt := func() {
+		if messageID == "" {
+			return
+		}
+		if state.adoptNativeUserIdentity(prompt.userItemID, messageID) {
+			prompt.userItemID = fmt.Sprintf("acp:%s:user:msg:%s", state.sessionID, messageID)
+		}
+	}
 	text := acpUserChunkText(raw)
 	if text == "" {
+		adopt()
 		return true
 	}
 	next := prompt.echoText + text
@@ -1149,6 +1159,7 @@ func (a *ACPAdapter) consumeUserEchoLocked(state *acpSessionState, raw json.RawM
 	if next == prompt.text {
 		prompt.echoConsumed = true
 	}
+	adopt()
 	return true
 }
 

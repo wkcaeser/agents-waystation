@@ -418,8 +418,9 @@ export function foldSession(
    * Find the existing turn a terminal event belongs to. Terminal events never
    * create a turn: a stray `turn/end`/`step/end` without a matching start is
    * left over from an identity-scheme replay and must not become an empty
-   * completed turn in the transcript. Legacy events without a turn id fall back
-   * to the ordinal hint or the most recent turn.
+   * completed turn in the transcript. Legacy events without a turn id match by
+   * ordinal hint; an unmatched hint is an orphan end and is ignored rather
+   * than closing whichever turn happened to be most recent.
    */
   const existingTurnForEnd = (event: ConversationEvent): TurnAcc | null => {
     if (event.turnId) return turnByKey.get(event.turnId) ?? null;
@@ -428,6 +429,12 @@ export function foldSession(
       for (const candidate of turns) {
         if (candidate.index === hint) return candidate;
       }
+      // The event carries an explicit ordinal but no retained turn has that
+      // ordinal: it is an orphan end (for example from a replayed identity
+      // migration). Ignoring it is safer than closing whichever turn happened
+      // to be most recent, which would overwrite that turn's status and end
+      // time with another turn's boundary.
+      return null;
     }
     return lastTurnRef.current;
   };

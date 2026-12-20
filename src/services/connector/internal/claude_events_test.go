@@ -287,7 +287,7 @@ func TestClaudeSessionEventsStableIDsAcrossEarlierTurn(t *testing.T) {
 		t.Fatalf("turn id = %q, want %q", got, want)
 	}
 	stepStart := convFindEvent(baseDrafts, EventStepStart)
-	if got, want := stepStart.GetStepId(), nativeStepID(harness, sessionID, "claude_msg:msg-late"); got != want {
+	if got, want := stepStart.GetStepId(), nativeStepID(harness, sessionID, "claude_turn:claude_u-late:claude_msg:msg-late"); got != want {
 		t.Fatalf("step id = %q, want %q", got, want)
 	}
 	var unknown *waystationv2.ConversationEvent
@@ -367,8 +367,8 @@ func TestClaudeSessionEventsMessageStepKeyGrouping(t *testing.T) {
 		}
 	}
 	stepStarts := draftsOfType(drafts, EventStepStart)
-	firstStepID := nativeStepID(harness, sessionID, "claude_msg:msg-1")
-	secondStepID := nativeStepID(harness, sessionID, "claude_msg:msg-2")
+	firstStepID := nativeStepID(harness, sessionID, "claude_turn:claude_u-1:claude_msg:msg-1")
+	secondStepID := nativeStepID(harness, sessionID, "claude_turn:claude_u-1:claude_msg:msg-2")
 	if len(stepStarts) != 2 || stepStarts[0].GetStepId() != firstStepID || stepStarts[1].GetStepId() != secondStepID {
 		t.Fatalf("step starts = %v, want %q then %q", stepStarts, firstStepID, secondStepID)
 	}

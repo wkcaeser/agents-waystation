@@ -3,9 +3,11 @@ package internal
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -27,13 +29,31 @@ func LoadOrCreateState(cfg Config) (State, error) {
 		return State{}, err
 	}
 	state = stateWithDefaults(cfg, state)
-	if cfg.Token != "" {
-		state.Token = cfg.Token
+	// A stored token is bound to the server that issued the pairing. Refuse to
+	// present it to a different explicitly configured server unless the operator
+	// supplies a replacement token or a new pair code.
+	if strings.TrimSpace(cfg.PairCode) == "" {
+		if strings.TrimSpace(cfg.Token) != "" {
+			state.Token = cfg.Token
+			state.ServerURL = normalizedServerURL(cfg.ServerURL)
+		} else if strings.TrimSpace(state.Token) != "" {
+			if normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
+				return State{}, fmt.Errorf(
+					"stored connector token belongs to %s; refusing to use it with server %s; re-pair with --pair-code or pass --token",
+					state.ServerURL, cfg.ServerURL)
+			}
+		} else if normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
+			state.ServerURL = normalizedServerURL(cfg.ServerURL)
+		}
 	}
 	if err := saveState(filepath.Join(cfg.StateDir, "state.json"), state); err != nil {
 		return State{}, err
 	}
 	return state, nil
+}
+
+func normalizedServerURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 // readStateFile reads state.json without creating the state directory or

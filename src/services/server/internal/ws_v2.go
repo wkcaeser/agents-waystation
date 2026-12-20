@@ -64,7 +64,7 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 		return
 	}
 	auth := first.GetAuth()
-	user, device, err := s.authenticateV2Viewer(ctx, r, auth)
+	user, device, tokenExpiresAt, err := s.authenticateV2Viewer(ctx, r, auth)
 	if err != nil {
 		_ = writeV2FrameOnce(ctx, ws, v2ErrorFrame(first.GetRequestId(), "unauthorized", "authentication failed", false))
 		_ = ws.Close(websocket.StatusPolicyViolation, "authentication required")
@@ -77,6 +77,7 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 	}
 
 	client := newClientConnV2(ws, user.ID, device.ID)
+	client.tokenExpiresAt = tokenExpiresAt
 	client.reqID = requestIDFromContext(ctx)
 	client.remoteIP = truncateAuditText(s.clientIP(r), auditMaxIPLen)
 	client.userAgent = truncateAuditText(strings.TrimSpace(r.UserAgent()), auditMaxUserAgentLen)
@@ -93,6 +94,23 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 		s.metrics.WSClientConnections.Inc()
 	}
 	go client.writer(ctx)
+	go func() {
+		ticker := time.NewTicker(wsAuthRevalidateInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-client.done:
+				return
+			case <-ticker.C:
+				if err := s.revalidateClientAuth(ctx, client, true); err != nil {
+					client.close(websocket.StatusPolicyViolation, "authentication expired")
+					return
+				}
+			}
+		}
+	}()
 	defer func() {
 		s.hubV2.RemoveClient(client)
 		if s.metrics != nil {
@@ -119,10 +137,14 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 // AuthFrame. A cookie session wins over a ticket, a ticket may bind the device
 // id, and a missing viewer device row is re-provisioned instead of entering a
 // reconnect loop.
-func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth *waystationv2.AuthFrame) (User, Device, error) {
+func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth *waystationv2.AuthFrame) (User, Device, time.Time, error) {
 	var cookieUser User
+	var tokenExpiresAt time.Time
 	if u, err := s.userFromRequest(r); err == nil {
 		cookieUser = u
+		if claims, parseErr := s.auth.Parse(accessTokenFromRequest(r)); parseErr == nil && claims.ExpiresAt != nil {
+			tokenExpiresAt = claims.ExpiresAt.Time
+		}
 	}
 	var user User
 	ticketDeviceID := ""
@@ -134,37 +156,87 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 		} else {
 			claims, err := s.auth.Parse(auth.GetTicket())
 			if err != nil {
-				return User{}, Device{}, ErrUnauthorized
+				return User{}, Device{}, time.Time{}, ErrUnauthorized
 			}
 			if err := s.verifyAccessDevice(ctx, claims); err != nil {
-				return User{}, Device{}, err
+				return User{}, Device{}, time.Time{}, err
 			}
 			user, err = s.store.GetUserByID(ctx, claims.UserID)
 			if err != nil {
-				return User{}, Device{}, err
+				return User{}, Device{}, time.Time{}, err
+			}
+			if claims.ExpiresAt != nil {
+				tokenExpiresAt = claims.ExpiresAt.Time
 			}
 		}
 	} else {
-		return User{}, Device{}, ErrUnauthorized
+		return User{}, Device{}, time.Time{}, ErrUnauthorized
 	}
 	deviceID := auth.GetDeviceId()
 	if deviceID == "" {
 		deviceID = ticketDeviceID
 	}
 	if deviceID == "" {
-		return User{}, Device{}, ErrNotFound
+		return User{}, Device{}, time.Time{}, ErrNotFound
 	}
 	device, err := s.store.GetDevice(ctx, user.ID, deviceID)
 	if errors.Is(err, ErrNotFound) {
 		device, err = s.store.UpsertViewerDevice(ctx, user.ID, deviceID, "Web viewer", "web")
 	}
 	if err != nil {
-		return User{}, Device{}, err
+		return User{}, Device{}, time.Time{}, err
 	}
 	if device.RevokedAt != nil {
-		return User{}, Device{}, ErrUnauthorized
+		return User{}, Device{}, time.Time{}, ErrUnauthorized
 	}
-	return user, device, nil
+	return user, device, tokenExpiresAt, nil
+}
+
+func accessTokenFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if cookie, err := r.Cookie("ws_session"); err == nil && cookie.Value != "" {
+		return cookie.Value
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
+}
+
+const wsAuthRevalidateInterval = 30 * time.Second
+
+// revalidateClientAuth rechecks the connection's token expiry and device/user
+// state. The read loop calls it on every non-command frame (throttled to
+// wsAuthRevalidateInterval) and a ticker calls it while idle; commands force a
+// fresh DB check. A revoked device or expired access token therefore stops an
+// already-open socket instead of remaining valid for the socket's lifetime.
+func (s *Server) revalidateClientAuth(ctx context.Context, c *clientConnV2, force bool) error {
+	if c == nil {
+		return nil
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	now := time.Now()
+	if !c.tokenExpiresAt.IsZero() && !now.Before(c.tokenExpiresAt) {
+		return ErrUnauthorized
+	}
+	if !force && !c.lastAuthCheck.IsZero() && now.Sub(c.lastAuthCheck) < wsAuthRevalidateInterval {
+		return nil
+	}
+	if s == nil || s.store == nil {
+		return nil
+	}
+	if _, err := s.store.GetUserByID(ctx, c.userID); err != nil {
+		return ErrUnauthorized
+	}
+	device, err := s.store.GetDevice(ctx, c.userID, c.deviceID)
+	if err != nil || device.RevokedAt != nil {
+		return ErrUnauthorized
+	}
+	c.lastAuthCheck = now
+	return nil
 }
 
 // acceptV2ProtocolVersion accepts a missing version (legacy client) and any
@@ -182,6 +254,12 @@ func acceptV2ProtocolVersion(version string) bool {
 }
 
 func (s *Server) handleV2ClientFrame(ctx context.Context, c *clientConnV2, frame *waystationv2.ClientFrame) {
+	if _, isCommand := frame.GetBody().(*waystationv2.ClientFrame_Command); !isCommand {
+		if err := s.revalidateClientAuth(ctx, c, false); err != nil {
+			c.close(websocket.StatusPolicyViolation, "authentication expired")
+			return
+		}
+	}
 	switch body := frame.GetBody().(type) {
 	case *waystationv2.ClientFrame_Subscribe:
 		s.handleV2Subscribe(ctx, c, body.Subscribe)
@@ -390,6 +468,11 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		if !s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
 			s.endPriming(sessionID)
 			priming = false
+			// The client already received a pending snapshot. If the request
+			// could not be sent (for example the connector disappeared), send a
+			// refreshed non-pending window so the UI does not stay in its
+			// "loading history" state forever.
+			s.notifyV2BackfillWindow(ctx, sessionID)
 		}
 		return
 	}
@@ -899,6 +982,10 @@ func (s *Server) broadcastV2RuntimeFrame(ctx context.Context, frame *waystationv
 	if frame == nil || strings.TrimSpace(frame.GetSessionId()) == "" {
 		return errors.New("runtime frame session_id is required")
 	}
+	// Serialize with snapshot window reads/broadcasts and event ingest so a
+	// snapshot cannot overwrite a newer runtime frame with an older copy.
+	unlock := s.store.LockSessionWrite(frame.GetSessionId())
+	defer unlock()
 	if err := s.store.UpsertSessionRuntime(ctx, frame); err != nil {
 		return err
 	}

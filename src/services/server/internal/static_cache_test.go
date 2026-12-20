@@ -83,6 +83,20 @@ func TestStaticUnknownGETFallsBackToIndex(t *testing.T) {
 	}
 }
 
+func TestStaticMissingAssetNamespacesReturn404(t *testing.T) {
+	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
+	for _, target := range []string{"/assets/missing.js", "/plugins/missing.js", "/shell/missing.js", "/assets", "/plugins", "/shell"} {
+		recorder := httptest.NewRecorder()
+		server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404 (not the SPA index)", target, recorder.Code)
+		}
+		if strings.Contains(recorder.Body.String(), "client-index") {
+			t.Errorf("%s: missing static asset fell back to index.html", target)
+		}
+	}
+}
+
 func TestStaticDoesNotSwallowAPI(t *testing.T) {
 	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
 	recorder := httptest.NewRecorder()

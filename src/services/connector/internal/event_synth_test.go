@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -417,8 +418,8 @@ func TestBuildConversationEventsNativeStepKeyGrouping(t *testing.T) {
 	if len(stepStarts) != 2 {
 		t.Fatalf("step starts = %d, want 2", len(stepStarts))
 	}
-	firstStepID := nativeStepID(harnessKind, sessionID, "claude_msg:m1")
-	secondStepID := nativeStepID(harnessKind, sessionID, "claude_msg:m2")
+	firstStepID := nativeStepID(harnessKind, sessionID, "claude_turn:u-1:claude_msg:m1")
+	secondStepID := nativeStepID(harnessKind, sessionID, "claude_turn:u-1:claude_msg:m2")
 	if stepStarts[0].GetStepId() != firstStepID || stepStarts[1].GetStepId() != secondStepID {
 		t.Fatalf("step ids = %q, %q; want %q, %q", stepStarts[0].GetStepId(), stepStarts[1].GetStepId(), firstStepID, secondStepID)
 	}
@@ -561,4 +562,87 @@ func synthEventText(event *waystationv2.ConversationEvent) string {
 		}
 	}
 	return builder.String()
+}
+
+// TestACPLongStreamedAssistantIsSuppressedUntilFinalSplit guards the
+// unsplit->split identity hazard: while an ACP prompt is active its growing
+// assistant text is carried by deltas, and the durable settlement is emitted
+// once with stable part ids so part0 is never dropped as an identity conflict.
+func TestACPLongStreamedAssistantIsSuppressedUntilFinalSplit(t *testing.T) {
+	const sessionID = "split-session"
+	longText := strings.Repeat("x", conversationEventSplitText+4*1024)
+	userPayload, _ := json.Marshal(map[string]any{
+		"role": "user", "blocks": []map[string]any{{"type": "text", "text": "prompt"}},
+	})
+	assistantPayload, _ := json.Marshal(map[string]any{
+		"role": "assistant", "blocks": []map[string]any{{"type": "text", "text": longText}},
+	})
+	assistantID := "acp:" + sessionID + ":assistant:msg:m"
+	session := &ParsedSession{
+		SessionID: sessionID, HarnessKind: "acp", UpdatedAtMS: 5000,
+		Items: []ParsedItem{
+			{ItemID: "acp:" + sessionID + ":user:msg:u", Kind: "message", Ordinal: 1, PayloadJSON: userPayload},
+			{ItemID: assistantID, Kind: "message", Ordinal: 2, PayloadJSON: assistantPayload},
+		},
+	}
+	running, err := acpSessionEvents(session, converterContext{
+		Running: true, SuppressRunningAssistant: true, FallbackTS: 5000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range draftsOfType(running, EventAssistantMessage) {
+		t.Fatalf("running ACP turn published a durable assistant settlement before final: %s", draft.GetEventId())
+	}
+	final, err := acpSessionEvents(session, converterContext{Running: false, FallbackTS: 5000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settlements := draftsOfType(final, EventAssistantMessage)
+	if len(settlements) != 2 {
+		t.Fatalf("final settlements = %d, want 2 stable parts", len(settlements))
+	}
+	part0 := nativeEventID("acp", sessionID, "assistant:"+assistantID+":part0")
+	part1 := nativeEventID("acp", sessionID, "assistant:"+assistantID+":part1")
+	unsplit := nativeEventID("acp", sessionID, "assistant:"+assistantID)
+	if settlements[0].GetEventId() != part0 || settlements[1].GetEventId() != part1 {
+		t.Fatalf("part ids = %q/%q, want %q/%q", settlements[0].GetEventId(), settlements[1].GetEventId(), part0, part1)
+	}
+	if settlements[0].GetSourceOrdinal() != stableOrdinal(2)+":030" || settlements[1].GetSourceOrdinal() != stableOrdinal(2)+":031" {
+		t.Fatalf("part ordinals = %q/%q", settlements[0].GetSourceOrdinal(), settlements[1].GetSourceOrdinal())
+	}
+	var joined strings.Builder
+	for _, event := range settlements {
+		joined.WriteString(synthEventText(event))
+	}
+	if joined.String() != longText {
+		t.Fatalf("split assistant text lost content: got %d bytes, want %d", joined.Len(), len(longText))
+	}
+	if settlements[0].GetEventId() == unsplit || settlements[1].GetEventId() == unsplit {
+		t.Fatalf("unsplit id %q survived split finalization", unsplit)
+	}
+}
+
+// TestStepIDsAreTurnScoped keeps two turns that reuse one native messageId from
+// colliding on step/start and step/end event ids.
+func TestStepIDsAreTurnScoped(t *testing.T) {
+	items := []SynthItem{
+		{Kind: SynthUser, TS: 1000, Ordinal: stableOrdinal(1), TurnKey: "turn-a", Blocks: compactBlocks(textBlock("one"))},
+		{Kind: SynthAssistantText, TS: 1100, Ordinal: stableOrdinal(2), StepKey: "same-msg-id", MessageKey: "a1", Blocks: compactBlocks(textBlock("first"))},
+		{Kind: SynthUser, TS: 2000, Ordinal: stableOrdinal(3), TurnKey: "turn-b", Blocks: compactBlocks(textBlock("two"))},
+		{Kind: SynthAssistantText, TS: 2100, Ordinal: stableOrdinal(4), StepKey: "same-msg-id", MessageKey: "a2", Blocks: compactBlocks(textBlock("second"))},
+	}
+	drafts := BuildConversationEvents("acp", "sid", items, SynthOptions{FallbackTS: 1000})
+	starts := draftsOfType(drafts, EventStepStart)
+	if len(starts) != 2 {
+		t.Fatalf("step starts = %d, want 2", len(starts))
+	}
+	if starts[0].GetEventId() == starts[1].GetEventId() || starts[0].GetStepId() == starts[1].GetStepId() {
+		t.Fatalf("cross-turn step collision: ids %q/%q steps %q/%q",
+			starts[0].GetEventId(), starts[1].GetEventId(), starts[0].GetStepId(), starts[1].GetStepId())
+	}
+	if starts[0].GetStepId() != nativeStepID("acp", "sid", "turn-a:same-msg-id") ||
+		starts[1].GetStepId() != nativeStepID("acp", "sid", "turn-b:same-msg-id") {
+		t.Fatalf("step ids = %q/%q", starts[0].GetStepId(), starts[1].GetStepId())
+	}
 }

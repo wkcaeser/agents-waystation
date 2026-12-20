@@ -280,6 +280,12 @@ func (c *CLI) doctorTokenCheck(cfg Config) (doctorCheck, string) {
 	token := cfg.Token
 	source := "flag/env"
 	if token == "" {
+		if strings.TrimSpace(state.Token) != "" && strings.TrimSpace(state.ServerURL) != "" &&
+			normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
+			return doctorCheck{Name: "token", Status: doctorFail, Code: "token_origin_mismatch",
+				Message: fmt.Sprintf("stored connector token belongs to %s; refusing to use it with server %s; re-pair with --pair-code or pass --token",
+					state.ServerURL, cfg.ServerURL)}, ""
+		}
 		token = state.Token
 		source = "state.json"
 	}
@@ -445,7 +451,7 @@ func doctorDSHBridgeCheck(cfg Config) doctorCheck {
 	if options.rendezvousPath != "" && !options.ownRouter {
 		if info, statErr := os.Lstat(options.rendezvousPath); statErr != nil || !info.Mode().IsRegular() {
 			return doctorCheck{Name: "dsh_bridge", Status: doctorWarn, Code: "dsh_bridge_rendezvous_missing",
-				Message: "DSH Bridge rendezvous file is missing or not a regular file: " + options.rendezvousPath + " (bridge turns have no cancel channel and interrupt is not advertised)"}
+				Message: "DSH Bridge rendezvous file is missing or not a regular file: " + options.rendezvousPath + " (protocol-2.x interruptSession is unavailable until the bridge reconnects)"}
 		}
 	}
 	mode := "rendezvous " + options.rendezvousPath
@@ -455,7 +461,7 @@ func doctorDSHBridgeCheck(cfg Config) doctorCheck {
 		mode = "explicit endpoint"
 	}
 	return doctorCheck{Name: "dsh_bridge", Status: doctorPass, Code: "ok",
-		Message: "DSH Desktop Bridge configured (" + mode + "); interrupt is not advertised while the bridge owns DSH prompts"}
+		Message: "DSH Desktop Bridge configured (" + mode + "); protocol-2.x Stop uses interruptSession"}
 }
 
 func doctorACPCheck(cfg Config) doctorCheck {

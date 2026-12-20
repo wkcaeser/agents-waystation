@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import * as fx from "../../../../packages/client-core/src/v2/testFixtures";
-import { AwAuthError, type AwClient, type AwHost, type AwSessionRow } from "./aw-client";
+import { AwAuthError, AwRequestError, type AwClient, type AwHost, type AwSessionRow } from "./aw-client";
 import { createAwV2Client, type AwV2Client, type AwV2TerminalError } from "./aw-v2-client";
 
 class FakeAuthClient implements AwClient {
@@ -159,6 +159,39 @@ describe("AwV2Client fatal auth handling", () => {
     await rig.v2.connect();
     expect(rig.v2.terminalError()).toBeNull();
     expect(rig.v2.connectionState()).toBe("online");
+  });
+
+  it("keeps the session and reconnects when auth verification fails with a network error", async () => {
+    const rig = setup();
+    await rig.v2.connect();
+    rig.client.meError = new AwRequestError("network down", "network_error", 0, true);
+
+    rig.transport.deliver(fx.errorFrame("unauthorized", "authentication failed"));
+    await waitFor(() => rig.client.meCalls === 1 && rig.v2.connectionState() === "online");
+    expect(rig.v2.terminalError()).toBeNull();
+    expect(rig.terminal).toEqual([]);
+    expect(rig.redirects).toBe(0);
+    expect(rig.transport.open).toBe(true);
+
+    // A later real auth rejection still runs recovery and can terminate.
+    rig.client.meError = new AwAuthError("Your session has expired.", "unauthenticated");
+    rig.transport.deliver(fx.errorFrame("unauthorized", "authentication failed"));
+    await waitFor(() => rig.redirects === 1);
+    expect(rig.v2.terminalError()?.kind).toBe("unauthorized");
+    expect(rig.client.meCalls).toBe(2);
+  });
+
+  it("keeps the session and reconnects when auth verification fails with HTTP 5xx", async () => {
+    const rig = setup();
+    await rig.v2.connect();
+    rig.client.meError = new AwRequestError("server error", "http_500", 500, true);
+
+    rig.transport.deliver(fx.errorFrame("unauthorized", "authentication failed"));
+    await waitFor(() => rig.client.meCalls === 1 && rig.v2.connectionState() === "online");
+    expect(rig.v2.terminalError()).toBeNull();
+    expect(rig.terminal).toEqual([]);
+    expect(rig.redirects).toBe(0);
+    expect(rig.transport.open).toBe(true);
   });
 
   it("treats a second rejection after a successful refresh without hello as terminal", async () => {

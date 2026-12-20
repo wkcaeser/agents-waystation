@@ -82,13 +82,18 @@ func newDSHBridgeRuntimeForTest(t *testing.T, root string) *Runtime {
 		},
 		state: State{DeviceID: "dev-1"}, logger: logger,
 		running: map[string]*activeRun{}, dshBridge: nil,
-		dshProbeFn:           dshTestProbe,
-		interrupted:          map[string]bool{},
-		interruptTarget:      map[string]int{},
-		pendingReply:         map[string]time.Time{},
-		stopRequested:        map[string]time.Time{},
-		pendingCommandCancel: map[string]context.CancelFunc{},
-		scan:                 ScanResult{ByID: map[string]*ParsedSession{}},
+		inflight:              map[string]bool{},
+		outboxPending:         map[string]struct{}{},
+		outboxRetries:         map[string]outboxRetryEntry{},
+		outboxBacklog:         map[string]bool{},
+		pendingClientMessages: map[string][]pendingClientMessage{},
+		dshProbeFn:            dshTestProbe,
+		interrupted:           map[string]bool{},
+		interruptTarget:       map[string]int{},
+		pendingReply:          map[string]time.Time{},
+		stopRequested:         map[string]stopRequest{},
+		pendingCommandCancel:  map[string]context.CancelFunc{},
+		scan:                  ScanResult{ByID: map[string]*ParsedSession{}},
 	}
 }
 
@@ -97,7 +102,7 @@ func TestRuntimeDSHBridgeResumeUsesBridgeAndStableIdentity(t *testing.T) {
 	runtime := newDSHBridgeRuntimeForTest(t, root)
 	fake := &fakeRuntimeBridge{}
 	runtime.dshBridge = fake
-	session := &ParsedSession{SessionID: "sid-1", NativeSessionID: "native-1", HarnessKind: "dsh", Cwd: root}
+	session := &ParsedSession{SessionID: "sid-1", NativeSessionID: "native-1", HarnessKind: "dsh", Cwd: root, LatestNativeMsgID: "msg-base"}
 
 	result, err := runtime.runDSHBridgeResume(context.Background(), "cmd-1", "req-1", session, "hello", nil)
 	if err != nil {
@@ -130,7 +135,7 @@ func TestRuntimeDSHBridgeResumeUsesBridgeAndStableIdentity(t *testing.T) {
 	// releases the pending run.
 	settled := &ParsedSession{
 		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID,
-		HarnessKind: "dsh", Cwd: root, UpdatedAtMS: 1_700_000_000_000,
+		HarnessKind: "dsh", Cwd: root, UpdatedAtMS: 1_700_000_000_000, LatestNativeMsgID: "msg-next",
 	}
 	runtime.mu.Lock()
 	runtime.scan = ScanResult{ByID: map[string]*ParsedSession{session.SessionID: settled}, Sessions: []*ParsedSession{settled}}
@@ -366,7 +371,7 @@ func TestRuntimeDSHBridgeInterruptStopsPendingTurn(t *testing.T) {
 	if pending != nil {
 		t.Fatalf("successful interrupt left the pending bridge run behind: %+v", pending)
 	}
-	if !interrupted || pendingReply || !stopRequested {
+	if !interrupted || pendingReply || stopRequested {
 		t.Fatalf("successful interrupt bookkeeping: interrupted=%v pendingReply=%v stopRequested=%v",
 			interrupted, pendingReply, stopRequested)
 	}
@@ -380,6 +385,43 @@ func TestRuntimeDSHBridgeInterruptStopsPendingTurn(t *testing.T) {
 	// The successful stop releases the session: a new bridge turn is accepted.
 	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send-2", "req-send-2", session, "second", nil); err != nil {
 		t.Fatalf("send after interrupt = %v, want accepted", err)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeInterruptDoesNotPreCancelLaterSendCommand(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime.index = index
+	fake := &fakeRuntimeBridge{}
+	runtime.dshBridge = fake
+	session := &ParsedSession{SessionID: "sid-stop-then-send", NativeSessionID: "native-stop-then-send", HarnessKind: "dsh", Cwd: root}
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	runtime.pendingReply[session.SessionID] = time.Now()
+	runtime.mu.Unlock()
+	// Stop is received before the independent send command.
+	stopCmd := &Command{CommandId: "cmd-bridge-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`}
+	state, _, err := runtime.executeCommand(context.WithValue(context.Background(), commandSequenceKey{}, int64(2)), stopCmd)
+	if state != "succeeded" || err != nil {
+		t.Fatalf("bridge stop = %q err=%v", state, err)
+	}
+	observed := make(chan error, 1)
+	runtime.execute = func(ctx context.Context, _ *Command) (string, []byte, error) {
+		observed <- ctx.Err()
+		return "failed", nil, nil
+	}
+	sendCmd := &Command{CommandId: "cmd-after-bridge-stop", SessionId: session.SessionID, Kind: "session.send", PayloadJson: `{"text":"next"}`}
+	runtime.handleCommandSeq(context.Background(), nil, sendCmd, 3)
+	if err := <-observed; err != nil {
+		t.Fatalf("later send after bridge Stop was pre-cancelled: %v", err)
 	}
 	runtime.Close()
 }
@@ -531,13 +573,13 @@ func TestRuntimeDSHBridgeStopAfterSettledTurnReportsAlreadyStopped(t *testing.T)
 	runtime := newDSHBridgeRuntimeForTest(t, root)
 	fake := &fakeRuntimeBridge{}
 	runtime.dshBridge = fake
-	session := &ParsedSession{SessionID: "sid-settled", NativeSessionID: "native-settled", HarnessKind: "dsh", Cwd: root}
+	session := &ParsedSession{SessionID: "sid-settled", NativeSessionID: "native-settled", HarnessKind: "dsh", Cwd: root, LatestNativeMsgID: "msg-base"}
 	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil); err != nil {
 		t.Fatal(err)
 	}
 	settled := &ParsedSession{
 		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID,
-		HarnessKind: "dsh", Cwd: root, UpdatedAtMS: 1_700_000_000_000,
+		HarnessKind: "dsh", Cwd: root, UpdatedAtMS: 1_700_000_000_000, LatestNativeMsgID: "msg-next",
 	}
 	runtime.mu.Lock()
 	runtime.scan = ScanResult{ByID: map[string]*ParsedSession{session.SessionID: settled}, Sessions: []*ParsedSession{settled}}
@@ -575,6 +617,9 @@ func TestRuntimeDSHBridgePendingRunReleasesOnTimeout(t *testing.T) {
 	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd", "req", session, "hello", nil); err != nil {
 		t.Fatal(err)
 	}
+	runtime.mu.Lock()
+	runtime.pendingReply[session.SessionID] = time.Now()
+	runtime.mu.Unlock()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		runtime.mu.Lock()
@@ -588,5 +633,129 @@ func TestRuntimeDSHBridgePendingRunReleasesOnTimeout(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	runtime.mu.Lock()
+	_, replyPending := runtime.pendingReply[session.SessionID]
+	runtime.mu.Unlock()
+	if replyPending {
+		t.Fatal("bridge timeout left pendingReply armed, keeping the turn open")
+	}
 	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeSettlementRequiresNativeProgress(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	runtime.dshBridge = &fakeRuntimeBridge{}
+	session := &ParsedSession{
+		SessionID: "sid-progress", NativeSessionID: "native-progress", HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 100, LatestNativeMsgID: "msg-base",
+	}
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd", "req", session, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	runtime.pendingReply[session.SessionID] = time.Now()
+	runtime.mu.Unlock()
+
+	// A metadata-only mtime change must not release the turn.
+	metadataOnly := &ParsedSession{
+		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID, HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 200, LatestNativeMsgID: "msg-base",
+	}
+	runtime.reconcileBridgeRuns(ScanResult{ByID: map[string]*ParsedSession{session.SessionID: metadataOnly}})
+	runtime.mu.Lock()
+	run := runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if run == nil {
+		t.Fatal("metadata-only native update released the bridge turn")
+	}
+
+	// The turn is open in a later snapshot.
+	open := &ParsedSession{
+		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID, HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 300, LatestNativeMsgID: "msg-next", NativeTurnOpen: true,
+	}
+	runtime.reconcileBridgeRuns(ScanResult{ByID: map[string]*ParsedSession{session.SessionID: open}})
+	runtime.mu.Lock()
+	run = runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if run == nil || !run.bridgeOpenSeen {
+		t.Fatalf("open native turn did not pin the bridge run: %+v", run)
+	}
+
+	settled := &ParsedSession{
+		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID, HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 400, LatestNativeMsgID: "msg-next",
+	}
+	runtime.reconcileBridgeRuns(ScanResult{ByID: map[string]*ParsedSession{session.SessionID: settled}})
+	runtime.mu.Lock()
+	run = runtime.running[session.SessionID]
+	_, replyPending := runtime.pendingReply[session.SessionID]
+	runtime.mu.Unlock()
+	if run != nil {
+		t.Fatal("closed native turn did not release the bridge run")
+	}
+	if replyPending {
+		t.Fatal("bridge settlement left pendingReply armed")
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgePendingRunRestoredAfterRestartCanStop(t *testing.T) {
+	root := t.TempDir()
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	session := &ParsedSession{
+		SessionID: "sid-restart", NativeSessionID: "native-restart", HarnessKind: "dsh",
+		Cwd: root, LatestNativeMsgID: "msg-base",
+	}
+	first := newDSHBridgeRuntimeForTest(t, root)
+	first.index = index
+	first.dshBridge = &fakeRuntimeBridge{}
+	if _, err := first.runDSHBridgeResume(context.Background(), "cmd", "req", session, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	first.mu.Lock()
+	run := first.running[session.SessionID]
+	first.mu.Unlock()
+	if run == nil {
+		t.Fatal("bridge run was not retained")
+	}
+	preservedRun := run
+	// Simulate a process restart: the in-memory map is gone, but the durable
+	// pending run remains in SQLite.
+	preservedRun.bridgeTimer.Stop()
+	first.Close()
+
+	restarted := newDSHBridgeRuntimeForTest(t, root)
+	restarted.index = index
+	fake := &fakeRuntimeBridge{}
+	restarted.dshBridge = fake
+	restarted.restoreBridgePendingRuns()
+	restarted.mu.Lock()
+	restored := restarted.running[session.SessionID]
+	restarted.mu.Unlock()
+	if restored == nil || !restored.bridgePending || restored.bridgePlatformID == "" || restored.bridgeNativeID != "native-restart" {
+		t.Fatalf("restored bridge run = %+v", restored)
+	}
+	state, raw, err := restarted.executeCommand(context.Background(), &Command{
+		CommandId: "cmd-restart-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	})
+	if state != "succeeded" || err != nil || !strings.Contains(string(raw), "interrupted") {
+		t.Fatalf("stop after restart = state %q raw=%s err=%v", state, raw, err)
+	}
+	fake.mu.Lock()
+	calls := append([]dshBridgeInterruptRequest(nil), fake.interrupts...)
+	fake.mu.Unlock()
+	if len(calls) != 1 || calls[0].NativeSessionID != "native-restart" || calls[0].PlatformSessionID == "" {
+		t.Fatalf("interrupt calls after restart = %+v", calls)
+	}
+	records, err := index.LoadBridgePendingRuns()
+	if err != nil || len(records) != 0 {
+		t.Fatalf("pending bridge records after stop = %+v err=%v", records, err)
+	}
+	restarted.Close()
 }

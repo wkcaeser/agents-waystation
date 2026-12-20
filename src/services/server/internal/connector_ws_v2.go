@@ -249,6 +249,13 @@ func (s *Server) handleConnectorEventsV2(ctx context.Context, c *connectorConnV2
 	if batch.GetMaterialization() {
 		if _, ok := s.ingestConnectorBatch(ctx, c, frame, batch, true); !ok {
 			s.endPriming(sessionID)
+			s.notifyV2BackfillWindow(ctx, sessionID)
+			return
+		}
+		// A materialization can be chunked by the connector. Persist every chunk
+		// inline while the priming gate keeps live ingest queued, and only publish
+		// the completed window (and open the gate) once the final chunk arrived.
+		if !batch.GetFinal() {
 			return
 		}
 		// The window snapshot must reach the client before the worker resumes and
@@ -285,6 +292,9 @@ func (s *Server) ingestConnectorBatch(ctx context.Context, c *connectorConnV2, f
 	}
 	if s.metrics != nil && result.EvictedEvents > 0 {
 		s.metrics.SessionTurnsEvicted.Add(float64(result.EvictedEvents))
+	}
+	if s.metrics != nil && result.HistoryFiltered > 0 {
+		s.metrics.HistoryEventsFiltered.Add(float64(result.HistoryFiltered))
 	}
 	if len(result.Written) > 0 {
 		if s.metrics != nil {
@@ -465,12 +475,14 @@ func (s *Server) downgradeHostRuntime(hostID string) {
 		return
 	}
 	for _, sessionID := range sessions {
+		unlock := s.store.LockSessionWrite(sessionID)
 		frame := &waystationv2.RuntimeStatusFrame{
 			SessionId: sessionID, State: stateInterrupted, Reason: "connector_disconnected",
 			UpdatedAtUnixMs: time.Now().UnixMilli(), Source: "server",
 		}
 		s.setRuntimeStatus(frame)
 		s.hubV2.BroadcastSessionFrame(sessionID, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Runtime{Runtime: frame}})
+		unlock()
 	}
 	if len(sessions) > 0 {
 		s.logger.Info("downgraded runtime on connector disconnect", "host_id", hostID, "sessions", len(sessions))

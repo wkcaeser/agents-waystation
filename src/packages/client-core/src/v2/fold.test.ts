@@ -68,6 +68,42 @@ describe("foldSession", () => {
     expect(vm.turns[0]!.steps[0]!.stepId).toBe("step-a");
   });
 
+  it("ignores a legacy orphan turn/end without turnId instead of closing the previous turn", () => {
+    // Legacy events may have no turn_id at all. An orphan turn/end whose
+    // ordinal matches no retained turn must not fall back to the most recent
+    // turn and overwrite its status/end time.
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0),
+      fx.userMessageEvent(2, "legacy question", { rpcId: "rpc-legacy" }),
+      fx.turnEndEvent(3, 0, "completed"),
+      fx.stepEndEvent(4, 1, 1),
+      fx.turnEndEvent(5, 1, "aborted"),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    const turn = vm.turns[0]!;
+    expect(turn.status).toBe("completed");
+    expect(turn.reason).toBe("completed");
+    expect(turn.endSeq).toBe(3);
+    expect(turn.endedAt).toBe(fx.TEST_TS_BASE + 3);
+    expect(turn.steps).toHaveLength(0);
+    expect(vm.runtime.state).toBe("idle");
+  });
+
+  it("still closes a legacy turn when the ordinal hint matches", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0),
+      fx.userMessageEvent(2, "legacy question", { rpcId: "rpc-legacy-2" }),
+      fx.stepStartEvent(3, 0, 0),
+      fx.stepEndEvent(4, 0, 0),
+      fx.turnEndEvent(5, 0, "completed"),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.status).toBe("completed");
+    expect(vm.turns[0]!.endSeq).toBe(5);
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+    expect(vm.turns[0]!.steps[0]!.status).toBe("ended");
+  });
+
   it("streams assistant deltas and lets assistant/message settle the same message_id", () => {
     const base = [
       fx.turnStartEvent(1, 0, { turnId: "t" }),

@@ -150,3 +150,157 @@ func TestIngestDropsOrphanEndsWhenMigratedStartsAreRejected(t *testing.T) {
 		t.Fatalf("stray turn/end = %d written, %d conflicts; want 0/1", len(strayResult.Written), strayResult.IdentityConflicts)
 	}
 }
+
+// TestIngestRejectsAllPartsOfSplitAssistantConflict covers pre-fix retained
+// data: an unsplit assistant/message owns N:030, and a later split form
+// ("<id>:part0" at N:030 + "<id>:part1" at N:031) conflicts at part0. The server
+// must drop the whole split message (including part1) and request repair instead
+// of leaving a truncated unsplit row plus a partial tail.
+func TestIngestRejectsAllPartsOfSplitAssistantConflict(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	const ts = 1_700_000_000_000
+	oldTurn := ev2TurnEvents(1, ts, true)
+	oldOrdinals := []string{"10:10", "10:40", "10:30", "10:90"}
+	for index := range oldTurn {
+		oldTurn[index].SourceOrdinal = oldOrdinals[index]
+	}
+	if result := ev2Ingest(t, store, hostID, sessionID, oldTurn, true); len(result.Written) != 4 {
+		t.Fatalf("initial turn ingest = %d written, want 4", len(result.Written))
+	}
+	if needs, err := store.SessionWindowNeedsRepair(ctx, sessionID); err != nil || needs {
+		t.Fatalf("healthy initial window needs repair = %v, %v; want false", needs, err)
+	}
+	part0 := ev2AssistantMessage("ev-assistant-unsplit:part0", "turn-1", "msg-1:part0", "first half", ts)
+	part0.SourceOrdinal = "10:30"
+	part1 := ev2AssistantMessage("ev-assistant-unsplit:part1", "turn-1", "msg-1:part1", "second half", ts)
+	part1.SourceOrdinal = "10:31"
+	result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{part0, part1}, false)
+	if result.IdentityConflicts != 2 || len(result.Written) != 0 {
+		t.Fatalf("split replay = %d written, %d conflicts, ids=%v; want none and 2 conflicts",
+			len(result.Written), result.IdentityConflicts, eventIDs(result.Written))
+	}
+	count, err := store.SessionEventsCount(ctx, sessionID)
+	if err != nil || count != 4 {
+		t.Fatalf("event count = %d, err=%v; want 4 (old turn only)", count, err)
+	}
+	needs, err := store.SessionWindowNeedsRepair(ctx, sessionID)
+	if err != nil || !needs {
+		t.Fatalf("SessionWindowNeedsRepair = %v, %v; want true", needs, err)
+	}
+	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
+	if err != nil || len(candidates) != 1 || candidates[0].SessionID != sessionID {
+		t.Fatalf("repair candidates = %+v, err=%v; want session %s", candidates, err, sessionID)
+	}
+	if err := store.ResetSessionWindow(ctx, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if needs, err := store.SessionWindowNeedsRepair(ctx, sessionID); err != nil || needs {
+		t.Fatalf("SessionWindowNeedsRepair after reset = %v, %v; want false", needs, err)
+	}
+}
+
+// TestIngestRejectsLaterSplitPartWhileRepairPending covers chunked delivery:
+// part0 conflicts in one batch and part1 arrives in a later batch while the
+// repair flag is set. The later part must still be rejected so the truncated
+// unsplit row does not gain a partial tail.
+func TestIngestRejectsLaterSplitPartWhileRepairPending(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	const ts = 1_700_000_000_000
+	oldTurn := ev2TurnEvents(1, ts, true)
+	oldOrdinals := []string{"10:10", "10:40", "10:30", "10:90"}
+	for index := range oldTurn {
+		oldTurn[index].SourceOrdinal = oldOrdinals[index]
+	}
+	if result := ev2Ingest(t, store, hostID, sessionID, oldTurn, true); len(result.Written) != 4 {
+		t.Fatalf("initial turn ingest = %d written, want 4", len(result.Written))
+	}
+	part0 := ev2AssistantMessage("ev-assistant-unsplit:part0", "turn-1", "msg-1:part0", "first half", ts)
+	part0.SourceOrdinal = "10:30"
+	if result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{part0}, false); len(result.Written) != 0 || result.IdentityConflicts != 1 {
+		t.Fatalf("part0 = %d written, %d conflicts; want 0/1", len(result.Written), result.IdentityConflicts)
+	}
+	part1 := ev2AssistantMessage("ev-assistant-unsplit:part1", "turn-1", "msg-1:part1", "second half", ts)
+	part1.SourceOrdinal = "10:31"
+	if result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{part1}, false); len(result.Written) != 0 || result.IdentityConflicts != 1 {
+		t.Fatalf("later part1 = %d written, %d conflicts; want 0/1", len(result.Written), result.IdentityConflicts)
+	}
+	if count, err := store.SessionEventsCount(context.Background(), sessionID); err != nil || count != 4 {
+		t.Fatalf("event count = %d, err=%v; want 4", count, err)
+	}
+}
+
+// TestIngestDetectsShiftedStableIdentityReplayAndRequestsRepair covers a replay
+// whose stable turn/message ids are known but whose source ordinals shifted.
+// Appending it would duplicate the retained newest turn; the server drops the
+// replay and marks the window for reset/re-materialization instead.
+func TestIngestDetectsShiftedStableIdentityReplayAndRequestsRepair(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	const ts = 1_700_000_000_000
+	oldTurn := ev2TurnEvents(1, ts, true)
+	oldOrdinals := []string{"10:10", "10:40", "10:30", "10:90"}
+	for index := range oldTurn {
+		oldTurn[index].SourceOrdinal = oldOrdinals[index]
+	}
+	if result := ev2Ingest(t, store, hostID, sessionID, oldTurn, true); len(result.Written) != 4 {
+		t.Fatalf("initial ingest = %d written, want 4", len(result.Written))
+	}
+	replayed := ev2TurnEvents(1, ts, true)
+	shiftedOrdinals := []string{"11:10", "11:40", "11:30", "11:90"}
+	for index := range replayed {
+		replayed[index].EventId = "shifted-" + replayed[index].GetEventId()
+		replayed[index].SourceOrdinal = shiftedOrdinals[index]
+	}
+	result := ev2Ingest(t, store, hostID, sessionID, replayed, false)
+	if len(result.Written) != 0 || result.IdentityConflicts == 0 {
+		t.Fatalf("shifted replay = %d written, %d conflicts; want 0 written and conflicts", len(result.Written), result.IdentityConflicts)
+	}
+	if count, err := store.SessionEventsCount(ctx, sessionID); err != nil || count != 4 {
+		t.Fatalf("event count after shifted replay = %d, err=%v; want 4", count, err)
+	}
+	if needs, err := store.SessionWindowNeedsRepair(ctx, sessionID); err != nil || !needs {
+		t.Fatalf("SessionWindowNeedsRepair after shifted replay = %v, %v; want true", needs, err)
+	}
+	if candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID); err != nil || len(candidates) != 1 {
+		t.Fatalf("repair candidates = %+v, err=%v; want one", candidates, err)
+	}
+	if err := store.ResetSessionWindow(ctx, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if needs, err := store.SessionWindowNeedsRepair(ctx, sessionID); err != nil || needs {
+		t.Fatalf("SessionWindowNeedsRepair after reset = %v, %v; want false", needs, err)
+	}
+}
+
+// TestIngestDetectsSameIndexNewTurnIdentityReplay covers a re-numbered
+// turn/start that reuses the retained newest turn index under a new turn id.
+func TestIngestDetectsSameIndexNewTurnIdentityReplay(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	const ts = 1_700_000_000_000
+	oldTurn := ev2TurnEvents(1, ts, true)
+	oldTurn[0].SourceOrdinal = "10:10"
+	oldTurn[1].SourceOrdinal = "10:40"
+	oldTurn[2].SourceOrdinal = "10:30"
+	oldTurn[3].SourceOrdinal = "10:90"
+	if result := ev2Ingest(t, store, hostID, sessionID, oldTurn, true); len(result.Written) != 4 {
+		t.Fatalf("initial ingest = %d written, want 4", len(result.Written))
+	}
+	newStart := ev2TurnStart("new-turn-start", "turn-new-identity", 0, ts)
+	newStart.SourceOrdinal = "20:10"
+	result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{newStart}, false)
+	if len(result.Written) != 0 || result.IdentityConflicts == 0 {
+		t.Fatalf("same-index turn/start = %d written, %d conflicts; want 0 written and conflicts", len(result.Written), result.IdentityConflicts)
+	}
+	if needs, err := store.SessionWindowNeedsRepair(context.Background(), sessionID); err != nil || !needs {
+		t.Fatalf("SessionWindowNeedsRepair after same-index replay = %v, %v; want true", needs, err)
+	}
+}
+
+func eventIDs(events []*waystationv2.ConversationEvent) []string {
+	ids := make([]string, 0, len(events))
+	for _, event := range events {
+		ids = append(ids, event.GetEventId())
+	}
+	return ids
+}

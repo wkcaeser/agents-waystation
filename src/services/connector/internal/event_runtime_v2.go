@@ -58,6 +58,7 @@ func (r *Runtime) runConnection(ctx context.Context, networkChanges <-chan struc
 	r.peer = peer
 	r.outboxPending = map[string]struct{}{}
 	r.outboxRetries = map[string]outboxRetryEntry{}
+	r.outboxBacklog = map[string]bool{}
 	r.lastRuntime = map[string]string{}
 	r.mu.Unlock()
 
@@ -448,7 +449,10 @@ func (r *Runtime) handleServerFrame(ctx context.Context, peer *wsPeer, frame *wa
 		if command == nil {
 			return
 		}
-		r.goBackground(func() { r.handleCommand(ctx, peer, command) })
+		// Assign receive order before spawning: two command goroutines may run in
+		// any order, but a Stop must only cancel a send that arrived before it.
+		sequence := r.nextCommandSequence()
+		r.goBackground(func() { r.handleCommandSeq(ctx, peer, command, sequence) })
 	case *waystationv2.ServerToConnectorFrame_Ack:
 		r.acknowledgeOutbox(body.Ack)
 	case *waystationv2.ServerToConnectorFrame_Error:
@@ -521,6 +525,7 @@ func (r *Runtime) handleBackfill(ctx context.Context, peer *wsPeer, request *way
 			TargetTurns:      targetTurns,
 			ClaimNativeStart: true,
 			Materialization:  true,
+			Final:            true,
 		}) {
 			// An empty native session still has to answer: the server waits for
 			// the materialization marker to clear its pending window.

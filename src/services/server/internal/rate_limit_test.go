@@ -96,8 +96,14 @@ func TestClientIPTrustProxy(t *testing.T) {
 		t.Fatalf("untrusted clientIP = %q", got)
 	}
 	trusted := &Server{cfg: Config{TrustProxy: true}}
-	if got := trusted.clientIP(request); got != "198.51.100.7" {
+	// The trusted proxy appends the real peer as the rightmost hop. A
+	// client-supplied leftmost value must not control the rate-limit key.
+	if got := trusted.clientIP(request); got != "10.0.0.1" {
 		t.Fatalf("trusted clientIP = %q", got)
+	}
+	request.Header.Set("X-Forwarded-For", "198.51.100.7, not-an-ip")
+	if got := trusted.clientIP(request); got != "203.0.113.9" {
+		t.Fatalf("invalid rightmost forwarded IP clientIP = %q", got)
 	}
 	request.Header.Set("X-Forwarded-For", "not-an-ip")
 	if got := trusted.clientIP(request); got != "203.0.113.9" {

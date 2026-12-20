@@ -764,15 +764,29 @@
           return Promise.reject(error);
         }
       }
-      // Runtime-only navigation grant for the shell's content WebView. Used
-      // for automatic resume after sign-out, where the saved server must be
-      // reachable without re-persisting it as the configured server.
-      function authorizeServerNavigation(serverUrl) {
+      // Runtime-only resume grant for the content WebView. The shell allows
+      // automatic resume only for a server the user explicitly saved on this
+      // page (saveAddress) or already remembered via remember_server. It is
+      // never persisted as the configured server by itself.
+      function rememberResumeServerOnHost(serverUrl) {
         if (!hostInvokeAvailable()) return Promise.resolve();
         try {
-          return Promise.resolve(hostInvoke('authorize_navigation', { serverUrl: serverUrl })).catch(function () {});
+          return Promise.resolve(hostInvoke('remember_resume_server', { serverUrl: serverUrl })).catch(function () {});
         } catch (_) {
           return Promise.resolve();
+        }
+      }
+      // Runtime-only navigation grant for the shell's content WebView. The
+      // shell only grants it for a server it already knows (configured,
+      // paired, or remembered as the resume target); callers must treat a
+      // rejection as "do not navigate".
+      function authorizeServerNavigation(serverUrl) {
+        if (!hostInvokeAvailable()) return Promise.resolve(true);
+        try {
+          return Promise.resolve(hostInvoke('authorize_navigation', { serverUrl: serverUrl }))
+            .then(function () { return true; }, function () { return false; });
+        } catch (_) {
+          return Promise.resolve(false);
         }
       }
       function showMessage(text, notice) {
@@ -785,9 +799,10 @@
       var saved = normalize(rawSaved);
       var query = null;
       try { query = new URLSearchParams(location.search); } catch (_) {}
-      var preset = normalize((query && query.get('server')) || '');
-      // A locally recorded address always wins over the preset/default.
-      var server = saved || preset || normalize(platformDefault()) || '';
+      // Only the locally recorded address or the platform default is used.
+      // A `?server=` query parameter is deliberately ignored: it must never
+      // prefill, auto-resume, authorize navigation or persist a server.
+      var server = saved || normalize(platformDefault()) || '';
       var savedAddressRejected = rawSaved !== '' && saved === '';
       var autoContinueTimer = 0;
       var autoLoginWatchdog = 0;
@@ -798,7 +813,7 @@
       // page tracking which method was used. `pick` (the tray's Change server
       // action) and `resume=failed` (the server handed an unauthenticated app
       // window back) keep this screen instead of bouncing to the server again.
-      var hasServer = saved !== '' || preset !== '';
+      var hasServer = saved !== '';
       function queryFlag(name, value) {
         return !!query && query.get(name) === value;
       }
@@ -924,8 +939,17 @@
             // back here with ?resume=failed. `replace` keeps this screen out of
             // the WebView history: a back gesture from the workspace should
             // leave the app, not replay the resume.
-            authorizeServerNavigation(server).then(function () {
+            rememberResumeServerOnHost(server).then(function () {
+              return authorizeServerNavigation(server);
+            }).then(function (authorized) {
               if (seq !== autoContinueSeq) return;
+              if (!authorized) {
+                clearWatchdog();
+                connecting.hidden = true;
+                showCredentials();
+                showMessage('无法确认服务器导航授权，请重新登录。', true);
+                return;
+              }
               window.location.replace(server.replace(/\/+$/, '') +
                 '/login?next=%2F&origin=' + encodeURIComponent(selfOrigin()));
             });
@@ -974,6 +998,10 @@
           server = normalized;
           hasServer = true;
           storageSet(SERVER_KEY, normalized);
+          // Explicit user save: let the shell remember this origin as a valid
+          // auto-resume target. Failure on an older shell is harmless because
+          // remember_server still runs before any normal login/navigation.
+          void rememberResumeServerOnHost(normalized);
           clearMessage();
         }
         renderServer();
@@ -1071,11 +1099,22 @@
       register.addEventListener('click', function (event) {
         if (!hostInvokeAvailable() || !server) return;
         event.preventDefault();
-        rememberServerOnHost(server).catch(function () {}).then(function () {
-          return authorizeServerNavigation(server);
-        }).then(function () {
+        storageSet(SERVER_KEY, server);
+        renderServer();
+        void (async function () {
+          try {
+            await rememberServerOnHost(server);
+          } catch (error) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+            return;
+          }
+          var authorized = await authorizeServerNavigation(server);
+          if (!authorized) {
+            showMessage('无法确认服务器导航授权，请重新登录。');
+            return;
+          }
           window.location.href = server.replace(/\/+$/, '') + '/register';
-        });
+        })();
       });
 
       if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function' &&

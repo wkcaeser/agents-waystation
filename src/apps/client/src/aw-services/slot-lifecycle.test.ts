@@ -94,7 +94,7 @@ describe('registerSlotWhenReady: inject path', () => {
     expect(clock.pending()).toBe(0)
   })
 
-  it('reports one clear boot error when the slot is never declared and stops waiting', () => {
+  it('reports one clear boot error when the slot is slow but keeps the inject subscription alive', () => {
     const clock = fakeClock()
     const onError = vi.fn()
     const close = vi.fn()
@@ -103,7 +103,7 @@ describe('registerSlotWhenReady: inject path', () => {
       factory = callback
       return close
     })
-    const { slots, raw } = fakeSlots({ inject })
+    const { slots, raw, unregister } = fakeSlots({ inject })
     const handle = registerSlotWhenReady(
       { slots },
       { name: 'sidebar.footer.action', id: 'aw.account' },
@@ -125,15 +125,26 @@ describe('registerSlotWhenReady: inject path', () => {
     expect(scope).toBe('slots/accountFooter')
     expect(String(error.message)).toContain('sidebar.footer.action')
     expect(String(error.message)).toContain('500ms')
-    expect(handle.isClosed()).toBe(true)
-    expect(close).toHaveBeenCalledTimes(1)
+    // The timeout is a slow-boot report, not a hard stop: the canonical
+    // inject subscription stays open so a later declaration still registers.
+    expect(handle.isClosed()).toBe(false)
+    expect(close).not.toHaveBeenCalled()
     expect(clock.pending()).toBe(0)
 
-    // A late declaration after the timeout must not register or throw.
-    factory?.()
-    expect(raw.register).not.toHaveBeenCalled()
+    // A late declaration after the timeout registers without another error.
+    const cleanup = factory?.()
+    expect(raw.register).toHaveBeenCalledTimes(1)
+    expect(handle.isRegistered()).toBe(true)
+    expect(handle.attempts()).toBe(1)
+    expect(onError).toHaveBeenCalledTimes(1)
     clock.advance(5000)
     expect(onError).toHaveBeenCalledTimes(1)
+
+    cleanup?.()
+    expect(unregister).toHaveBeenCalledTimes(1)
+    handle.dispose()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(handle.isClosed()).toBe(true)
   })
 
   it('teardown before declaration clears timers and records no error', () => {

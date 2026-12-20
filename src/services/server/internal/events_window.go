@@ -145,7 +145,7 @@ func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff
 	}
 	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
 		SET hot_from_seq=latest_seq+1, earliest_seq=latest_seq+1,
-		    history_floor_turn_id='', backfill_requested_at=NULL, updated_at=now()
+		    history_floor_turn_id='', backfill_requested_at=NULL, needs_repair=false, updated_at=now()
 		WHERE session_id=$1`, sessionID); err != nil {
 		return false, err
 	}
@@ -166,6 +166,15 @@ func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff
 // replay re-appended older turns above the live window and turn retention then
 // evicted the actual newest complete turns.
 func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) (bool, error) {
+	var repairRequested bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM session_event_coverage WHERE session_id=$1 AND needs_repair
+	)`, sessionID).Scan(&repairRequested); err != nil {
+		return false, err
+	}
+	if repairRequested {
+		return true, nil
+	}
 	var hasEvents bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=$1)`, sessionID).Scan(&hasEvents); err != nil {
 		return false, err
@@ -243,9 +252,6 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 	if err != nil {
 		return false, err
 	}
-	if openIndex <= 0 {
-		return false, nil
-	}
 	var maxComplete int64
 	err = s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(turn_index), -1) FROM session_turn_index
 		WHERE session_id=$1 AND status<>'open'`, sessionID).Scan(&maxComplete)
@@ -253,6 +259,16 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 		return false, err
 	}
 	if maxComplete < 0 {
+		return false, nil
+	}
+	// An open turn older than a complete turn means the connector opened a
+	// later turn without closing the earlier one (for example after an identity
+	// migration). The client would render the newer complete turn before an
+	// open older turn, or hide the open turn's events after its stale position.
+	if maxComplete > openIndex {
+		return true, nil
+	}
+	if openIndex <= 0 {
 		return false, nil
 	}
 	// A normal window keeps the newest complete turns immediately before the
@@ -289,7 +305,7 @@ func (s *Store) ResetSessionWindow(ctx context.Context, sessionID string) error 
 		SET earliest_seq=$2, hot_from_seq=$2, backfill_complete=false,
 		    native_first_ordinal='', native_last_ordinal='', backfill_requested_at=NULL,
 		    history_floor_turn_id='', history_known_to_start=false,
-		    history_lost_before_turn_id='', updated_at=now()
+		    history_lost_before_turn_id='', needs_repair=false, updated_at=now()
 		WHERE session_id=$1`, sessionID, latestSeq+1); err != nil {
 		return err
 	}
@@ -346,6 +362,16 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) >= 0
 		        AND COALESCE((SELECT MAX(t.turn_index) FROM session_turn_index t
 		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) < o.turn_index-1
+		    )
+		    OR EXISTS (
+		      SELECT 1 FROM session_turn_index o
+		      WHERE o.session_id=s.id AND o.status='open'
+		        AND COALESCE((SELECT MAX(t.turn_index) FROM session_turn_index t
+		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) > o.turn_index
+		    )
+		    OR EXISTS (
+		      SELECT 1 FROM session_event_coverage c
+		      WHERE c.session_id=s.id AND c.needs_repair
 		    )
 		  )
 		LIMIT 100`, hostID)

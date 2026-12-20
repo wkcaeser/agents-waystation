@@ -113,9 +113,10 @@ func acpSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventDra
 		synth = append(synth, *converted)
 	}
 	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "acp"), session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 
@@ -251,6 +252,39 @@ func acpMessageStepKey(messageID string) string {
 		return ""
 	}
 	return "acp_msg:" + messageID
+}
+
+// acpStreamingAssistant returns the trailing assistant message's current text
+// and revision when the last projected ACP item is an assistant message. Only
+// that trailing item can still grow while a prompt is active; its live text is
+// sent as transient assistant/delta events and the durable settlement waits for
+// the completed message.
+func acpStreamingAssistant(session *ParsedSession) (itemID, text string, revision int64, ok bool) {
+	if session == nil || len(session.Items) == 0 {
+		return "", "", 0, false
+	}
+	item := session.Items[len(session.Items)-1]
+	if item.Kind != "message" {
+		return "", "", 0, false
+	}
+	var payload acpEventMessagePayload
+	if json.Unmarshal(item.PayloadJSON, &payload) != nil ||
+		!strings.EqualFold(strings.TrimSpace(payload.Role), "assistant") {
+		return "", "", 0, false
+	}
+	parts := make([]string, 0, len(payload.Blocks))
+	for _, block := range payload.Blocks {
+		switch strings.ToLower(strings.TrimSpace(block.Type)) {
+		case "text", "markdown":
+			if block.Text != "" {
+				parts = append(parts, block.Text)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "", "", 0, false
+	}
+	return item.ItemID, strings.Join(parts, "\n\n"), item.Revision, true
 }
 
 // acpEventBlocks maps parsed message blocks to wire blocks and records local

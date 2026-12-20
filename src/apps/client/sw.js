@@ -21,9 +21,36 @@ self.addEventListener('push', (event) => {
   )
 })
 
+/**
+ * Resolve the notification's target into a same-origin client path.
+ *
+ * Push payloads are server-generated, but validate anyway so a malformed or
+ * foreign URL can never navigate the client off-origin. The server's payload
+ * has historically used `/?session=<id>`; the web client routes sessions at
+ * `/s/<id>`, so translate that form instead of landing on the home screen.
+ */
+function notificationTarget(raw) {
+  try {
+    const origin = self.location && self.location.origin ? self.location.origin : ''
+    const url = new URL(String(raw || '/'), origin || 'http://localhost/')
+    if (origin && url.origin !== origin) return '/'
+    if (url.pathname === '/' && url.searchParams.has('session')) {
+      const sessionId = url.searchParams.get('session') || ''
+      url.searchParams.delete('session')
+      const query = url.searchParams.toString()
+      if (sessionId !== '') {
+        return '/s/' + encodeURIComponent(sessionId) + (query ? '?' + query : '') + url.hash
+      }
+    }
+    return url.pathname + url.search + url.hash
+  } catch (_) {
+    return '/'
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const target = (event.notification.data && event.notification.data.url) || '/'
+  const target = notificationTarget(event.notification.data && event.notification.data.url)
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
       for (const client of windows) {

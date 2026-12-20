@@ -116,6 +116,9 @@ func TestIngestSessionEventsDropsOlderTurnReplays(t *testing.T) {
 	if len(result.Written) != 0 {
 		t.Fatalf("older replay wrote %d events, want 0", len(result.Written))
 	}
+	if result.HistoryFiltered == 0 {
+		t.Fatal("older replay did not report HistoryFiltered")
+	}
 	after, err := store.SessionEventSeqs(ctx, sessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -421,5 +424,30 @@ func TestEventGCCandidatesSkipRecentSession(t *testing.T) {
 	}
 	if len(candidates) != 0 {
 		t.Fatalf("recent session must not be a candidate: %v", candidates)
+	}
+}
+
+func TestSessionWindowRepairDetectsStaleOpenTurnBeforeNewerCompleteTurn(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	const ts = 1_700_000_000_000
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(1, ts, true), true)
+	// Turn 2 stays open; a later complete turn 3 arrives without closing it.
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(2, ts, false), false)
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(3, ts, true), false)
+
+	needs, err := store.SessionWindowNeedsRepair(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needs {
+		t.Fatal("an open turn older than a newer complete turn must need repair")
+	}
+	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].SessionID != sessionID || candidates[0].UserID != userID {
+		t.Fatalf("repair candidates = %+v, want session %s for user %s", candidates, sessionID, userID)
 	}
 }

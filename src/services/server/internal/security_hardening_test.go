@@ -296,14 +296,61 @@ func TestAccessTokenRejectsRevokedAndForeignDevice(t *testing.T) {
 		return request
 	}
 	authFrame := &waystationv2.AuthFrame{DeviceId: wsDevice.ID}
-	if _, _, err := server.authenticateV2Viewer(ctx, wsRequest(), authFrame); err != nil {
+	if _, _, _, err := server.authenticateV2Viewer(ctx, wsRequest(), authFrame); err != nil {
 		t.Fatalf("active WS device auth failed: %v", err)
 	}
 	if _, err := store.Pool().Exec(ctx, `UPDATE devices SET revoked_at=now() WHERE id=$1`, wsDevice.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := server.authenticateV2Viewer(ctx, wsRequest(), authFrame); err == nil {
+	if _, _, _, err := server.authenticateV2Viewer(ctx, wsRequest(), authFrame); err == nil {
 		t.Fatal("revoked WS device authenticated")
+	}
+}
+
+func TestWebSocketConnectionRevalidatesExpiryAndDeviceRevocation(t *testing.T) {
+	store := NewStore(testStorePool(t))
+	ctx := context.Background()
+	user, err := store.CreateUser(ctx, "ws-revalidate-"+uuid.NewString()+"@example.com", "hash", "WS Revalidate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := store.UpsertViewerDevice(ctx, user.ID, uuid.NewString(), "WS Viewer", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newV2TestServer(t, store)
+
+	client := newClientConnV2(nil, user.ID, device.ID)
+	client.tokenExpiresAt = time.Now().Add(-time.Second)
+	if err := server.revalidateClientAuth(ctx, client, true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expired token revalidation error = %v, want unauthorized", err)
+	}
+	client.tokenExpiresAt = time.Now().Add(time.Hour)
+	if err := server.revalidateClientAuth(ctx, client, true); err != nil {
+		t.Fatalf("active device revalidation failed: %v", err)
+	}
+	if _, err := store.Pool().Exec(ctx, `UPDATE devices SET revoked_at=now() WHERE id=$1`, device.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.revalidateClientAuth(ctx, client, true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked device revalidation error = %v, want unauthorized", err)
+	}
+
+	// A non-command frame on an expired connection closes it instead of being
+	// handled normally (no pong is enqueued).
+	expired := newClientConnV2(nil, user.ID, device.ID)
+	expired.send = make(chan []byte, 1)
+	expired.tokenExpiresAt = time.Now().Add(-time.Second)
+	server.handleV2ClientFrame(ctx, expired, &waystationv2.ClientFrame{
+		Body: &waystationv2.ClientFrame_Ping{Ping: &waystationv2.PingFrame{}},
+	})
+	select {
+	case <-expired.done:
+	default:
+		t.Fatal("expired websocket connection was not closed on frame revalidation")
+	}
+	if len(expired.send) != 0 {
+		t.Fatal("expired websocket connection still handled a ping")
 	}
 }
 

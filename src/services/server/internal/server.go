@@ -68,6 +68,7 @@ type Server struct {
 	eventGCMu        sync.Mutex
 	lastEventGC      time.Time
 	lastAttachmentGC time.Time
+	lastAuditGC      time.Time
 	primingMu        sync.Mutex
 	priming          map[string]*primingState
 	historyMu        sync.Mutex
@@ -182,7 +183,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/register", s.limitIP(rateLimitScopeRegister, s.rateLimits.Register)(s.handleRegister))
 	mux.HandleFunc("POST /api/v1/auth/login", s.limitIP(rateLimitScopeLogin, s.rateLimits.Login)(s.handleLogin))
 	mux.HandleFunc("POST /api/v1/auth/refresh", s.limitIP(rateLimitScopeRefresh, s.rateLimits.Refresh)(s.handleRefresh))
-	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.limitIP(rateLimitScopeLogout, s.rateLimits.Logout)(s.handleLogout))
 	mux.HandleFunc("GET /api/v1/auth/me", s.requireUser(s.handleMe))
 	mux.HandleFunc("GET /api/present.host", s.requireUser(s.handlePresentHost))
 	mux.HandleFunc("PATCH /api/v1/auth/me", s.requireUser(s.handleUpdateMe))
@@ -475,7 +476,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
+	if userID != "" {
+		s.audit(r.Context(), userID, auditActionLogout, "user", userID, nil, r)
+	}
 	s.clearAuthCookies(w)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -539,7 +542,20 @@ func (s *Server) runtimeStatusView(sessionID string) *RuntimeStatusView {
 // need a SameSite=None cross-site cookie policy.
 func isTauriOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	return origin == "http://tauri.localhost" || origin == "https://tauri.localhost" || strings.HasPrefix(origin, "tauri://")
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	switch {
+	case strings.EqualFold(parsed.Scheme, "tauri") && strings.EqualFold(parsed.Host, "localhost"):
+		return true
+	case strings.EqualFold(parsed.Scheme, "http") && strings.EqualFold(parsed.Host, "tauri.localhost"):
+		return true
+	case strings.EqualFold(parsed.Scheme, "https") && strings.EqualFold(parsed.Host, "tauri.localhost"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) authCookiePolicy(r *http.Request) (secure bool, sameSite http.SameSite) {
@@ -1356,9 +1372,22 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	full := filepath.Join(dir, filepath.FromSlash(rel))
 	servedPath := rel
-	if _, err := os.Stat(full); err != nil {
+	info, statErr := os.Stat(full)
+	if statErr != nil {
+		// Missing hashed/bundled static namespaces must be a real 404. Falling
+		// back to index.html here turns a missing bundle into an HTML 200 that
+		// browsers execute as a script or service worker.
+		if isStaticAssetNamespace(rel) {
+			http.NotFound(w, r)
+			return
+		}
 		full = filepath.Join(dir, "index.html")
 		servedPath = "index.html"
+	} else if info.IsDir() && isStaticAssetNamespace(rel) {
+		// Do not expose directory listings (or a redirect into one) for the
+		// bundled asset namespaces.
+		http.NotFound(w, r)
+		return
 	}
 	// Vite hashes asset filenames, so immutable caching is safe there. The
 	// entry document and service worker must revalidate on every navigation;
@@ -1374,6 +1403,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	http.ServeFile(w, r, full)
+}
+
+func isStaticAssetNamespace(rel string) bool {
+	for _, prefix := range []string{"assets", "plugins", "shell"} {
+		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request)    { s.serveClientWS(w, r) }

@@ -115,6 +115,12 @@ func TestOutboxRetryableAckRetriesWithBackoffAndKeepsSessionOrder(t *testing.T) 
 	if len(frames) != 1 || frames[0].GetBatchId() != first.GetBatchId() {
 		t.Fatalf("due retry frames = %v, want only %s", frames, first.GetBatchId())
 	}
+	// While the retried head is in flight awaiting its ack, later batches of
+	// the same session still must not overtake it.
+	runtime.flushOutbox(context.Background(), peer)
+	if frames := drainPeerFrames(peer); len(frames) != 0 {
+		t.Fatalf("later batch overtook a queued retried head: %v", frames)
+	}
 
 	// Accepting the retried head unblocks the later batch of that session.
 	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: first.GetBatchId(), State: "accepted"})
@@ -133,6 +139,110 @@ func TestOutboxRetryableAckRetriesWithBackoffAndKeepsSessionOrder(t *testing.T) 
 	frames = drainPeerFrames(peer)
 	if len(frames) != 1 || frames[0].GetBatchId() != newer.GetBatchId() {
 		t.Fatalf("unblocked frames = %v, want %s", frames, newer.GetBatchId())
+	}
+}
+
+func TestOutboxRetryRescheduleKeepsLaterBatchBlocked(t *testing.T) {
+	originalBase, originalMax := outboxRetryBaseDelay, outboxRetryMaxDelay
+	outboxRetryBaseDelay, outboxRetryMaxDelay = 10*time.Millisecond, 20*time.Millisecond
+	defer func() { outboxRetryBaseDelay, outboxRetryMaxDelay = originalBase, originalMax }()
+
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := newV2TestRuntime(t, index)
+	peer := newV2TestPeer()
+	first := enqueueOutboxFrame(t, runtime, "session-1", "event-1")
+	runtime.flushOutbox(context.Background(), peer)
+	drainPeerFrames(peer)
+	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{
+		BatchId: first.GetBatchId(), State: "rejected", ErrorCode: "server_busy",
+	})
+	newer := outboxTestBatchFrame("session-1", "event-2")
+	newer.BatchId = "event-2-batch"
+	if err := runtime.enqueueDurable(peer, "event_batch", "session-1", newer); err != nil {
+		t.Fatal(err)
+	}
+	if frames := drainPeerFrames(peer); len(frames) != 0 {
+		t.Fatalf("newer batch overtook retry backoff: %v", frames)
+	}
+	time.Sleep(15 * time.Millisecond)
+	runtime.flushOutbox(context.Background(), peer)
+	frames := drainPeerFrames(peer)
+	if len(frames) != 1 || frames[0].GetBatchId() != first.GetBatchId() {
+		t.Fatalf("first retry frames = %v", frames)
+	}
+	// Reject the retry again: the later batch must stay blocked.
+	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{
+		BatchId: first.GetBatchId(), State: "rejected", ErrorCode: "server_busy",
+	})
+	time.Sleep(25 * time.Millisecond)
+	runtime.flushOutbox(context.Background(), peer)
+	frames = drainPeerFrames(peer)
+	if len(frames) != 1 || frames[0].GetBatchId() != first.GetBatchId() {
+		t.Fatalf("second retry frames = %v", frames)
+	}
+	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: first.GetBatchId(), State: "accepted"})
+	runtime.flushOutbox(context.Background(), peer)
+	frames = drainPeerFrames(peer)
+	if len(frames) != 1 || frames[0].GetBatchId() != newer.GetBatchId() {
+		t.Fatalf("unblocked frames = %v, want %s", frames, newer.GetBatchId())
+	}
+}
+
+func TestOutboxStaleRetryEntryPrunedAfterRowRemoval(t *testing.T) {
+	originalBase, originalMax := outboxRetryBaseDelay, outboxRetryMaxDelay
+	outboxRetryBaseDelay, outboxRetryMaxDelay = time.Hour, time.Hour
+	defer func() { outboxRetryBaseDelay, outboxRetryMaxDelay = originalBase, originalMax }()
+
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := newV2TestRuntime(t, index)
+	peer := newV2TestPeer()
+	first := enqueueOutboxFrame(t, runtime, "session-1", "event-1")
+	runtime.flushOutbox(context.Background(), peer)
+	drainPeerFrames(peer)
+	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{
+		BatchId: first.GetBatchId(), State: "rejected", ErrorCode: "server_busy",
+	})
+	// Simulate outbox trim evicting the row a retry entry points at.
+	if err := index.DeleteOutbox(first.GetBatchId()); err != nil {
+		t.Fatal(err)
+	}
+	newer := outboxTestBatchFrame("session-1", "event-2")
+	newer.BatchId = "event-2-batch"
+	if err := runtime.enqueueDurable(peer, "event_batch", "session-1", newer); err != nil {
+		t.Fatal(err)
+	}
+	// The enqueue prunes the stale retry entry; the frame waits for flush rather
+	// than being dropped forever behind a dead retry.
+	if frames := drainPeerFrames(peer); len(frames) != 0 {
+		t.Fatalf("newer frame overtook backlog before flush: %v", frames)
+	}
+	runtime.mu.Lock()
+	_, staleRetry := runtime.outboxRetries[first.GetBatchId()]
+	runtime.mu.Unlock()
+	if staleRetry {
+		t.Fatal("stale retry entry survived row eviction")
+	}
+	runtime.flushOutbox(context.Background(), peer)
+	frames := drainPeerFrames(peer)
+	if len(frames) != 1 || frames[0].GetBatchId() != newer.GetBatchId() {
+		t.Fatalf("drained frames = %v, want %s", frames, newer.GetBatchId())
+	}
+	// Backlog barrier is released after the drain so later live frames send.
+	third := outboxTestBatchFrame("session-1", "event-3")
+	third.BatchId = "event-3-batch"
+	if err := runtime.enqueueDurable(peer, "event_batch", "session-1", third); err != nil {
+		t.Fatal(err)
+	}
+	if frames := drainPeerFrames(peer); len(frames) != 1 || frames[0].GetBatchId() != third.GetBatchId() {
+		t.Fatalf("post-drain live frame = %v", frames)
 	}
 }
 

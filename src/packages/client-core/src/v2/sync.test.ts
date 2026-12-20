@@ -542,6 +542,41 @@ describe("SessionSyncController view cache and transient coalescing", () => {
     expect(rig.controller.viewModel()).toBe(fourth);
   });
 
+  it("invalidates the cached view when a failed command drops the optimistic echo", async () => {
+    const rig = createRig({ autoAck: false });
+    await openSnapshot(rig, [fx.turnStartEvent(1, 0, { turnId: "t" })], false);
+
+    const send = rig.controller.sendMessage({
+      text: "will fail",
+      clientMessageId: "cm-fail",
+      commandId: "cmd-fail",
+    });
+    // Adding the optimistic echo cached a view containing the user bubble.
+    expect(rig.controller.viewModel().turns[0]!.userMessages).toHaveLength(1);
+
+    rig.transport.deliver(
+      fx.commandResultFrame("cmd-fail", "failed", { errorCode: "host_offline", errorMessage: "offline" }),
+    );
+    await expect(send).rejects.toBeInstanceOf(RemoteProtocolError);
+    expect(rig.controller.optimisticMessages()).toHaveLength(0);
+    // The cached view must not keep the removed optimistic bubble.
+    expect(rig.controller.viewModel().turns[0]!.userMessages).toHaveLength(0);
+  });
+
+  it("invalidates the cached view when an empty snapshot replaces a non-empty window", async () => {
+    const rig = createRig({ autoAck: false });
+    await openSnapshot(rig, makeLog(3, 1), true);
+    const before = rig.controller.viewModel();
+    expect(before.turns.length).toBeGreaterThan(0);
+
+    rig.transport.deliver(fx.snapshotFrame(SID, [], { fromSeq: 0n, toSeq: 0n, hasOlder: false }));
+    const after = rig.controller.viewModel();
+    expect(after).not.toBe(before);
+    expect(after.turns).toHaveLength(0);
+    expect(after.latestSeq).toBe(0);
+    expect(rig.controller.eventStore!.hasOlder).toBe(false);
+  });
+
   it("coalesces transient deltas and flushes immediately on durable events (fake timers)", async () => {
     vi.useFakeTimers();
     try {

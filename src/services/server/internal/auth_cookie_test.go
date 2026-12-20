@@ -42,3 +42,28 @@ func TestAuthCookiePolicyForWeb(t *testing.T) {
 		}
 	}
 }
+
+func TestTauriOriginMatchesStrictPortalSet(t *testing.T) {
+	cases := []struct {
+		origin string
+		want   bool
+	}{
+		{"tauri://localhost", true},
+		{"http://tauri.localhost", true},
+		{"https://tauri.localhost", true},
+		{"HTTPS://TAURI.LOCALHOST", true},
+		{"tauri://evil", false},
+		{"tauri://localhost.evil", false},
+		{"http://tauri.localhost.evil", false},
+		{"http://tauri.localhost:1234", false},
+		{"https://user@tauri.localhost", false},
+		{"tauri://localhost?x=1", false},
+	}
+	for _, tc := range cases {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.Header.Set("Origin", tc.origin)
+		if got := isTauriOrigin(request); got != tc.want {
+			t.Errorf("isTauriOrigin(%q) = %v, want %v", tc.origin, got, tc.want)
+		}
+	}
+}

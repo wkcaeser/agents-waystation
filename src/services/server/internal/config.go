@@ -78,10 +78,12 @@ type Config struct {
 	EventGCTick        time.Duration
 	// AttachmentRetention deletes unreferenced attachments older than this.
 	AttachmentRetention time.Duration
-	AllowedOrigins      []string
-	VAPIDPublicKey      string
-	VAPIDPrivateKey     string
-	VAPIDSubject        string
+	// AuditRetention deletes audit rows older than this. Zero disables cleanup.
+	AuditRetention  time.Duration
+	AllowedOrigins  []string
+	VAPIDPublicKey  string
+	VAPIDPrivateKey string
+	VAPIDSubject    string
 }
 
 // SlogLevel maps WAYSTATION_LOG_LEVEL to a stdlib slog level. Unknown values
@@ -149,6 +151,7 @@ func LoadConfig() (Config, error) {
 		EventGlobalBytes:    512 << 20,
 		EventGCTick:         10 * time.Minute,
 		AttachmentRetention: 30 * 24 * time.Hour,
+		AuditRetention:      30 * 24 * time.Hour,
 	}
 	c.RequireEmailVerification = strings.TrimSpace(c.SMTPURL) != ""
 	if raw := strings.TrimSpace(os.Getenv("WAYSTATION_REQUIRE_EMAIL_VERIFICATION")); raw != "" {
@@ -195,6 +198,13 @@ func LoadConfig() (Config, error) {
 			return c, fmt.Errorf("WAYSTATION_ATTACHMENT_RETENTION must be a non-negative duration")
 		}
 		c.AttachmentRetention = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WAYSTATION_AUDIT_RETENTION")); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed < 0 {
+			return c, fmt.Errorf("WAYSTATION_AUDIT_RETENTION must be a non-negative duration")
+		}
+		c.AuditRetention = parsed
 	}
 	if value := strings.TrimSpace(os.Getenv("WAYSTATION_EVENT_GC_TICK")); value != "" {
 		parsed, err := time.ParseDuration(value)
@@ -369,6 +379,9 @@ func LoadConfig() (Config, error) {
 	}
 	if c.AttachmentRetention < 0 {
 		return c, errors.New("WAYSTATION_ATTACHMENT_RETENTION must not be negative")
+	}
+	if c.AuditRetention < 0 {
+		return c, errors.New("WAYSTATION_AUDIT_RETENTION must not be negative")
 	}
 	if err := c.validateAssetConfig(); err != nil {
 		return c, err

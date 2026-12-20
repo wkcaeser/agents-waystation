@@ -57,6 +57,71 @@ func eventHasNativeIdentity(eventType string) bool {
 	}
 }
 
+// sourceOrdinalBase returns the native item prefix before the event rank
+// (`<ordinal>:<rank>`). Split parts of one native item share this prefix.
+func sourceOrdinalBase(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	base := strings.TrimSpace(raw[:colon])
+	if base == "" {
+		return "", false
+	}
+	return base, true
+}
+
+// splitPartIdentity groups split message parts that belong to one native item.
+// A pre-fix unsplit assistant/message occupies rank 030; its replacement
+// :part0 keeps rank 030 and :part1 uses 031, so the prefix is the stable family
+// key even when the connector's event ids/message ids changed.
+func splitPartIdentity(event *waystationv2.ConversationEvent) (eventType, base string, ok bool) {
+	if event == nil {
+		return "", "", false
+	}
+	eventType = event.GetType()
+	switch eventType {
+	case eventAssistantMessage, eventUserMessage:
+	default:
+		return "", "", false
+	}
+	base, ok = sourceOrdinalBase(event.GetSourceOrdinal())
+	if !ok {
+		return "", "", false
+	}
+	return eventType, base, true
+}
+
+// stableIdentity returns the event's durable native identity column/value for
+// replay detection. Only event types whose stable id is unique per native
+// object are included; deltas, attempts and server-authored state are not.
+func stableIdentity(event *waystationv2.ConversationEvent) (column, value string, ok bool) {
+	if event == nil {
+		return "", "", false
+	}
+	switch event.GetType() {
+	case eventTurnStart, eventTurnEnd:
+		value = strings.TrimSpace(event.GetTurnId())
+		column = "turn_id"
+	case eventStepStart, eventStepEnd:
+		value = strings.TrimSpace(event.GetStepId())
+		column = "step_id"
+	case eventUserMessage, eventAssistantMessage:
+		value = strings.TrimSpace(event.GetMessageId())
+		column = "message_id"
+	case eventToolCall, eventToolResult:
+		value = strings.TrimSpace(event.GetCallId())
+		column = "call_id"
+	default:
+		return "", "", false
+	}
+	if value == "" {
+		return "", "", false
+	}
+	return column, value, true
+}
+
 const (
 	// stateRunning is one of the documented RuntimeStatusFrame states.
 	stateRunning         = "running"
@@ -186,6 +251,11 @@ type IngestResult struct {
 	// same native positions with new ids; the retained row is authoritative,
 	// so the replay must not append a second boundary/message at that ordinal.
 	IdentityConflicts int
+	// HistoryFiltered counts events dropped by the older-turn/source-ordinal
+	// prefilter before seq assignment. This is observability only; the batch is
+	// still acknowledged because those positions are older than the retained
+	// window and are served by the history relay.
+	HistoryFiltered int
 	// RuntimeEvent is the latest runtime_state event in this batch, if any.
 	RuntimeEvent *waystationv2.ConversationEvent
 	// BackfillComplete reports that this batch proved the native start.
@@ -358,6 +428,7 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 				filtered := make([]*waystationv2.ConversationEvent, 0, len(events))
 				var currentTurn int64
 				hasCurrentTurn := false
+				filteredOut := 0
 				for _, event := range events {
 					index, known := int64(0), false
 					switch event.GetType() {
@@ -382,16 +453,19 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 						}
 					}
 					if known && hasTurnIndex && index < newestTurn {
+						filteredOut++
 						continue
 					}
 					if hasOrdinalFloor {
 						if prefix, ok := sourceOrdinalPrefix(event.GetSourceOrdinal()); ok && prefix < ordinalFloor {
+							filteredOut++
 							continue
 						}
 					}
 					filtered = append(filtered, event)
 				}
 				events = filtered
+				result.HistoryFiltered = filteredOut
 			}
 		}
 	}
@@ -454,7 +528,52 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 	// incoming native-identity event as a replay conflict when the session
 	// already has a row with the same (type, source_ordinal) under another
 	// event_id; never append a duplicate boundary or message at that position.
+	needsRepair := false
 	if len(unique) > 0 {
+		splitFamilies := map[string]struct{}{}
+		hasSplitFamily := false
+		for _, event := range unique {
+			if _, _, ok := splitPartIdentity(event); ok {
+				hasSplitFamily = true
+				break
+			}
+		}
+		if hasSplitFamily {
+			var repairRequested bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(
+				SELECT 1 FROM session_event_coverage WHERE session_id=$1 AND needs_repair
+			)`, sessionID).Scan(&repairRequested); err != nil {
+				return result, err
+			}
+			if repairRequested {
+				// A split-message replay is already pending repair. Any later
+				// part whose native item prefix matches a retained row belongs to
+				// the same conflicted message and must not be appended alone.
+				seen := map[string]struct{}{}
+				for _, event := range unique {
+					typ, base, ok := splitPartIdentity(event)
+					if !ok {
+						continue
+					}
+					key := typ + "\x00" + base
+					if _, ok := seen[key]; ok {
+						continue
+					}
+					seen[key] = struct{}{}
+					var exists bool
+					if err := tx.QueryRow(ctx, `SELECT EXISTS(
+						SELECT 1 FROM session_events
+						WHERE session_id=$1 AND type=$2 AND source_ordinal LIKE $3 ESCAPE E'\\'
+					)`, sessionID, typ, escapeLikePattern(base)+":%").Scan(&exists); err != nil {
+						return result, err
+					}
+					if exists {
+						splitFamilies[key] = struct{}{}
+					}
+				}
+			}
+		}
+
 		ordinalsByType := map[string]map[string]struct{}{}
 		types := make([]string, 0, 4)
 		for _, event := range unique {
@@ -471,87 +590,231 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 			}
 			set[ordinal] = struct{}{}
 		}
-		if len(types) > 0 {
-			existingIdentities := map[string]string{}
-			for _, typ := range types {
-				ordinals := make([]string, 0, len(ordinalsByType[typ]))
-				for ordinal := range ordinalsByType[typ] {
-					ordinals = append(ordinals, ordinal)
-				}
-				rows, err := tx.Query(ctx, `SELECT source_ordinal, event_id FROM session_events
-					WHERE session_id=$1 AND type=$2 AND source_ordinal = ANY($3)`, sessionID, typ, ordinals)
-				if err != nil {
-					return result, err
-				}
-				for rows.Next() {
-					var ordinal, id string
-					if err := rows.Scan(&ordinal, &id); err != nil {
-						rows.Close()
-						return result, err
-					}
-					existingIdentities[typ+"\x00"+ordinal] = id
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return result, err
-				}
+		existingIdentities := map[string]string{}
+		for _, typ := range types {
+			ordinals := make([]string, 0, len(ordinalsByType[typ]))
+			for ordinal := range ordinalsByType[typ] {
+				ordinals = append(ordinals, ordinal)
 			}
-			if len(existingIdentities) > 0 {
-				accepted := make(map[string]string, len(existingIdentities))
-				rejectedTurns := map[string]struct{}{}
-				rejectedSteps := map[string]struct{}{}
-				filtered := unique[:0]
-				for _, event := range unique {
-					typ := event.GetType()
-					ordinal := strings.TrimSpace(event.GetSourceOrdinal())
-					if ordinal != "" && eventHasNativeIdentity(typ) {
-						key := typ + "\x00" + ordinal
-						conflict := false
-						if existingID, ok := existingIdentities[key]; ok && existingID != event.GetEventId() {
-							conflict = true
-						} else if firstID, ok := accepted[key]; ok && firstID != event.GetEventId() {
-							conflict = true
-						}
-						if conflict {
-							result.IdentityConflicts++
-							if typ == eventTurnStart {
-								if id := strings.TrimSpace(event.GetTurnId()); id != "" {
-									rejectedTurns[id] = struct{}{}
-								}
-							}
-							if typ == eventStepStart {
-								if id := strings.TrimSpace(event.GetStepId()); id != "" {
-									rejectedSteps[id] = struct{}{}
-								}
-							}
-							continue
-						}
+			rows, err := tx.Query(ctx, `SELECT source_ordinal, event_id FROM session_events
+				WHERE session_id=$1 AND type=$2 AND source_ordinal = ANY($3)`, sessionID, typ, ordinals)
+			if err != nil {
+				return result, err
+			}
+			for rows.Next() {
+				var ordinal, id string
+				if err := rows.Scan(&ordinal, &id); err != nil {
+					rows.Close()
+					return result, err
+				}
+				existingIdentities[typ+"\x00"+ordinal] = id
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return result, err
+			}
+		}
+		if len(existingIdentities) > 0 || len(splitFamilies) > 0 {
+			accepted := make(map[string]string, len(existingIdentities))
+			rejectedTurns := map[string]struct{}{}
+			rejectedSteps := map[string]struct{}{}
+			filtered := unique[:0]
+			for _, event := range unique {
+				typ := event.GetType()
+				ordinal := strings.TrimSpace(event.GetSourceOrdinal())
+				splitType, splitBase, isSplit := splitPartIdentity(event)
+				splitKey := splitType + "\x00" + splitBase
+				conflict := false
+				if isSplit {
+					if _, ok := splitFamilies[splitKey]; ok {
+						conflict = true
+					}
+				}
+				if ordinal != "" && eventHasNativeIdentity(typ) {
+					key := typ + "\x00" + ordinal
+					if existingID, ok := existingIdentities[key]; ok && existingID != event.GetEventId() {
+						conflict = true
+					} else if firstID, ok := accepted[key]; ok && firstID != event.GetEventId() {
+						conflict = true
+					}
+					if !conflict {
 						accepted[key] = event.GetEventId()
+					}
+				}
+				if conflict {
+					result.IdentityConflicts++
+					if isSplit {
+						splitFamilies[splitKey] = struct{}{}
+					}
+					if typ == eventTurnStart {
+						if id := strings.TrimSpace(event.GetTurnId()); id != "" {
+							rejectedTurns[id] = struct{}{}
+						}
+					}
+					if typ == eventStepStart {
+						if id := strings.TrimSpace(event.GetStepId()); id != "" {
+							rejectedSteps[id] = struct{}{}
+						}
+					}
+					continue
+				}
+				filtered = append(filtered, event)
+			}
+			unique = filtered
+			// A rejected start boundary means the new-id form of that turn/step
+			// is not being introduced. A split conflict means none of the
+			// conflicting message's parts may be appended without its siblings.
+			if len(rejectedTurns) > 0 || len(rejectedSteps) > 0 || len(splitFamilies) > 0 {
+				filtered = unique[:0]
+				for _, event := range unique {
+					turnID := strings.TrimSpace(event.GetTurnId())
+					stepID := strings.TrimSpace(event.GetStepId())
+					drop := false
+					if splitType, splitBase, ok := splitPartIdentity(event); ok {
+						if _, conflict := splitFamilies[splitType+"\x00"+splitBase]; conflict {
+							drop = true
+						}
+					}
+					if !drop {
+						_, turnRejected := rejectedTurns[turnID]
+						_, stepRejected := rejectedSteps[stepID]
+						if (turnID != "" && turnRejected) || (stepID != "" && stepRejected) {
+							drop = true
+						}
+					}
+					if drop {
+						result.IdentityConflicts++
+						continue
 					}
 					filtered = append(filtered, event)
 				}
 				unique = filtered
-				// A rejected start boundary means the new-id form of that
-				// turn/step is not being introduced. Drop its dependent events
-				// (members, step/end, turn/end) in this batch too; otherwise a
-				// closing boundary with a shifted ordinal would append an
-				// orphan empty turn to the retained window.
-				if len(rejectedTurns) > 0 || len(rejectedSteps) > 0 {
-					filtered = unique[:0]
-					for _, event := range unique {
-						turnID := strings.TrimSpace(event.GetTurnId())
-						stepID := strings.TrimSpace(event.GetStepId())
-						_, turnRejected := rejectedTurns[turnID]
-						_, stepRejected := rejectedSteps[stepID]
-						if (turnID != "" && turnRejected) || (stepID != "" && stepRejected) {
-							result.IdentityConflicts++
-							continue
-						}
-						filtered = append(filtered, event)
+			}
+			if len(splitFamilies) > 0 {
+				needsRepair = true
+			}
+		}
+	}
+
+	// A replay can keep stable turn/step/message/call ids while shifting source
+	// ordinals (for example after an inserted native item). Detect the known
+	// stable identity at a different ordinal and request a window reset instead
+	// of appending a duplicate newest turn. The same-index turn/start check
+	// catches a re-numbered turn that reuses the retained newest turn index.
+	if len(unique) > 0 {
+		type stableBatch struct {
+			column    string
+			eventType string
+			byValue   map[string][]*waystationv2.ConversationEvent
+		}
+		batches := map[string]*stableBatch{}
+		order := make([]string, 0, 4)
+		for _, event := range unique {
+			column, value, ok := stableIdentity(event)
+			if !ok {
+				continue
+			}
+			key := column + "\x00" + event.GetType()
+			batch := batches[key]
+			if batch == nil {
+				batch = &stableBatch{column: column, eventType: event.GetType(), byValue: map[string][]*waystationv2.ConversationEvent{}}
+				batches[key] = batch
+				order = append(order, key)
+			}
+			batch.byValue[value] = append(batch.byValue[value], event)
+		}
+		replayTurns := map[string]struct{}{}
+		replaySteps := map[string]struct{}{}
+		replayEventIDs := map[string]struct{}{}
+		for _, key := range order {
+			batch := batches[key]
+			values := make([]string, 0, len(batch.byValue))
+			for value := range batch.byValue {
+				values = append(values, value)
+			}
+			query := fmt.Sprintf(`SELECT %s, source_ordinal, event_id FROM session_events
+				WHERE session_id=$1 AND type=$2 AND %s = ANY($3)`, batch.column, batch.column)
+			rows, err := tx.Query(ctx, query, sessionID, batch.eventType, values)
+			if err != nil {
+				return result, err
+			}
+			for rows.Next() {
+				var identity, existingOrdinal, existingID string
+				if err := rows.Scan(&identity, &existingOrdinal, &existingID); err != nil {
+					rows.Close()
+					return result, err
+				}
+				for _, incoming := range batch.byValue[identity] {
+					if existingID == incoming.GetEventId() {
+						continue
 					}
-					unique = filtered
+					// Same-ordinal conflicts were already dropped above. Anything
+					// left is a stable identity replayed at a shifted/empty ordinal.
+					replayEventIDs[incoming.GetEventId()] = struct{}{}
+					if turnID := strings.TrimSpace(incoming.GetTurnId()); turnID != "" {
+						replayTurns[turnID] = struct{}{}
+					}
+					if stepID := strings.TrimSpace(incoming.GetStepId()); stepID != "" {
+						replaySteps[stepID] = struct{}{}
+					}
 				}
 			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return result, err
+			}
+		}
+		for _, event := range unique {
+			if event.GetType() != eventTurnStart {
+				continue
+			}
+			turnID := strings.TrimSpace(event.GetTurnId())
+			if turnID == "" {
+				continue
+			}
+			index := int64(event.GetBody().GetTurnStart().GetTurnIndex())
+			var existingTurnID string
+			err := tx.QueryRow(ctx, `SELECT turn_id FROM session_turn_index
+				WHERE session_id=$1 AND turn_index=$2 AND turn_id<>$3 LIMIT 1`,
+				sessionID, index, turnID).Scan(&existingTurnID)
+			if err == nil {
+				replayEventIDs[event.GetEventId()] = struct{}{}
+				replayTurns[turnID] = struct{}{}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return result, err
+			}
+		}
+		if len(replayEventIDs) > 0 || len(replayTurns) > 0 || len(replaySteps) > 0 {
+			filtered := unique[:0]
+			for _, event := range unique {
+				drop := false
+				if _, ok := replayEventIDs[event.GetEventId()]; ok {
+					drop = true
+				}
+				if turnID := strings.TrimSpace(event.GetTurnId()); turnID != "" {
+					if _, ok := replayTurns[turnID]; ok {
+						drop = true
+					}
+				}
+				if stepID := strings.TrimSpace(event.GetStepId()); stepID != "" {
+					if _, ok := replaySteps[stepID]; ok {
+						drop = true
+					}
+				}
+				if drop {
+					result.IdentityConflicts++
+					continue
+				}
+				filtered = append(filtered, event)
+			}
+			unique = filtered
+			needsRepair = true
+		}
+	}
+	if needsRepair {
+		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+			SET needs_repair=true, updated_at=now() WHERE session_id=$1`, sessionID); err != nil {
+			return result, err
 		}
 	}
 

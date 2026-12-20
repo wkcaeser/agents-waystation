@@ -129,7 +129,10 @@ async function startScenario(options) {
     userAgent: options.userAgent || "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UP1A; wv) AppleWebKit/537.36",
     search: options.search ?? "?pick=1",
     storage: options.storage || {},
-    invoke: (command) => Promise.resolve(command === "open_external" ? null : null),
+    invoke: (command, args) => {
+      if (options.invoke) return options.invoke(command, args);
+      return Promise.resolve(null);
+    },
     fetchImpl,
   });
   const script = loadScript();
@@ -289,14 +292,89 @@ async function main() {
   {
     const env = await startScenario({ search: "", storage: { "waystation.serverUrl": SERVER } });
     await sleep(900);
+    const resumeIndex = env.invokes.findIndex((call) => call.command === "remember_resume_server" && call.args.serverUrl === SERVER);
+    const authorizeIndex = env.invokes.findIndex((call) => call.command === "authorize_navigation" && call.args.serverUrl === SERVER);
+    check("auto resume remembers the resume origin in the shell", resumeIndex >= 0, JSON.stringify(env.invokes));
     check("auto resume authorizes the target server",
-      env.invokes.some((call) => call.command === "authorize_navigation" && call.args.serverUrl === SERVER),
+      authorizeIndex >= 0,
+      JSON.stringify(env.invokes));
+    check("auto resume remembers before authorizing the target server",
+      resumeIndex >= 0 && authorizeIndex > resumeIndex,
       JSON.stringify(env.invokes));
     check("auto resume does not persist the server",
       !env.invokes.some((call) => call.command === "remember_server"),
       JSON.stringify(env.invokes.map((call) => call.command)));
     check("auto resume navigates through the login route",
       env.location.navigations.some((value) => value.startsWith(SERVER + "/login")),
+      JSON.stringify(env.location.navigations));
+  }
+
+  // --- a query-supplied server cannot trigger auto-continue or trust changes ---
+  {
+    const env = await startScenario({
+      search: "?server=" + encodeURIComponent("https://evil.example"),
+      storage: {},
+    });
+    await sleep(900);
+    check("query server never triggers auto resume",
+      env.location.navigations.length === 0,
+      JSON.stringify(env.location.navigations));
+    check("query server never grants shell navigation trust",
+      !env.invokes.some((call) => call.command === "authorize_navigation" || call.command === "remember_resume_server"),
+      JSON.stringify(env.invokes));
+    check("query server is not stored",
+      env.store.getItem("waystation.serverUrl") === null,
+      String(env.store.getItem("waystation.serverUrl")));
+  }
+
+  // --- rejected shell navigation trust aborts auto resume and stays on Connect ---
+  {
+    const env = await startScenario({
+      search: "",
+      storage: { "waystation.serverUrl": SERVER },
+      invoke: (command) => {
+        if (command === "authorize_navigation") return Promise.reject(new Error("denied"));
+        return Promise.resolve(null);
+      },
+    });
+    await sleep(1000);
+    check("rejected navigation trust prevents auto resume navigation",
+      env.location.navigations.length === 0,
+      JSON.stringify(env.location.navigations));
+    check("rejected navigation trust shows a message",
+      env.elements.get("message").textContent.includes("导航授权"),
+      env.elements.get("message").textContent);
+  }
+
+  // --- explicit save records a resume origin, and registration persists the server ---
+  {
+    const saved = "https://saved.example";
+    const env = await startScenario({ search: "?pick=1", storage: {} });
+    env.elements.get("server").value = saved;
+    env.elements.get("saveServer").dispatch("click");
+    await sleep(30);
+    check("explicit save stores the server address",
+      env.store.getItem("waystation.serverUrl") === saved,
+      String(env.store.getItem("waystation.serverUrl")));
+    check("explicit save grants a shell resume origin without configuring Connector",
+      env.invokes.some((call) => call.command === "remember_resume_server" && call.args.serverUrl === saved) &&
+        !env.invokes.some((call) => call.command === "remember_server"),
+      JSON.stringify(env.invokes));
+  }
+  {
+    const env = await startScenario({ search: "?pick=1", storage: {} });
+    env.elements.get("register").dispatch("click", { preventDefault() {} });
+    await sleep(60);
+    check("registration persists the server in local storage",
+      env.store.getItem("waystation.serverUrl") === SERVER,
+      String(env.store.getItem("waystation.serverUrl")));
+    const remember = env.invokes.findIndex((call) => call.command === "remember_server" && call.args.serverUrl === SERVER);
+    const authorize = env.invokes.findIndex((call) => call.command === "authorize_navigation" && call.args.serverUrl === SERVER);
+    check("registration remembers the server before authorizing navigation",
+      remember >= 0 && authorize > remember,
+      JSON.stringify(env.invokes));
+    check("registration navigates to the register page",
+      env.location.navigations.includes(SERVER + "/register"),
       JSON.stringify(env.location.navigations));
   }
 

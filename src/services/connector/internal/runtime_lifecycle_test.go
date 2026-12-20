@@ -98,7 +98,7 @@ func TestRuntimeCloseStopsBridgeSettleTimer(t *testing.T) {
 	runtime.mu.Lock()
 	runtime.running[sessionID] = run
 	runtime.mu.Unlock()
-	if !runtime.retainBridgePendingRun(sessionID, run, 0, "platform-1", "native-1") {
+	if !runtime.retainBridgePendingRun(sessionID, run, 0, "", "platform-1", "native-1") {
 		t.Fatal("retainBridgePendingRun failed")
 	}
 	runtime.Close()

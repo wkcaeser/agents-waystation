@@ -117,3 +117,22 @@ func (s *Store) ListAuditEvents(ctx context.Context, userID, action string, limi
 	}
 	return out, nextCursor, nil
 }
+
+// DeleteAuditEventsBefore removes at most limit audit rows older than cutoff.
+// Callers loop until the batch is smaller than limit. The table is append-only
+// for request paths; this is the only retention deletion.
+func (s *Store) DeleteAuditEventsBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, errors.New("audit store unavailable")
+	}
+	if limit <= 0 || limit > 10000 {
+		limit = 1000
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM audit_events WHERE id IN (
+		SELECT id FROM audit_events WHERE created_at < $1 ORDER BY created_at ASC LIMIT $2
+	)`, cutoff, limit)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}

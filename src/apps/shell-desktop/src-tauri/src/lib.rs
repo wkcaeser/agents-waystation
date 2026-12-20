@@ -11,9 +11,10 @@ use tauri_plugin_shell::ShellExt;
 
 mod trust;
 use trust::{
-    decide_connector_start, is_login_path, navigation_allowed, normalize_server_origin,
-    pairing_matches_server, trusted_content_origin, ConnectorBlockReason, ConnectorStartDecision,
-    ConnectorStartMode,
+    decide_connector_start, is_local_connect_page, is_login_path, navigation_allowed,
+    normalize_server_origin, pairing_matches_server, parse_connector_state, server_origin_allowed,
+    trusted_content_origin, trusted_logout_origin, ConnectorBlockReason, ConnectorStartDecision,
+    ConnectorStartMode, ConnectorTokenState,
 };
 
 #[cfg(desktop)]
@@ -102,6 +103,12 @@ struct Settings {
     /// launch re-open that server directly (the server cookie decides whether
     /// this is an automatic login or its login page).
     server_url: String,
+    /// Last server the shell is willing to resume automatically after an
+    /// explicit hand-off (for example after sign-out, when `server_url` is
+    /// cleared but the Connect screen still resumes the remembered server).
+    /// This is a resume grant only: it never starts the Connector and never
+    /// becomes the configured server by itself.
+    last_server_url: String,
 }
 
 impl Default for Settings {
@@ -110,6 +117,7 @@ impl Default for Settings {
             auto_start: false,
             silent_start: false,
             server_url: String::new(),
+            last_server_url: String::new(),
         }
     }
 }
@@ -235,10 +243,56 @@ fn load_settings(app: &AppHandle) -> Settings {
     let Ok(path) = settings_path(app) else {
         return Settings::default();
     };
-    std::fs::read_to_string(path)
+    let mut settings: Settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let rejected = !settings.server_url.trim().is_empty()
+        && normalize_server_origin(&settings.server_url).is_none();
+    if sanitize_settings(&mut settings) {
+        if rejected {
+            eprintln!(
+                "[settings] ignoring a remembered server that is not allowed by the HTTPS/loopback policy"
+            );
+        }
+        let _ = save_settings(app, &settings);
+    }
+    settings
+}
+
+/// Applies the shell's server-URL policy to persisted settings. A legacy
+/// `http://` LAN server (or any malformed origin) is dropped so the next launch
+/// falls back to the Connect screen instead of loading cleartext content;
+/// `last_server_url` is kept aligned with the configured server while one is
+/// set. Returns true when the caller should persist the sanitized settings.
+fn sanitize_settings(settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let configured = normalize_server_origin(&settings.server_url);
+    if configured.is_none() && !settings.server_url.trim().is_empty() {
+        settings.server_url.clear();
+        changed = true;
+    }
+    if let Some(origin) = configured {
+        if settings.last_server_url != origin {
+            settings.last_server_url = origin;
+            changed = true;
+        }
+    } else if settings.last_server_url.trim().is_empty()
+        || normalize_server_origin(&settings.last_server_url).is_none()
+    {
+        if !settings.last_server_url.trim().is_empty() {
+            settings.last_server_url.clear();
+            changed = true;
+        }
+    } else if let Some(origin) = normalize_server_origin(&settings.last_server_url) {
+        // Store the canonical origin; a path in a legacy resume entry is not
+        // needed for the navigation hand-off.
+        if settings.last_server_url != origin {
+            settings.last_server_url = origin;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn write_private_file(path: &std::path::Path, raw: &str) -> Result<(), String> {
@@ -465,9 +519,12 @@ fn create_content(app: &AppHandle, server_url: &str) -> Result<(), String> {
 }
 
 fn connect_page_url() -> Result<tauri::Url, String> {
-    #[cfg(any(windows, target_os = "android", target_os = "ios"))]
+    // WebView2 (Windows) and the Android WebView serve bundled assets from
+    // http://tauri.localhost; WebKitGTK and WKWebView (macOS/iOS) use
+    // tauri://localhost.
+    #[cfg(any(windows, target_os = "android"))]
     const ORIGIN: &str = "http://tauri.localhost";
-    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "android")))]
     const ORIGIN: &str = "tauri://localhost";
     let raw = format!("{ORIGIN}/connect.html");
     raw.parse::<tauri::Url>()
@@ -620,13 +677,16 @@ async fn start_connector(
     if configured_server_origin(&app).as_deref() != Some(server.as_str()) {
         return Err("server is not the configured server".to_string());
     }
-    if pair_code.trim().is_empty()
-        && !pairing_matches_server(load_paired_server(&app).as_deref(), &server)
-    {
-        return Err("connector pairing belongs to another server; re-pair required".to_string());
-    }
-    if !pair_code.trim().is_empty() {
-        save_paired_server(&app, &server)?;
+    if pair_code.trim().is_empty() {
+        let token = connector_token_state();
+        if !token.token_present
+            || !pairing_matches_server(token.server.as_deref(), &server)
+            || !pairing_matches_server(load_paired_server(&app).as_deref(), &server)
+        {
+            return Err(
+                "connector pairing belongs to another server; re-pair required".to_string(),
+            );
+        }
     }
     start_connector_impl(app, state.0.clone(), server, pair_code).await
 }
@@ -746,24 +806,18 @@ fn connector_state_path() -> Option<std::path::PathBuf> {
     )
 }
 
-/// True when the Connector sidecar's state file holds a non-empty token. The
-/// token alone says nothing about which server it belongs to; trust decisions
-/// also compare the shell-owned pairing record below.
-fn connector_token_present() -> bool {
+/// Reads the Connector's token provenance (`token` + `serverUrl`) from its
+/// state file. Provenance is part of the trust decision: a token is reused only
+/// for the server recorded next to it, never for the shell's current server
+/// just because both a token and a pairing record exist.
+fn connector_token_state() -> ConnectorTokenState {
     let Some(path) = connector_state_path() else {
-        return false;
+        return ConnectorTokenState::default();
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    value
-        .get("token")
-        .and_then(|token| token.as_str())
-        .map(|token| !token.trim().is_empty())
-        .unwrap_or(false)
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_connector_state(&raw),
+        Err(_) => ConnectorTokenState::default(),
+    }
 }
 
 fn pairing_record_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -794,6 +848,28 @@ fn save_paired_server(app: &AppHandle, server: &str) -> Result<(), String> {
     write_private_file(&path, &raw).map_err(|error| format!("write connector pairing: {error}"))
 }
 
+/// Mirrors a proven Connector token into the shell-owned pairing record. The
+/// record is never written ahead of a token: only a token whose own
+/// `serverUrl` matches the configured server can establish (or repair) the
+/// record, so a failed pairing attempt cannot make an old token look valid for
+/// a new server.
+fn sync_pairing_record(app: &AppHandle) {
+    let Some(configured) = configured_server_origin(app) else {
+        return;
+    };
+    let token = connector_token_state();
+    if !token.token_present {
+        return;
+    }
+    if !pairing_matches_server(token.server.as_deref(), &configured) {
+        return;
+    }
+    let stored = load_paired_server(app).and_then(|server| normalize_server_origin(&server));
+    if stored.as_deref() != Some(configured.as_str()) {
+        let _ = save_paired_server(app, &configured);
+    }
+}
+
 fn clear_navigation_trust(app: &AppHandle) {
     if let Ok(mut trusted) = app.state::<NavigationTrustState>().0.lock() {
         *trusted = None;
@@ -820,18 +896,28 @@ struct ConnectorPairing {
 }
 
 fn connector_pairing_info(app: &AppHandle) -> ConnectorPairing {
+    sync_pairing_record(app);
     let configured = configured_server_origin(app);
     let stored_pairing = load_paired_server(app);
     let paired_server = stored_pairing.as_deref().and_then(normalize_server_origin);
-    let has_token = connector_token_present();
+    let token = connector_token_state();
+    let has_token = token.token_present;
+    let token_matches = configured
+        .as_deref()
+        .is_some_and(|configured| pairing_matches_server(token.server.as_deref(), configured));
     let pairing_matches = configured
         .as_deref()
         .is_some_and(|configured| pairing_matches_server(paired_server.as_deref(), configured));
-    let paired = has_token && pairing_matches;
-    // A token with no shell record (older install) or a record/token tied to a
-    // different server both require the explicit reconnect action.
-    let needs_repair =
-        configured.is_some() && !pairing_matches && (has_token || stored_pairing.is_some());
+    let paired = has_token && token_matches && pairing_matches;
+    // A token whose provenance is another/unknown server, a record for another
+    // server, or a token with no matching record all require the explicit
+    // reconnect action.
+    let needs_repair = configured.is_some()
+        && if has_token {
+            !paired
+        } else {
+            stored_pairing.is_some() && !pairing_matches
+        };
     ConnectorPairing {
         configured_server: configured,
         paired_server,
@@ -986,11 +1072,14 @@ async fn ensure_connector_running(
         return Err(fail_connector(&shared, "not logged in".to_string()));
     }
     let configured = configured_server_origin(app).unwrap_or_default();
+    sync_pairing_record(app);
+    let token = connector_token_state();
     let paired_server = load_paired_server(app);
     let decision = decide_connector_start(
         &configured,
         &url,
-        connector_token_present(),
+        token.token_present,
+        token.server.as_deref(),
         paired_server.as_deref(),
         explicit,
     );
@@ -1015,12 +1104,9 @@ async fn ensure_connector_running(
                     Ok(code) => code,
                     Err(error) => return Err(fail_connector(&shared, error)),
                 };
-                // Remember which server this pairing belongs to before the
-                // sidecar persists its token. A failed pair leaves no token;
-                // the monitor may retry automatically for this same server.
-                if let Err(error) = save_paired_server(app, server) {
-                    return Err(fail_connector(&shared, error));
-                }
+                // The pairing record is deliberately NOT written here. It is
+                // synced from state.json only after the sidecar has persisted
+                // a token whose own serverUrl names this server.
             }
             start_connector_impl(app.clone(), shared, server.to_string(), pair_code).await
         }
@@ -1175,6 +1261,10 @@ fn update_settings(
     } else if normalize_server_origin(&next.server_url).is_none() {
         return Err("invalid server url".to_string());
     }
+    // `last_server_url` is derived from the configured server while one is
+    // set; the settings page never supplies it.
+    next.last_server_url = normalize_server_origin(&next.server_url)
+        .unwrap_or_else(|| existing.last_server_url.clone());
     let server_changed =
         normalize_server_origin(&existing.server_url) != normalize_server_origin(&next.server_url);
     apply_settings(&next)?;
@@ -1338,8 +1428,16 @@ async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
 fn remember_server(
     app: AppHandle,
     state: State<'_, SettingsState>,
+    webview: tauri::Webview,
     server_url: String,
 ) -> Result<(), String> {
+    if !webview
+        .url()
+        .ok()
+        .is_some_and(|url| is_local_connect_page(&url))
+    {
+        return Err("the server can only be remembered by the local Connect page".to_string());
+    }
     let input = server_url.trim();
     if input.is_empty() {
         return Err("invalid server url".to_string());
@@ -1352,6 +1450,7 @@ fn remember_server(
         .clone();
     let previous = normalize_server_origin(&settings.server_url);
     settings.server_url = input.to_string();
+    settings.last_server_url = origin.clone();
     save_settings(&app, &settings)?;
     *state.0.lock().map_err(|_| "settings state poisoned")? = settings;
     clear_navigation_trust(&app);
@@ -1362,13 +1461,89 @@ fn remember_server(
     Ok(())
 }
 
-/// Runtime-only navigation grant for the local Connect screen's hand-off.
-/// Never persisted; cleared whenever the configured server changes or the
-/// account is signed out.
+/// The local Connect screen remembers an address the user saved without
+/// signing in yet, so its automatic resume may reach that server on the next
+/// launch. This only updates the resume grant; it does not configure the
+/// Connector server or clear the current navigation trust.
 #[tauri::command]
-fn authorize_navigation(app: AppHandle, server_url: String) -> Result<(), String> {
+fn remember_resume_server(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    webview: tauri::Webview,
+    server_url: String,
+) -> Result<(), String> {
+    if !webview
+        .url()
+        .ok()
+        .is_some_and(|url| is_local_connect_page(&url))
+    {
+        return Err("resume origins can only be set by the local Connect page".to_string());
+    }
     let origin =
         normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
+    let mut settings = state
+        .0
+        .lock()
+        .map_err(|_| "settings state poisoned")?
+        .clone();
+    if normalize_server_origin(&settings.last_server_url).as_deref() == Some(origin.as_str()) {
+        return Ok(());
+    }
+    settings.last_server_url = origin;
+    save_settings(&app, &settings)?;
+    *state.0.lock().map_err(|_| "settings state poisoned")? = settings;
+    Ok(())
+}
+
+/// Runtime-only navigation grant for the local Connect screen's hand-off.
+/// Only the local page can call it, and only for a server the shell already
+/// knows about (configured server, remembered resume origin, pairing record,
+/// or the workspace it came from before "Change server"). A server supplied in
+/// a query string is therefore never authorized.
+#[tauri::command]
+fn authorize_navigation(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    webview: tauri::Webview,
+    server_url: String,
+) -> Result<(), String> {
+    if !webview
+        .url()
+        .ok()
+        .is_some_and(|url| is_local_connect_page(&url))
+    {
+        return Err("navigation can only be authorized by the local Connect page".to_string());
+    }
+    let origin =
+        normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
+    let configured = configured_server_origin(&app).unwrap_or_default();
+    let resume = state
+        .0
+        .lock()
+        .map(|settings| settings.last_server_url.clone())
+        .unwrap_or_default();
+    let paired = load_paired_server(&app)
+        .and_then(|server| normalize_server_origin(&server))
+        .unwrap_or_default();
+    let previous = app
+        .state::<PreviousServerState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_default();
+    let known = [
+        configured.as_str(),
+        resume.as_str(),
+        paired.as_str(),
+        previous.as_str(),
+    ];
+    if !server_origin_allowed(&origin, &known) {
+        return Err(
+            "server has not been remembered by the shell; save it on the Connect screen first"
+                .to_string(),
+        );
+    }
     let navigation_trust = app.state::<NavigationTrustState>();
     let mut trusted = navigation_trust
         .0
@@ -1384,11 +1559,13 @@ fn authorize_navigation(app: AppHandle, server_url: String) -> Result<(), String
 /// (cookies + localStorage) is dropped so the next launch starts clean.
 #[tauri::command]
 async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Result<(), String> {
-    let server_url = state
+    let configured = configured_server_origin(&app).unwrap_or_default();
+    let authorized = app
+        .state::<NavigationTrustState>()
         .0
         .lock()
-        .map(|settings| settings.server_url.clone())
-        .unwrap_or_default();
+        .ok()
+        .and_then(|trusted| trusted.clone());
 
     let target: Option<tauri::Webview> = {
         #[cfg(desktop)]
@@ -1400,22 +1577,23 @@ async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Resu
             None
         }
     };
+    let mut logout_origin: Option<String> = None;
     if let Some(webview) = target {
-        let on_server = match (webview.url(), server_url.parse::<tauri::Url>()) {
-            (Ok(current), Ok(server)) => {
-                current.scheme() == server.scheme()
-                    && current.host_str() == server.host_str()
-                    && current.port_or_known_default() == server.port_or_known_default()
-            }
-            _ => false,
-        };
-        if on_server {
+        // The webview may legitimately sit on a previous server that the
+        // Connect screen authorized for a hand-back while settings already
+        // named a new server. Revoke the session on whichever configured or
+        // authorized origin is actually loaded; never POST anywhere else.
+        let origin = webview
+            .url()
+            .ok()
+            .and_then(|url| trusted_logout_origin(&configured, authorized.as_deref(), &url));
+        if let Some(origin) = origin {
             let action = format!(
-                "(function(){{var f=document.createElement('form');f.method='POST';f.action='{}/portal/logout';document.body.appendChild(f);f.submit();}})()",
-                server_url.trim_end_matches('/')
+                "(function(){{var f=document.createElement('form');f.method='POST';f.action='{origin}/portal/logout';document.body.appendChild(f);f.submit();}})()"
             );
             let _ = webview.eval(&action);
             std::thread::sleep(std::time::Duration::from_millis(900));
+            logout_origin = Some(origin);
         }
         let _ = webview.clear_all_browsing_data();
         let _ = webview.navigate(connect_page_url()?);
@@ -1430,7 +1608,15 @@ async fn logout_account(app: AppHandle, state: State<'_, SettingsState>) -> Resu
         .lock()
         .map_err(|_| "settings state poisoned")?
         .clone();
+    // Keep a resume grant for the server the user just signed out of; the
+    // Connect screen may still auto-resume its remembered address (the server
+    // itself decides whether the session is valid).
+    let resume = logout_origin
+        .or_else(|| normalize_server_origin(&settings.server_url))
+        .or_else(|| normalize_server_origin(&settings.last_server_url))
+        .unwrap_or_default();
     settings.server_url.clear();
+    settings.last_server_url = resume;
     save_settings(&app, &settings)?;
     *state.0.lock().map_err(|_| "settings state poisoned")? = settings;
     clear_navigation_trust(&app);
@@ -1457,25 +1643,57 @@ fn persist_current_server(app: &AppHandle) {
             None => return,
         },
     };
-    let Some(origin) = trust::origin_of(&url) else {
+    // Apply the same policy as the Connect screen: local app pages and
+    // non-loopback cleartext HTTP servers are never persisted as the server.
+    let Some(origin) = trust::origin_of(&url).and_then(|origin| normalize_server_origin(&origin))
+    else {
         return;
     };
-    if origin.contains("tauri.localhost") {
-        return;
-    }
     let state = app.state::<SettingsState>();
     let loaded = state.0.lock().map(|settings| settings.clone());
     let Ok(mut settings) = loaded else {
         return;
     };
-    if settings.server_url == origin {
+    if settings.server_url == origin && settings.last_server_url == origin {
         return;
     }
+    settings.last_server_url = origin.clone();
     settings.server_url = origin;
     let _ = save_settings(app, &settings);
     if let Ok(mut current) = state.0.lock() {
         *current = settings;
     };
+}
+
+/// Shared navigation policy for every webview. The desktop content webview is
+/// guarded at creation; the Android (and iOS) config-created main webview
+/// cannot attach a `WebviewBuilder` handler, so this plugin hook enforces the
+/// same origin/local-page rules there as well. It also runs on desktop as a
+/// second layer for all windows.
+fn navigation_guard_allows(app: &AppHandle, url: &tauri::Url) -> bool {
+    let configured = app
+        .try_state::<SettingsState>()
+        .and_then(|state| {
+            state
+                .0
+                .lock()
+                .ok()
+                .map(|settings| settings.server_url.clone())
+        })
+        .unwrap_or_default();
+    let authorized = app
+        .try_state::<NavigationTrustState>()
+        .and_then(|state| state.0.lock().ok().and_then(|trusted| trusted.clone()));
+    navigation_allowed(&configured, authorized.as_deref(), url)
+}
+
+fn navigation_guard_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("waystation-navigation-guard")
+        .on_navigation(|webview, url| {
+            let app = webview.app_handle();
+            navigation_guard_allows(app, url)
+        })
+        .build()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1484,7 +1702,8 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_google_auth::init());
+        .plugin(tauri_plugin_google_auth::init())
+        .plugin(navigation_guard_plugin());
     // Closing the window parks the app in the tray, so a second launch must
     // surface the running instance instead of starting a duplicate.
     #[cfg(desktop)]
@@ -1514,6 +1733,7 @@ pub fn run() {
             close_settings,
             open_connect,
             remember_server,
+            remember_resume_server,
             authorize_navigation,
             logout_account,
             window_minimize,
@@ -1578,4 +1798,61 @@ pub fn run() {
                 persist_current_server(app_handle);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(server_url: &str, last_server_url: &str) -> Settings {
+        Settings {
+            server_url: server_url.to_string(),
+            last_server_url: last_server_url.to_string(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn legacy_lan_http_server_is_dropped_on_load() {
+        let mut loaded = settings("http://192.168.1.20:8080", "");
+        assert!(sanitize_settings(&mut loaded));
+        assert_eq!(loaded.server_url, "");
+        assert_eq!(loaded.last_server_url, "");
+
+        let mut split = settings("http://192.168.1.20:8080", "https://old.example");
+        assert!(sanitize_settings(&mut split));
+        assert_eq!(split.server_url, "");
+        assert_eq!(split.last_server_url, "https://old.example");
+    }
+
+    #[test]
+    fn loopback_http_and_https_servers_survive_sanitizing() {
+        let mut loopback = settings("http://127.0.0.1:8080", "");
+        assert!(sanitize_settings(&mut loopback));
+        assert_eq!(loopback.server_url, "http://127.0.0.1:8080");
+        assert_eq!(loopback.last_server_url, "http://127.0.0.1:8080");
+
+        let mut https = settings("https://aw.example/base", "");
+        assert!(sanitize_settings(&mut https));
+        assert_eq!(https.server_url, "https://aw.example/base");
+        assert_eq!(https.last_server_url, "https://aw.example");
+    }
+
+    #[test]
+    fn sanitize_keeps_a_valid_resume_origin_after_sign_out() {
+        let mut signed_out = settings("", "https://saved.example/path");
+        assert!(sanitize_settings(&mut signed_out));
+        assert_eq!(signed_out.server_url, "");
+        assert_eq!(signed_out.last_server_url, "https://saved.example");
+
+        let mut clean = settings("https://aw.example", "https://aw.example");
+        assert!(!sanitize_settings(&mut clean));
+    }
+
+    #[test]
+    fn sanitize_clears_invalid_resume_origins() {
+        let mut loaded = settings("", "http://192.168.1.20:8080");
+        assert!(sanitize_settings(&mut loaded));
+        assert_eq!(loaded.last_server_url, "");
+    }
 }

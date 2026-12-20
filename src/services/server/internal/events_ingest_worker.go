@@ -165,6 +165,9 @@ func (s *Server) ingestCombined(ctx context.Context, sessionID string, jobs []in
 	unlock := s.store.LockSessionWrite(sessionID)
 	result, err := s.store.IngestSessionEvents(ctx, conn.hostID, sessionID, events, lastOrdinal, atNativeStart)
 	if err == nil {
+		if s.metrics != nil && result.HistoryFiltered > 0 {
+			s.metrics.HistoryEventsFiltered.Add(float64(result.HistoryFiltered))
+		}
 		if len(result.Written) > 0 {
 			if s.metrics != nil {
 				s.metrics.ConversationEventsIngested.Add(float64(len(result.Written)))

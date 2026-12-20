@@ -28,9 +28,14 @@ type clientConnV2 struct {
 	// attribution; both may be empty in tests or synthetic connections.
 	remoteIP  string
 	userAgent string
-	send      chan []byte
-	done      chan struct{}
-	closeOne  sync.Once
+	// authMu guards the connection-level auth revalidation state. The read loop,
+	// the periodic revalidation ticker and command handling can all touch it.
+	authMu         sync.Mutex
+	tokenExpiresAt time.Time
+	lastAuthCheck  time.Time
+	send           chan []byte
+	done           chan struct{}
+	closeOne       sync.Once
 	// rateLimitStrikes is only touched by the read loop.
 	rateLimitStrikes int
 
@@ -141,7 +146,10 @@ func (c *clientConnV2) close(code websocket.StatusCode, reason string) {
 	c.closeOne.Do(func() {
 		close(c.done)
 		if c.ws != nil {
-			_ = c.ws.Close(code, reason)
+			// coder/websocket Close performs a close handshake and can block for
+			// seconds on a peer that stopped reading. Callers may hold sub.mu or
+			// the per-session write lock, so never block them on network I/O.
+			go func(ws *websocket.Conn) { _ = ws.Close(code, reason) }(c.ws)
 		}
 	})
 }
@@ -233,7 +241,7 @@ func (c *connectorConnV2) close(code websocket.StatusCode, reason string) {
 	c.closeOne.Do(func() {
 		close(c.done)
 		if c.ws != nil {
-			_ = c.ws.Close(code, reason)
+			go func(ws *websocket.Conn) { _ = ws.Close(code, reason) }(c.ws)
 		}
 	})
 }

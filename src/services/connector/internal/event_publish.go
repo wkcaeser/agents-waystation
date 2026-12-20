@@ -34,7 +34,10 @@ var sessionEventConverters = map[string]sessionEventConverter{
 type converterContext struct {
 	Running     bool
 	Interrupted bool
-	FallbackTS  int64
+	// SuppressRunningAssistant defers a growing trailing assistant message while
+	// a live run is in progress (see SynthOptions.SuppressRunningAssistant).
+	SuppressRunningAssistant bool
+	FallbackTS               int64
 }
 
 // sessionEventConverter translates one parsed native session into canonical
@@ -64,6 +67,7 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 	}
 	r.mu.Lock()
 	running := r.running[session.SessionID] != nil
+	transportRunning := running
 	interrupted := r.interrupted[session.SessionID]
 	targetUsers, pinnedInterrupt := r.interruptTarget[session.SessionID]
 	r.mu.Unlock()
@@ -123,7 +127,12 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 	if waiting && !interrupted {
 		running = true
 	}
-	drafts, err := converter(session, converterContext{Running: running, Interrupted: interrupted, FallbackTS: session.UpdatedAtMS})
+	suppressRunningAssistant := strings.EqualFold(dialect, "acp") && transportRunning
+	drafts, err := converter(session, converterContext{
+		Running: running, Interrupted: interrupted,
+		SuppressRunningAssistant: suppressRunningAssistant,
+		FallbackTS:               session.UpdatedAtMS,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +147,7 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 	// with the settlement closes it normally.
 	if !running && !interrupted && draftsClosedWithoutSettlement(drafts) && sessionRecentlyActive(session, 30*time.Second) {
 		r.logger.Debug("holding first turn open until the assistant settlement arrives", "session", session.SessionID)
-		drafts, err = converter(session, converterContext{Running: true, Interrupted: false, FallbackTS: session.UpdatedAtMS})
+		drafts, err = converter(session, converterContext{Running: true, Interrupted: false, SuppressRunningAssistant: suppressRunningAssistant, FallbackTS: session.UpdatedAtMS})
 		if err != nil {
 			return nil, err
 		}
@@ -150,7 +159,7 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 	// let the next (fresh) publish settle it.
 	if !running && !interrupted && holdRecent && draftsContainTurnEnd(drafts) && sessionRecentlyActive(session, 3*time.Second) {
 		r.logger.Debug("holding recently active turn open for a fresh settle publish", "session", session.SessionID)
-		drafts, err = converter(session, converterContext{Running: true, Interrupted: false, FallbackTS: session.UpdatedAtMS})
+		drafts, err = converter(session, converterContext{Running: true, Interrupted: false, SuppressRunningAssistant: suppressRunningAssistant, FallbackTS: session.UpdatedAtMS})
 		if err != nil {
 			return nil, err
 		}
@@ -451,6 +460,7 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		}
 	}
 	published := make([]PublishedEvent, 0, len(resolved))
+	finalBatch := opts.Final || opts.Materialization
 	for index, chunk := range chunks {
 		batchID := uuid.Must(uuid.NewV7()).String()
 		frame := &waystationv2.ConnectorFrame{
@@ -458,7 +468,7 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 			Body: &waystationv2.ConnectorFrame_Events{Events: &waystationv2.EventBatch{
 				SessionId:           sessionID,
 				Events:              chunk,
-				Final:               index == len(chunks)-1 && opts.Final,
+				Final:               index == len(chunks)-1 && finalBatch,
 				LatestSourceOrdinal: chunk[len(chunk)-1].GetSourceOrdinal(),
 				AtNativeStart:       index == 0 && claimNativeStart && atNativeStart,
 				Materialization:     opts.Materialization,
@@ -830,13 +840,19 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 	}); err != nil {
 		return err
 	}
+	// EnqueueOutbox may trim old rows under the outbox limits. Drop retry
+	// entries whose durable row disappeared so a dead retry cannot keep
+	// blocking the session.
+	r.pruneStaleOutboxRetries()
 	r.mu.Lock()
 	// While a batch of this session is waiting for a retry backoff, a newer
 	// live frame must not overtake it. Keep the durable row and let flushOutbox
 	// deliver it in order after the retry is accepted.
-	blocked := sessionID != "" && r.outboxSessionBlockedLocked(sessionID)
+	blocked := sessionID != "" && (r.outboxSessionBlockedLocked(sessionID) || r.outboxBacklog[sessionID])
 	if !blocked {
 		r.outboxPending[frame.GetBatchId()] = struct{}{}
+	} else if sessionID != "" {
+		r.outboxBacklog[sessionID] = true
 	}
 	r.mu.Unlock()
 	if peer != nil && !blocked {
@@ -898,6 +914,34 @@ func (r *Runtime) outboxSessionBlockedLocked(sessionID string) bool {
 		}
 	}
 	return false
+}
+
+// pruneStaleOutboxRetries removes retry bookkeeping for rows that no longer
+// exist in the durable outbox (for example after trimOutbox eviction).
+func (r *Runtime) pruneStaleOutboxRetries() {
+	if r == nil || r.index == nil {
+		return
+	}
+	r.mu.Lock()
+	if len(r.outboxRetries) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(r.outboxRetries))
+	for id := range r.outboxRetries {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		_, exists, err := r.index.OutboxSession(id)
+		if err != nil || exists {
+			continue
+		}
+		r.mu.Lock()
+		delete(r.outboxRetries, id)
+		delete(r.outboxPending, id)
+		r.mu.Unlock()
+	}
 }
 
 // acknowledgeOutbox applies one server ack to the durable v2 outbox. WTP v2
@@ -967,6 +1011,9 @@ func (r *Runtime) scheduleOutboxRetry(batchID string, ack *waystationv2.Connecto
 	if entry.SessionID == "" {
 		entry.SessionID = sessionID
 	}
+	if entry.SessionID != "" {
+		r.outboxBacklog[entry.SessionID] = true
+	}
 	entry.Attempts++
 	entry.NextAt = time.Now().Add(outboxRetryDelay(entry.Attempts))
 	r.outboxRetries[batchID] = entry
@@ -982,6 +1029,7 @@ func (r *Runtime) scheduleOutboxRetry(batchID string, ack *waystationv2.Connecto
 // through the same path; batch_id remains the server-side idempotency key and
 // enqueueWait preserves the per-session order.
 func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
+	r.pruneStaleOutboxRetries()
 	records, err := r.index.PendingOutbox(1000)
 	if err != nil {
 		r.logger.Error("load connector v2 outbox", "error", err)
@@ -991,23 +1039,35 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 	// later batch delivered first. This map is recomputed for every pass in
 	// outbox sequence order.
 	blockedSessions := map[string]bool{}
+	skippedSessions := map[string]bool{}
+	loadedBySession := map[string]int{}
 	now := time.Now()
 	for _, record := range records {
 		sessionID := record.SessionID
+		if sessionID != "" {
+			loadedBySession[sessionID]++
+		}
 		if sessionID != "" && blockedSessions[sessionID] {
+			skippedSessions[sessionID] = true
 			continue
 		}
 		r.mu.Lock()
 		_, queued := r.outboxPending[record.ID]
 		retry, hasRetry := r.outboxRetries[record.ID]
 		r.mu.Unlock()
+		if hasRetry && sessionID != "" {
+			// A retried head is not resolved yet (whether waiting for its
+			// backoff, already sent, or just rescheduled); no later batch of
+			// this session may overtake it.
+			blockedSessions[sessionID] = true
+		}
 		if hasRetry && now.Before(retry.NextAt) {
-			if sessionID != "" {
-				blockedSessions[sessionID] = true
-			}
 			continue
 		}
 		if queued {
+			if sessionID != "" {
+				blockedSessions[sessionID] = true
+			}
 			continue
 		}
 		var frame waystationv2.ConnectorFrame
@@ -1036,11 +1096,28 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 		r.mu.Lock()
 		r.outboxPending[record.ID] = struct{}{}
 		r.mu.Unlock()
-		if hasRetry && sessionID != "" {
-			// Keep later batches of this session behind the retried head until
-			// its ack arrives (accepted or rescheduled).
-			blockedSessions[sessionID] = true
+	}
+	// A session's backlog barrier is only released when the pass saw every
+	// durable row of that session and nothing was skipped behind a blocked
+	// head. Until then a new live frame must stay durable behind older rows.
+	r.mu.Lock()
+	var backlogSessions []string
+	for sessionID := range r.outboxBacklog {
+		if !skippedSessions[sessionID] {
+			backlogSessions = append(backlogSessions, sessionID)
 		}
+	}
+	r.mu.Unlock()
+	for _, sessionID := range backlogSessions {
+		total, err := r.index.CountOutboxForSession(sessionID)
+		if err != nil || total > loadedBySession[sessionID] {
+			continue
+		}
+		r.mu.Lock()
+		if !skippedSessions[sessionID] {
+			delete(r.outboxBacklog, sessionID)
+		}
+		r.mu.Unlock()
 	}
 }
 
