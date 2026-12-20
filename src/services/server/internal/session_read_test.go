@@ -199,6 +199,35 @@ func TestSessionReadConcurrentMonotonic(t *testing.T) {
 	}
 }
 
+// TestSessionReadAcceptsSeqAboveInt32 guards the production wire path where
+// session seqs start at 1,000,000,000,000. GREATEST($3, 0) without an explicit
+// bigint cast inferred $3 as int4, so every read acknowledgement from a new
+// session failed to encode and returned 500.
+func TestSessionReadAcceptsSeqAboveInt32(t *testing.T) {
+	pool := testStorePool(t)
+	store := NewStore(pool)
+	fixture := setupCommandFixture(t, store)
+	server := newCommandTestServer(t, store)
+	ctx := context.Background()
+
+	if _, err := store.IngestSessionEvents(ctx, fixture.host.ID, fixture.session, []*waystationv2.ConversationEvent{
+		ev2UserMessage("ev-read-large-1", "turn-read-large", "rpc-read-large", "question", 1_700_000_000_000),
+		ev2AssistantMessage("ev-read-large-2", "turn-read-large", "msg-read-large", "answer", 1_700_000_000_001),
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.MarkSessionRead(ctx, fixture.user.ID, fixture.session, 1_000_000_000_000); err != nil {
+		t.Fatalf("MarkSessionRead with large seq failed: %v", err)
+	}
+	rec, payload := postSessionRead(t, server, fixture.user, fixture.session, `{"seq":1000000000000}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("large-seq read status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if payload["lastReadSeq"] != float64(2) || payload["unread"] != false {
+		t.Fatalf("large-seq read payload = %v, want clamped lastReadSeq=2 unread=false", payload)
+	}
+}
+
 // TestOutOfOrderAckDoesNotRegressMessageIDOrEpoch guards session_view_sync
 // ordering: a delayed ACK must not roll back a newer delivery cursor.
 func TestOutOfOrderAckDoesNotRegressMessageIDOrEpoch(t *testing.T) {

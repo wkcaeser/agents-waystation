@@ -60,6 +60,11 @@ wire shape:
   older than newer complete turns. Tail materialization failures send a
   refreshed non-pending snapshot; multi-chunk materialization only ends priming
   on the `Final` batch.
+- **Read-cursor acknowledgements.** `MarkSessionRead` now casts the submitted
+  `seq` to `bigint` explicitly. The previous `GREATEST($3, 0)` let PostgreSQL
+  infer `int4`, so every read acknowledgement for a session using the
+  `1,000,000,000,000` sequence base failed parameter encoding and returned
+  500; the handler now accepts and clamps full-width sequences.
 - **Web client reliability and deep links.** Auth recovery now distinguishes
   real 401/auth failures from network errors and 5xx: transient failures keep
   the session and schedule the normal reconnect backoff instead of redirecting

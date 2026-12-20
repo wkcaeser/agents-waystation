@@ -32,6 +32,9 @@
   `session_event_coverage.needs_repair`（迁移 `026_session_window_repair.sql`）走既有重置/重新物化修复路径。稳定身份随 ordinal
   整体偏移的重放会通过 `turn_id`/`step_id`/`message_id`/`call_id` 检测并请求修复，而不是追加重复的 newest turn；修复检测也会发现
   早于更新完整回合的开放回合。tail 物化发送失败会补发非 pending 快照；多分块物化只在 `Final` 批次结束 priming。
+- **已读游标确认。** `MarkSessionRead` 现在显式把提交的 `seq` 转成 `bigint`。此前的 `GREATEST($3, 0)` 会让
+  PostgreSQL 把参数推断为 `int4`，导致使用 `1,000,000,000,000` 序列基数的会话每次已读确认都在参数编码时失败并返回 500；
+  现在可接受并正确钳制完整位宽的序列号。
 - **Web 客户端可靠性与深链。** 认证恢复区分真实 401/认证失败与网络错误、5xx：暂时性失败保留会话并进入正常重连退避，不再跳转登录页。
   旧式 `turnId:""` 孤立结束事件不再覆盖前一回合；失败的命令乐观回显会使视图缓存失效；空快照应用会增加事件日志 revision 并清理
   prepend 上限状态；重连 socket 会关闭/摘除旧连接并忽略旧帧；slot 看门狗只报告一次慢声明，不再永久关闭规范的 `slots.inject` 订阅；

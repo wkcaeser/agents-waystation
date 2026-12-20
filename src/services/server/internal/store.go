@@ -1372,7 +1372,7 @@ func (s *Store) MarkSessionRead(ctx context.Context, userID, sessionID string, s
 	}
 	var latestSeq, lastReadSeq int64
 	err := s.pool.QueryRow(ctx, `UPDATE agent_sessions
-		SET last_read_seq=GREATEST(last_read_seq, LEAST(latest_seq, GREATEST($3,0))),
+		SET last_read_seq=GREATEST(last_read_seq, LEAST(latest_seq, GREATEST($3::bigint,0))),
 		    last_read_at=now()
 		WHERE id=$1 AND user_id=$2
 		RETURNING latest_seq,last_read_seq`, sessionID, userID, seq).Scan(&latestSeq, &lastReadSeq)
