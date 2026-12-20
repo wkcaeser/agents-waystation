@@ -90,6 +90,7 @@ type Server struct {
 	materializationRepairEpoch   map[string]uint64
 	watchdogRepairOwed           map[string]uint64
 	watchdogRepairDirty          map[string]uint64
+	watchdogOldStreams           map[string]*watchdogOldStream
 	watchdogRepairAttemptTimeout time.Duration
 	watchdogRepairRetryDelays    []time.Duration
 	uninstallMu                  sync.Mutex
@@ -135,6 +136,7 @@ func NewServer(cfg Config, store *Store, cache *Cache, logger *slog.Logger) *Ser
 		materializationRepairEpoch: map[string]uint64{},
 		watchdogRepairOwed:         map[string]uint64{},
 		watchdogRepairDirty:        map[string]uint64{},
+		watchdogOldStreams:         map[string]*watchdogOldStream{},
 		uninstallWaiters:           map[string]chan bool{},
 	}
 	s.ingestCtx, s.ingestCancel = context.WithCancel(context.Background())

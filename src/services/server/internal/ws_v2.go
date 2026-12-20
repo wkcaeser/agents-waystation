@@ -404,6 +404,7 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		return
 	}
 	hostOnline := s.hostOnline(session.HostID)
+	canMaterialize := hostOnline && !s.watchdogOldStreamActive(sessionID)
 	repaired := false
 	coverageStale := false
 	// Self-heal a live window damaged by a late full-snapshot replay: older
@@ -411,7 +412,7 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	// the real newest complete turns, so recent user messages disappeared. Hold
 	// live ingest, clear the broken window, and let the normal materialization
 	// path rebuild the newest complete turns plus the open turn.
-	if hostOnline {
+	if canMaterialize {
 		needsRepair, repairErr := s.store.SessionWindowNeedsRepair(ctx, sessionID)
 		if repairErr != nil {
 			s.requestLogger(ctx).Warn("inspect v2 window", "session", sessionID, "error", repairErr)
@@ -475,7 +476,7 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 
 	empty := coverage.LatestSeq == 0 || coverage.HotFromSeq > coverage.LatestSeq
 	pending := false
-	if empty && hostOnline {
+	if empty && canMaterialize {
 		// Block live ingest until the tail materialization lands, otherwise a
 		// live batch would be sequenced before the older tail it follows.
 		if !priming {
@@ -496,7 +497,7 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	}
 	windowCoverage := window.Coverage
 	emptyWindow := windowCoverage.LatestSeq == 0 || windowCoverage.HotFromSeq > windowCoverage.LatestSeq
-	if emptyWindow && hostOnline && !pending {
+	if emptyWindow && canMaterialize && !pending {
 		if !priming {
 			primingClaim = s.beginPriming(sessionID)
 			priming = primingClaim != nil
@@ -1005,6 +1006,11 @@ func (s *Server) resumeSubscribedSessions(ctx context.Context, hostID string) {
 		if err != nil || sessionHost != hostID {
 			continue
 		}
+		if s.watchdogOldStreamActive(sessionID) {
+			// Wait for the watchdog-recovery old stream to end before starting a
+			// fresh materialization on this session.
+			continue
+		}
 		// The damaged-window sweep has its own reset+materialization path.
 		if needs, err := s.store.SessionWindowNeedsRepair(ctx, sessionID); err == nil && needs {
 			continue
@@ -1050,6 +1056,9 @@ func (s *Server) resumeSubscribedSessions(ctx context.Context, hostID string) {
 func (s *Server) requestV2TailReconcile(ctx context.Context, sessionID, hostID string) bool {
 	connector := s.hubV2.Connector(hostID)
 	if connector == nil || sessionID == "" {
+		return false
+	}
+	if s.watchdogOldStreamActive(sessionID) {
 		return false
 	}
 	return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),

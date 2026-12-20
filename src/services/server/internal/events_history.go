@@ -236,6 +236,9 @@ func (s *Server) requestTailMaterialization(ctx context.Context, session Session
 	if connector == nil {
 		return false
 	}
+	if s.watchdogOldStreamActive(session.ID) {
+		return false
+	}
 	if turns <= 0 {
 		turns = sessionWindowDefaultTurns
 	}
@@ -304,6 +307,11 @@ func (s *Server) repairSession(ctx context.Context, userID, hostID, sessionID st
 	session, err := s.store.GetSession(ctx, userID, sessionID)
 	if err != nil {
 		s.requestLogger(ctx).Warn("load damaged session", "session_id", sessionID, "error", err)
+		return false
+	}
+	if s.watchdogOldStreamActive(session.ID) {
+		// The pre-watchdog materialization stream is still being drained; a new
+		// reset/gate here would let the old chunks/Final close it.
 		return false
 	}
 	claim := s.beginPriming(session.ID)
@@ -405,10 +413,20 @@ func (s *Server) captureMaterializationRepairEpoch(sessionID string) {
 	s.repairStateMu.Unlock()
 }
 
-// beginWatchdogRepair atomically records an unconsumed watchdog repair epoch
-// and marks its DB persistence as dirty. It is called under primingMu before
-// the gate is removed; no DB I/O happens here.
-func (s *Server) beginWatchdogRepair(sessionID string) uint64 {
+type watchdogOldStream struct {
+	epoch        uint64
+	finalCapable bool
+	timer        *time.Timer
+	generation   uint64
+	inFlight     int
+	connector    *connectorConnV2
+}
+
+// beginWatchdogRepair atomically records an unconsumed watchdog repair epoch,
+// marks its DB persistence as dirty, and remembers that the pre-watchdog
+// materialization stream is still open (with inFlight chunk(s) in progress). It
+// is called under primingMu before the gate is removed; no DB I/O happens here.
+func (s *Server) beginWatchdogRepair(sessionID string, finalCapable bool, inFlight int) uint64 {
 	if s == nil || sessionID == "" {
 		return 0
 	}
@@ -422,12 +440,137 @@ func (s *Server) beginWatchdogRepair(sessionID string) uint64 {
 	if s.watchdogRepairDirty == nil {
 		s.watchdogRepairDirty = map[string]uint64{}
 	}
+	if s.watchdogOldStreams == nil {
+		s.watchdogOldStreams = map[string]*watchdogOldStream{}
+	}
+	if inFlight < 1 {
+		inFlight = 1
+	}
 	epoch := s.repairEpoch[sessionID] + 1
 	s.repairEpoch[sessionID] = epoch
 	s.watchdogRepairOwed[sessionID] = epoch
 	s.watchdogRepairDirty[sessionID] = epoch
+	if old := s.watchdogOldStreams[sessionID]; old != nil && old.timer != nil {
+		old.timer.Stop()
+	}
+	s.watchdogOldStreams[sessionID] = &watchdogOldStream{
+		epoch: epoch, finalCapable: finalCapable, inFlight: inFlight,
+	}
 	s.repairStateMu.Unlock()
 	return epoch
+}
+
+// beginWatchdogOldStreamChunk reports whether a materialization chunk belongs
+// to the pre-watchdog stream still being drained. It pauses quiescence timers
+// while the chunk is being persisted.
+func (s *Server) beginWatchdogOldStreamChunk(sessionID string) bool {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	stream := s.watchdogOldStreams[sessionID]
+	if stream == nil {
+		return false
+	}
+	if stream.timer != nil {
+		stream.timer.Stop()
+		stream.timer = nil
+	}
+	stream.generation++
+	stream.inFlight++
+	return true
+}
+
+// finishWatchdogOldStreamChunk accounts for one old-stream chunk. For
+// Final-capable connectors the stream only ends on Final (or connector loss);
+// legacy streams re-arm idle/quiescence detection after the chunk returns.
+func (s *Server) finishWatchdogOldStreamChunk(sessionID string, final bool, wasOld bool, c *connectorConnV2) (old bool, ended bool) {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	stream := s.watchdogOldStreams[sessionID]
+	if stream == nil {
+		return wasOld, false
+	}
+	if c != nil {
+		stream.connector = c
+	}
+	if stream.inFlight > 0 {
+		stream.inFlight--
+	}
+	connectorGone := false
+	if c != nil {
+		select {
+		case <-c.done:
+			connectorGone = true
+		default:
+		}
+	}
+	if final || connectorGone {
+		if stream.timer != nil {
+			stream.timer.Stop()
+		}
+		delete(s.watchdogOldStreams, sessionID)
+		return true, true
+	}
+	if stream.inFlight == 0 && !stream.finalCapable {
+		if stream.timer != nil {
+			stream.timer.Stop()
+		}
+		stream.generation++
+		generation := stream.generation
+		stream.timer = time.AfterFunc(s.primingChunkIdle(), func() {
+			s.finishWatchdogOldStream(sessionID, stream, generation)
+		})
+	}
+	return true, false
+}
+
+// finishWatchdogOldStream runs when a legacy old stream reaches idle/quiescence.
+func (s *Server) finishWatchdogOldStream(sessionID string, stream *watchdogOldStream, generation uint64) {
+	s.repairStateMu.Lock()
+	current := s.watchdogOldStreams[sessionID]
+	if current == nil || current != stream || current.generation != generation || current.inFlight > 0 {
+		s.repairStateMu.Unlock()
+		return
+	}
+	if current.timer != nil {
+		current.timer.Stop()
+	}
+	delete(s.watchdogOldStreams, sessionID)
+	s.repairStateMu.Unlock()
+	go s.repairSessionAsync(sessionID)
+}
+
+func (s *Server) watchdogOldStreamActive(sessionID string) bool {
+	if s == nil || sessionID == "" {
+		return false
+	}
+	s.repairStateMu.Lock()
+	_, ok := s.watchdogOldStreams[sessionID]
+	s.repairStateMu.Unlock()
+	return ok
+}
+
+// releaseWatchdogOldStreamsForConnector treats open old streams on a closed
+// connector as ended so their repair obligations can proceed/retry.
+func (s *Server) releaseWatchdogOldStreamsForConnector(c *connectorConnV2) {
+	if s == nil || c == nil {
+		return
+	}
+	var sessions []string
+	s.repairStateMu.Lock()
+	for sessionID, stream := range s.watchdogOldStreams {
+		if stream == nil || stream.connector != c {
+			continue
+		}
+		if stream.timer != nil {
+			stream.timer.Stop()
+		}
+		delete(s.watchdogOldStreams, sessionID)
+		sessions = append(sessions, sessionID)
+	}
+	s.repairStateMu.Unlock()
+	for _, sessionID := range sessions {
+		go s.repairSessionAsync(sessionID)
+	}
 }
 
 func (s *Server) watchdogRepairDirtyMatches(sessionID string, epoch uint64) bool {
@@ -483,6 +626,12 @@ func (s *Server) consumeWatchdogRepair(sessionID string) {
 	s.repairStateMu.Lock()
 	delete(s.watchdogRepairOwed, sessionID)
 	delete(s.watchdogRepairDirty, sessionID)
+	if stream := s.watchdogOldStreams[sessionID]; stream != nil {
+		if stream.timer != nil {
+			stream.timer.Stop()
+		}
+		delete(s.watchdogOldStreams, sessionID)
+	}
 	s.repairStateMu.Unlock()
 }
 

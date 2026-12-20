@@ -330,7 +330,7 @@ func (s *Server) flushPriming(sessionID string, expected *primingState, generati
 		// lock, and even the coverage UPDATE used to mark repair can block behind
 		// a stuck PostgreSQL transaction. Record the repair obligation in memory
 		// first (with a retryable persistence worker) so the gate cannot wedge.
-		epoch := s.beginWatchdogRepair(sessionID)
+		epoch := s.beginWatchdogRepair(sessionID, state.finalCapable, state.inFlight)
 		delete(s.priming, sessionID)
 		if state.timer != nil {
 			state.timer.Stop()

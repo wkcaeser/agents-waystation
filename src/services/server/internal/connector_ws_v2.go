@@ -82,6 +82,7 @@ func (s *Server) serveConnectorWSV2(ctx context.Context, ws *websocket.Conn, con
 		"version", hello.GetVersion(), "capabilities", hello.GetCapabilities())
 	defer func() {
 		removed := s.hubV2.RemoveConnector(cc)
+		s.releaseWatchdogOldStreamsForConnector(cc)
 		if s.metrics != nil {
 			s.metrics.WSConnectorConnections.Dec()
 		}
@@ -263,10 +264,31 @@ func (s *Server) handleConnectorEventsV2(ctx context.Context, c *connectorConnV2
 	sessionID = session.ID
 	batch.SessionId = sessionID
 	if batch.GetMaterialization() {
+		// A chunk from the pre-watchdog stream must be drained without touching
+		// any repair gate: the watchdog repair starts only after this stream is
+		// explicitly finished (Final for Final-capable connectors, quiescence for
+		// legacy ones) so an old Final cannot complete/clear a new repair gate.
+		if oldAtStart := s.beginWatchdogOldStreamChunk(sessionID); oldAtStart {
+			_, _ = s.ingestConnectorBatch(ctx, c, frame, batch, true)
+			_, ended := s.finishWatchdogOldStreamChunk(sessionID, batch.GetFinal(), true, c)
+			if ended {
+				go s.repairSessionAsync(sessionID)
+			}
+			return
+		}
 		s.setPrimingFinalCapability(sessionID, c.supportsCapability(capabilityMaterializationFinal))
 		s.beginPrimingChunk(sessionID)
 		result, ok := s.ingestConnectorBatch(ctx, c, frame, batch, true)
 		s.endPrimingChunk(sessionID)
+		// A watchdog may have fired while this chunk was being ingested. If so,
+		// account for the chunk as part of the old stream and do not let it
+		// notify/clear/end any future repair gate.
+		if old, ended := s.finishWatchdogOldStreamChunk(sessionID, batch.GetFinal(), false, c); old {
+			if ended {
+				go s.repairSessionAsync(sessionID)
+			}
+			return
+		}
 		if !ok {
 			s.notifyV2BackfillWindow(ctx, sessionID)
 			if repair := s.endPriming(sessionID); repair || s.hasWatchdogRepairOwed(sessionID) {
@@ -286,9 +308,6 @@ func (s *Server) handleConnectorEventsV2(ctx context.Context, c *connectorConnV2
 		// Pre-eeabe02 connectors omit Final; the idle timer in events_priming
 		// completes those after the last chunk quiesces.
 		if !batch.GetFinal() {
-			if s.hasWatchdogRepairOwed(sessionID) {
-				go s.repairSessionAsync(sessionID)
-			}
 			return
 		}
 		// The window snapshot must reach the client before the worker resumes and

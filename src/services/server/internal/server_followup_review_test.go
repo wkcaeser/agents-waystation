@@ -7,8 +7,51 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
 )
+
+func expectNoConnectorBackfill(t *testing.T, host *connectorConnV2, wait time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case encoded := <-host.send:
+			var frame waystationv2.ServerToConnectorFrame
+			if err := proto.Unmarshal(encoded, &frame); err != nil {
+				t.Fatal(err)
+			}
+			if backfill := frame.GetBackfill(); backfill != nil {
+				t.Fatalf("unexpected materialization backfill before old stream ended: %+v", backfill)
+			}
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func waitForConnectorBackfill(t *testing.T, host *connectorConnV2, wait time.Duration) *waystationv2.BackfillRequest {
+	t.Helper()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case encoded := <-host.send:
+			var frame waystationv2.ServerToConnectorFrame
+			if err := proto.Unmarshal(encoded, &frame); err != nil {
+				t.Fatal(err)
+			}
+			if backfill := frame.GetBackfill(); backfill != nil {
+				return backfill
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for fresh repair materialization backfill")
+			return nil
+		}
+	}
+}
 
 // TestFinalCapableMaterializationWaitsForFinal covers the additive connector
 // capability: a connector advertising events.materialization.final must not be
@@ -454,6 +497,132 @@ func TestPrimingWatchdogOpensGateBeforeCoverageRepairMark(t *testing.T) {
 	}
 }
 
+// TestWatchdogOldStreamDefersRepairUntilFinal reproduces the watchdog mid-stream
+// edge: chunk1 triggers the watchdog, but repair/reset and the new gate must
+// wait until the old stream's Final. Old chunks and Final must not start or
+// close a new repair gate, and only the fresh repair materialization may notify.
+func TestWatchdogOldStreamDefersRepairUntilFinal(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	server := newV2TestServer(t, store)
+	host := reviewConnector(server, hostID, userID, hostID, "history.relay.v1", capabilityMaterializationFinal)
+	client := reviewSubscriber(t, store, server, userID)
+	server.handleV2Subscribe(ctx, client, &waystationv2.SubscribeFrame{SessionId: sessionID})
+	if snapshot := nextServerFrame(t, client).GetSnapshot(); snapshot == nil || !snapshot.GetPending() {
+		t.Fatal("cold open did not send a pending snapshot")
+	}
+	if backfill := nextConnectorFrame(t, host).GetBackfill(); backfill == nil || !backfill.GetMaterialization() {
+		t.Fatalf("cold-open backfill = %+v, want initial materialization", backfill)
+	}
+	// Short enough to exercise the watchdog during chunk1; beginPrimingChunk
+	// below resets the existing initial timer with these values.
+	server.primingTimeout = 50 * time.Millisecond
+	server.primingIdle = 50 * time.Millisecond
+
+	// Block chunk1's ingest while the watchdog fires. The gate must be removed
+	// immediately and allow the old stream to drain without starting a repair.
+	unlock := store.LockSessionWrite(sessionID)
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	chunk1 := &waystationv2.EventBatch{
+		SessionId: sessionID, Events: ev2TurnEvents(1, 1_700_000_000_000, true),
+		Materialization: true, AtNativeStart: true,
+	}
+	chunk1Done := make(chan struct{})
+	go func() {
+		server.handleConnectorEventsV2(ctx, host, &waystationv2.ConnectorFrame{BatchId: "old-chunk-1",
+			Body: &waystationv2.ConnectorFrame_Events{Events: chunk1}}, chunk1)
+		close(chunk1Done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !server.hasWatchdogRepairOwed(sessionID) {
+		if time.Now().After(deadline) {
+			t.Fatal("watchdog did not record a repair obligation for chunk1")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if server.isPriming(sessionID) {
+		t.Fatal("watchdog did not remove the old gate while chunk1 was in flight")
+	}
+	if !server.watchdogOldStreamActive(sessionID) {
+		t.Fatal("watchdog did not track the pre-watchdog stream as still open")
+	}
+	expectNoConnectorBackfill(t, host, 120*time.Millisecond)
+
+	unlock()
+	locked = false
+	select {
+	case <-chunk1Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old chunk1 handler did not return after lock release")
+	}
+	if server.isPriming(sessionID) {
+		t.Fatal("returning old chunk1 started a new repair gate before old stream ended")
+	}
+	// Restore a roomy timeout for the eventual fresh repair gate; only the
+	// original stream needed the short watchdog timeout.
+	server.primingTimeout = 5 * time.Second
+	expectNoConnectorBackfill(t, host, 150*time.Millisecond)
+
+	// Old non-final chunk2 still belongs to the old stream and must not start a
+	// repair gate or request.
+	chunk2 := &waystationv2.EventBatch{
+		SessionId: sessionID, Events: ev2TurnEvents(2, 1_700_000_000_000, true),
+		Materialization: true,
+	}
+	server.handleConnectorEventsV2(ctx, host, &waystationv2.ConnectorFrame{BatchId: "old-chunk-2",
+		Body: &waystationv2.ConnectorFrame_Events{Events: chunk2}}, chunk2)
+	if server.isPriming(sessionID) {
+		t.Fatal("old chunk2 started a new repair gate before Final")
+	}
+	if !server.watchdogOldStreamActive(sessionID) {
+		t.Fatal("old stream ended before its Final batch")
+	}
+	expectNoConnectorBackfill(t, host, 150*time.Millisecond)
+
+	// Old Final ends the stream and schedules repair. It must not itself notify
+	// a stale window, clear repair state, or close a new gate.
+	oldFinal := &waystationv2.EventBatch{
+		SessionId: sessionID, Materialization: true, AtNativeStart: true, Final: true,
+	}
+	server.handleConnectorEventsV2(ctx, host, &waystationv2.ConnectorFrame{BatchId: "old-final",
+		Body: &waystationv2.ConnectorFrame_Events{Events: oldFinal}}, oldFinal)
+	backfill := waitForConnectorBackfill(t, host, 3*time.Second)
+	if backfill == nil || !backfill.GetMaterialization() {
+		t.Fatalf("fresh repair backfill = %+v, want materialization", backfill)
+	}
+	if !server.isPriming(sessionID) {
+		t.Fatal("fresh repair gate was not established after old Final completed")
+	}
+	if server.watchdogOldStreamActive(sessionID) {
+		t.Fatal("old stream remained active after old Final")
+	}
+	if server.hasWatchdogRepairOwed(sessionID) {
+		t.Fatal("watchdog repair obligation was not consumed by the reset/rebuild")
+	}
+	// No snapshot from the old stream or repair setup may reach the client.
+	assertNoV2Frame(t, client)
+
+	// The fresh repair materialization now completes the new gate normally.
+	fresh := &waystationv2.EventBatch{
+		SessionId: sessionID, Events: ev2TurnEvents(1, 1_700_000_000_000, true),
+		Materialization: true, AtNativeStart: true, Final: true,
+	}
+	server.handleConnectorEventsV2(ctx, host, &waystationv2.ConnectorFrame{BatchId: "fresh-final",
+		Body: &waystationv2.ConnectorFrame_Events{Events: fresh}}, fresh)
+	freshSnapshot := nextServerFrame(t, client).GetSnapshot()
+	if freshSnapshot == nil || freshSnapshot.GetPending() || len(freshSnapshot.GetEvents()) != 4 {
+		t.Fatalf("fresh repair snapshot = %+v, want 4 non-pending events", freshSnapshot)
+	}
+	if server.isPriming(sessionID) {
+		t.Fatal("fresh repair gate leaked after its Final batch")
+	}
+}
+
 // TestClearSpeculativeRepairOwnership verifies that only the materialization
 // that owns the current repair epoch may clear needs_repair, and never while a
 // watchdog repair obligation or later live repair event is pending.
@@ -477,7 +646,7 @@ func TestClearSpeculativeRepairOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.captureMaterializationRepairEpoch(sessionID)
-	epoch := server.beginWatchdogRepair(sessionID)
+	epoch := server.beginWatchdogRepair(sessionID, false, 1)
 	server.markWatchdogRepairPersisted(sessionID, epoch)
 	if server.clearSpeculativeRepairIfOwned(ctx, sessionID) {
 		t.Fatal("cleared needs_repair while a watchdog repair obligation was pending")
