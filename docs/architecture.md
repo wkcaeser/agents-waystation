@@ -583,10 +583,11 @@ is no separate audit retention or export job.
   static responses carry `nosniff`, a referrer policy and a non-script CSP.
 - The desktop content WebView is navigated only within the configured (or
   Connect-authorized) server origin and local pages, its remote Tauri capability
-  grants only scoped `opener:allow-open-url`, and the shell only starts the
-  Connector when the content origin matches the configured server; a stored
-  token is reused only when the shell-owned pairing record names the same
-  server. Settings and pairing files are 0600.
+  grants only scoped `opener:allow-open-url` plus the Notification permission
+  check/request/notify commands injected by Tauri's notification plugin, and the
+  shell only starts the Connector when the content origin matches the
+  configured server; a stored token is reused only when the shell-owned pairing
+  record names the same server. Settings and pairing files are 0600.
 - The Android build disables cleartext traffic except for loopback server hosts
   and its app-local `tauri.localhost` asset origin, and the Connect screen
   requires HTTPS for non-loopback servers.

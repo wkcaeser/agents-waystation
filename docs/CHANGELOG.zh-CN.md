@@ -61,7 +61,8 @@
   用条目内容哈希替代整窗 JSON.stringify，并把默认保留的较早历史限制为 50,000 个事件
   （`UNLIMITED_EARLIER_EVENTS` 可取消上限）；服务层用户文案为中英双语，`?bootAudit=1` 会等待 `aw.services` 上下文。
 - **原生外壳与 Android。** 桌面内容 WebView 限制顶层导航只能前往已配置/授权服务器源站或本地页面；远程 Tauri 能力缩减为
-  仅限定的 `opener:allow-open-url` 授权（移除了 `core:default` 和 `notification:default`）。Connector 自动启动/配对要求
+  限定范围的 `opener:allow-open-url` 授权以及 Tauri 注入的 Notification 垫片所需的通知权限检查/请求/通知命令
+  （移除了 `core:default` 和 `notification:default` 其余部分）。Connector 自动启动/配对要求
   内容页源站等于已配置服务器，并使用外壳自有的 `connector-pairing.json`（0600）记录，确保已存令牌只用于签发它的服务器；
   更改服务器会停止 Connector，且需要显式重连或重新配对；设置和配对文件以 0600 写入。Android 通过生成的 `network_security_config` 默认拒绝明文传输，
   仅允许 `localhost`/`127.0.0.1` 服务器和应用本地 `tauri.localhost` 资源源站（内置页面）使用 `http://`，并设置 `usesCleartextTraffic=false`；连接页拒绝非环回 `http://`，

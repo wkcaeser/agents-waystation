@@ -24,7 +24,8 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
 - **安全与审计。** 设备被撤销后其访问令牌立即失效；门户登录/注册表单与 API 共用限流；Connector WebSocket
   只接受 Authorization Bearer 令牌；推送端点必须是白名单推送服务主机上的 https 地址。Server 尽力记录按用户限定的审计事件
   （尚无保留清理任务或管理员全局视图，登录失败行不可通过 API 查看）。桌面内容 WebView 带导航限制，其远程 Tauri 能力
-  仅授予限定范围的 `opener:allow-open-url`；Android 除环回主机和应用本地 `tauri.localhost` 资源源站外禁用明文传输。
+  仅授予限定范围的 `opener:allow-open-url` 以及 Tauri 注入的 Notification 垫片所需的通知权限检查/请求/通知命令；
+  Android 除环回主机和应用本地 `tauri.localhost` 资源源站外禁用明文传输。
 - **Web 客户端。** 在 `src/apps/client/vendor/dsh` 嵌入随项目维护的 DeepSeek Harness Web
   `0.3.0-rc.3`（28 个浏览器包和一个 Vite 外壳）。`scripts/vendor-dsh.mjs` 重新镜像该源码树、应用已记录的补丁并写入
   `vendor/dsh/INTEGRITY.json`；每次构建都会离线校验该清单，生产构建首屏 gzip 超过 2 MB 时默认失败
@@ -41,8 +42,9 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
   在由 `/api/file` 提供数据的 AW 预览面板中打开：支持文本和图片，按会话工作目录解析相对路径，支持定位行号及下载，
   面板宽度适配移动端。主机文件通过 `/api/file` 和 Connector 流式下载；Android 使用「另存为」选择器。
   外部 HTTP(S) 链接在 Web 客户端的浏览器新标签页或窗口打开。在桌面端和 Android 上，由 Tauri 的 opener 插件
-  通过 `open_url` 命令交给系统默认浏览器（远程能力只授予限定范围的 `opener:allow-open-url`，仅限 `http://`/`https://`），
-  不会在 WebView 内打开；桌面内容 WebView 还会把顶层导航限制在已配置/授权的服务器源站和本地页面。
+  通过 `open_url` 命令交给系统默认浏览器（远程能力只授予限定范围的 `opener:allow-open-url` 仅限 `http://`/`https://`，
+  以及注入的 Notification 垫片所需的权限检查/通知命令），不会在 WebView 内打开；
+  桌面内容 WebView 还会把顶层导航限制在已配置/授权的服务器源站和本地页面。
   Android 对所有非环回服务器要求 HTTPS（本地测试可用环回 `http://`）。
 - **DSH 桥接。** `turn/start` 和 `turn/end` 显式标记回合边界；失败的回合保留错误信息（例如 `429 RATE_LIMIT`），
   没有真人用户消息的合成或续接回合单独开启一个新回合。已关闭的回合如果在 `turn/end` 后仍收到事件，Server 会重建该事件窗口；

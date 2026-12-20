@@ -387,7 +387,8 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - Connector WebSocket 只通过 `Authorization: Bearer` 认证；推送订阅端点必须是白名单推送服务主机上的 https 地址；
   静态响应带有 `nosniff`、引用策略和不限制脚本的 CSP。
 - 桌面内容 WebView 只在已配置（或连接页授权）的服务器源站和本地页面之间导航，其远程 Tauri 能力只授予限定范围的
-  `opener:allow-open-url`；外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器时复用。
+  `opener:allow-open-url` 以及 Tauri 通知插件注入的 Notification 权限检查/请求/通知命令；
+  外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器时复用。
   设置和配对文件权限为 0600。
 - Android 构建禁用除环回服务器主机和应用本地 `tauri.localhost` 资源源站外的明文传输，连接页要求非环回服务器使用 HTTPS。
 - 子智能体和 ACP 进程获得过滤后的环境，不含 `WAYSTATION_*` 变量，避免控制面凭据暴露给提示词或工具。

@@ -33,9 +33,11 @@ task you are trying to finish.
   endpoints must be https on an allowlisted push-service host. The Server
   records best-effort, user-scoped audit events (no retention job or admin-wide
   view yet, and failed-login rows are not listable). The desktop content WebView
-  is navigation-guarded and its remote Tauri capability is only the scoped
-  `opener:allow-open-url` grant; Android disables cleartext except for loopback
-  and its app-local `tauri.localhost` asset origin.
+  is navigation-guarded and its remote Tauri capability is the scoped
+  `opener:allow-open-url` grant plus only the notification permission
+  check/request/notify commands needed by Tauri's injected Notification shim;
+  Android disables cleartext except for loopback and its app-local
+  `tauri.localhost` asset origin.
 - **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
   browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
   `scripts/vendor-dsh.mjs` re-mirrors that tree, applies the recorded patches
@@ -65,8 +67,9 @@ task you are trying to finish.
   save-as picker. External http(s) links open a new browser tab/window in the
   web client and, on desktop and Android, go through the Tauri opener plugin's
   `open_url` command to the system default browser (remote capability scoped to
-  only the `opener:allow-open-url` grant for `http://`/`https://`), never inside
-  the WebView; the desktop content WebView additionally restricts top-level
+  the `opener:allow-open-url` grant for `http://`/`https://` plus the injected
+  Notification shim's permission/notify commands), never inside the WebView;
+  the desktop content WebView additionally restricts top-level
   navigation to the configured/authorized server origin and local pages.
   Android requires HTTPS for every non-loopback server (loopback `http://` is
   allowed for local testing).

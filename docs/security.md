@@ -161,12 +161,14 @@ counter. Otherwise the counters live in memory per process.
 ### Packaged shells and external links
 
 - The desktop and Android shells load the server's web client into a content
-  WebView. That remote page gets only the scoped `opener:allow-open-url`
-  capability for `http://*` and `https://*` URLs; `core:default` and
-  `notification:default` are not granted to remote pages. Before boot, the
-  client hides the Tauri IPC globals after retaining a private invoke reference.
-  The installed shell package must include that remote capability and the opener
-  plugin.
+  WebView. That remote page gets the scoped `opener:allow-open-url` capability
+  for `http://*` and `https://*` URLs plus only the `notification` permission
+  check, permission request and notify commands required by the Notification
+  shim Tauri's notification plugin injects into every webview; `core:default`
+  and the rest of `notification:default` are not granted to remote pages.
+  Before boot, the client hides the Tauri IPC globals after retaining a private
+  invoke reference. The installed shell package must include that remote
+  capability and the opener plugin.
 - The remote client opens external links with the opener plugin's `open_url`
   command; `open_url` is the only external-link command the remote ACL permits,
   and the remote page does not use the `open_external` app command. Neither path

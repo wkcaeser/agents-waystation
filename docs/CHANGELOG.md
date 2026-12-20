@@ -119,7 +119,9 @@ authentication and client reliability without changing the WTP v2 wire shape.
 - **Native shells and Android.** The desktop content WebView guards top-level
   navigation to the configured/authorized server origin or local pages, and the
   remote Tauri capability is reduced to the scoped `opener:allow-open-url` grant
-  (the `core:default` and `notification:default` grants are removed). Connector
+  plus only the notification permission-check/request/notify commands needed
+  by Tauri's injected Notification shim (`core:default` and the rest of
+  `notification:default` are removed). Connector
   auto-start/pairing requires the content origin to match the configured server
   and uses a shell-owned `connector-pairing.json` (0600) record so a stored
   token is reused only for the server that issued it; changing the server stops

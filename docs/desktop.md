@@ -110,7 +110,8 @@ the filename. See [Host files](files.md).
 External http(s) links do not navigate the app WebView: the client intercepts
 them and calls the Tauri opener plugin's `open_url` command, which hands the URL
 to the system default browser. For external links the remote capability grants
-only `opener:allow-open-url`, scoped to `http://` and `https://` URLs; the local
+the scoped `opener:allow-open-url` grant (plus the notification permission
+check/request/notify commands injected by Tauri's notification shim); the local
 Connect screen still uses the `open_external` app command for browser hand-offs
 such as Google sign-in. In a plain web browser the same client opens such links
 in a new tab/window with `noopener,noreferrer`.
@@ -193,12 +194,16 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
 ## Local data and security
 
 - The remote web client runs with a deliberately minimal Tauri capability: only
-  the `opener:allow-open-url` grant, scoped to `http://` and `https://` URLs.
-  `core:default` and `notification:default` are not granted to the remote page;
-  shell execution stays local to the bundled Connector. External http(s) links
-  go through the Tauri opener plugin's `open_url` command, and the WebView does
-  not navigate to external sites. The local Connect screen still uses the
-  `open_external` app command for browser hand-offs such as Google sign-in.
+  the scoped `opener:allow-open-url` grant for `http://` and `https://` URLs,
+  plus `notification:allow-is-permission-granted`,
+  `notification:allow-request-permission` and `notification:allow-notify`
+  because Tauri's notification plugin injects a `window.Notification` shim into
+  every webview and checks permission on load. `core:default` and the rest of
+  `notification:default` are not granted to the remote page; shell execution
+  stays local to the bundled Connector. External http(s) links go through the
+  Tauri opener plugin's `open_url` command, and the WebView does not navigate to
+  external sites. The local Connect screen still uses the `open_external` app
+  command for browser hand-offs such as Google sign-in.
 - The remote page's Tauri IPC globals are hidden after a private invoke
   reference is captured, so the server-served client cannot call the rest of
   the shell API. The installed desktop package must contain this remote

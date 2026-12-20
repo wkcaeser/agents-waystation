@@ -55,7 +55,9 @@ root, and the Android shell loads that page.
 - **External links open outside the WebView.** In the remote page, http(s) links
   use the Tauri opener plugin's `open_url` command; the remote capability's
   opener grant is `opener:allow-open-url`, scoped to `http://` and `https://`
-  URLs. In a plain web browser the same client opens a new tab/window with
+  URLs (the capability also carries only the notification permission
+  check/request/notify commands injected by Tauri's Notification shim). In a
+  plain web browser the same client opens a new tab/window with
   `noopener,noreferrer`. The WebView does not navigate to external sites.
 - **Files preview in AW and save through Android's picker.** File mentions/links
   open AW's preview panel, which reads the authenticated `/api/file` route.

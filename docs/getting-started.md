@@ -248,7 +248,9 @@ copy accounts or history. The workspace UI is always the Server's web client
 (Android loads it into a content WebView after sign-in), and external `http(s)`
 links are opened in the system default browser through the Tauri opener plugin's
 `open_url` command rather than inside the app WebView; the remote capability is
-only the `opener:allow-open-url` grant, scoped to `http://` and `https://` URLs.
+the `opener:allow-open-url` grant scoped to `http://` and `https://` URLs plus
+only the notification permission check/request/notify commands used by Tauri's
+injected Notification shim.
 The local Connect screen still uses the `open_external` app command for browser
 hand-offs such as Google sign-in. In a plain browser, external links open in a
 new tab.
