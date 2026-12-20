@@ -88,19 +88,30 @@ Waystation takes the opposite path:
   downloads still stream through `/api/file` and the Connector; Android uses the
   system **save as** picker. Access is bounded by the Connector's workspace
   roots.
-- **How external links open.** External http(s) links never navigate the
-  WebView: the **web client** opens them in a new browser tab/window; in the
+- **How external links open.** External http(s) links are handed to the system
+  browser: the **web client** opens them in a new browser tab/window; in the
   **desktop and Android shells** the remote client calls the Tauri opener
-  plugin's `open_url` command to hand them to the system default browser. The
-  remote capability's opener grant covers only `http://`/`https://` URL opening.
-  `index.html` intercepts external anchor clicks and `window.open` to route
-  them; same-origin links stay inside the app.
+  plugin's `open_url` command. The remote capability's opener grant covers only
+  `http://`/`https://` URL opening. `index.html` intercepts external anchor
+  clicks and `window.open` to route them; same-origin links stay inside the
+  app. The shells' top-level navigation guard also checks committed page loads
+  and replaces a disallowed page with the local Connect page; platform webviews
+  do not expose every redirect before commit (for example POST 307/308), so a
+  disallowed request may begin or briefly commit before replacement. The guard
+  is defense in depth; the remote capability ACL remains the boundary.
 - **Host monitoring.** CPU, memory, load, disks, network, NVIDIA GPUs, Ascend
   NPUs, and DCU accelerators, plus on-demand processes and read-only Docker.
 - **Accounts that fit the deployment.** Email/password and Google sign-in, open
   or invite-only registration, and an active-user cap. Android Google sign-in
   runs in the system browser and returns through a PKCE deep link
-  (`waystation://oauth/callback`).
+  (`waystation://oauth/callback`). Access tokens and realtime tickets are bound
+  to a device and stop working when it is revoked; a ticket is a single-use
+  60-second handoff whose expiry is checked when consumed at WebSocket
+  authentication and does not close the established socket. Ticket issuance
+  validates or creates the supplied viewer device (rejecting another account's
+  or revoked device). The web client distinguishes a confirmed auth rejection
+  from a transient network/5xx failure, keeping the session and retrying in the
+  latter case.
 - **Web push.** Optional browser push notifications for subscribed devices when
   something needs your attention, enabled or disabled from the account settings
   dialog.
@@ -151,10 +162,35 @@ The web client also exposes the browser push enable/disable control in the
 account settings dialog, synchronizes the active session with `/s/<id>`, offers
 session search, makes dialogs and file/host rows keyboard operable, and stops
 reconnecting (and redirects to login when needed) on fatal auth or protocol
-errors. On desktop, changing the server stops the bundled Connector; auto-start
+errors. A short hidden period does not reset a healthy connection; hiding for
+60 seconds or more may force a reconnect, and bfcache restores are handled
+separately; an `online` event wakes only an offline socket. A pending deep link
+is superseded only by a real user gesture on a session/workspace control inside
+the sidebar container. Auth
+probes and refresh time out after 8 seconds each, recovery verification
+(`ensureAuth` + `me`) has one 8-second deadline, connect preparation has one
+20-second deadline, and failed initial connects retry from 1 to 30 seconds; a
+failed recovery reconnect or socket connect timeout closes the stale socket and
+arms transient backoff. One
+refresh POST per 401 cycle is reused for 1 second; a concurrent connect joining
+a transient recovery returns retryable `reconnect_pending` unless explicitly
+retried (user-initiated session creation passes `retryNow`). Route gestures only
+count on session/workspace controls inside the sidebar container, and a hidden
+initial tab seeds its hidden timestamp. Boot auth after 15 seconds and script
+loading after 20 seconds show the
+retry panel; the Connect screen's automatic resume returns to the credentials
+form after 12 seconds.
+On desktop, changing the server stops the bundled Connector; auto-start
 requires the content WebView to be on the configured server, a stored token is
 reused only when the shell's pairing record names the same server, and
 reconnecting or re-pairing after a server change is an explicit action.
+Exit-time server persistence requires a configured server URL and rejects
+login/API/auth/asset/service-worker/local pages. Every OAuth callback (valid,
+invalid or cancelled) supersedes a previous
+callback/exchange and pending navigation; register/Google/login async chains
+re-check the navigation sequence after every await; native Google sign-in is
+single-flight across remember_server/sign_in/token exchange with the browser
+fallback used only for the current attempt.
 
 ### File preview and downloads
 
@@ -178,10 +214,13 @@ The client routes clicked `a[href]` elements and `window.open` calls (see
 
 - **Web client:** external http(s) links open in a new browser tab or window.
 - **Desktop and Android:** the remote client calls the Tauri opener plugin's
-  `open_url` command to open the link in the system default browser instead of
-  navigating the WebView. The remote capability's opener grant covers only
+  `open_url` command to open the link in the system default browser. The remote
+  capability's opener grant covers only
   `http://`/`https://` URL opening; the local Connect screen still uses the
-  `open_external` app command.
+  `open_external` app command. The top-level navigation guard checks committed
+  page loads and replaces a disallowed page, but platform webviews may begin or
+  briefly commit some redirects (for example POST 307/308) before replacement;
+  the guard is defense in depth and the remote capability ACL is the boundary.
 - **Same-origin links:** stay inside the app; non-http(s) links are not touched
   by this routing.
 
@@ -194,8 +233,9 @@ Connect screen (below) accepts any other server address.
 
 Android builds disable cleartext traffic by default: the platform policy allows
 `http://` only for `localhost`/`127.0.0.1` servers and the app-local
-`tauri.localhost` asset origin (bundled pages). The Connect screen rejects a non-loopback
-`http://` address, and a bare LAN hostname is completed to `https://`. Deployments
+`tauri.localhost` asset origin (bundled pages). The Connect screen accepts
+`http://` only for `localhost`/`127.0.0.1` (not `::1` or other loopback aliases),
+and a bare LAN hostname is completed to `https://`. Deployments
 that used plain LAN `http://` must move to TLS or a tunnel; for local
 development use `http://127.0.0.1:8080` (the phone/emulator itself) or an HTTPS
 tunnel.
@@ -210,7 +250,7 @@ tunnel.
 
 ![Connect screen](docs/images/connect-desktop.png)
 
-*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. Loopback addresses may use `http://`; LAN and public origins must use HTTPS in both shells.*
+*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. Only `localhost`/`127.0.0.1` may use `http://` (not `::1`); LAN and public origins must use HTTPS in both shells.*
 
 > **Preview packaging.** Desktop installers are unsigned, and the CI Android APK
 > is signed with the repository's shared preview (debug) keystore. It is for

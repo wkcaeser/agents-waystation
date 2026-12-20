@@ -48,6 +48,32 @@ Details:
 - Every access token carries the device id it was issued for. REST requests and
   the realtime WebSocket reject a token whose device row is missing or revoked;
   tokens without a device claim (legacy tokens) remain accepted.
+- The v2 realtime socket is bound to the device claimed by its access token or
+  realtime ticket: the credential device is authoritative, so a differing client
+  `auth.device_id` is ignored and no client device is provisioned; a claimed
+  device that does not exist is rejected (unclaimed legacy credentials keep the
+  old viewer-provisioning behavior). A realtime ticket is valid for 60 seconds
+  for consumption only; ticket expiry is checked at WebSocket authentication and
+  does not close the established socket. `POST /api/v1/realtime/ticket`
+  validates or creates the supplied viewer device (rejecting another account's
+  or revoked device) or derives the access-token device when `deviceId` is
+  omitted. Idle sockets revalidate at `min(30s, access-token expiry)`; transient
+  store lookup errors keep the socket open, while a revoked or expired
+  credential closes it.
+- The web client distinguishes confirmed credential rejection from a transient
+  failure: only a 401/403 from the refresh endpoint (or a missing refresh
+  credential) is an auth rejection and can terminate the session with a login
+  redirect. Network failures, timeouts, 5xx and 429 stay unverified
+  (`auth_unverified`) and retry instead of redirecting to login.
+  Auth HTTP probes and refresh each time out after 8 seconds, and recovery
+  verification (`ensureAuth` + `me`) has one 8-second total deadline; connect
+  preparation has one 20-second deadline and failed initial connects retry from
+  1 to 30 seconds. One refresh POST per 401 cycle is reused for 1 second; a
+  concurrent connect joining a transient recovery is rejected as retryable
+  `reconnect_pending` unless explicitly retried (user-initiated session
+  creation passes `retryNow`). A failed recovery reconnect or socket connect
+  timeout closes the stale socket and arms transient backoff. Boot auth (15 seconds) and
+  script loading (20 seconds) show the fatal/retry panel.
 - Logout revokes the refresh family and clears both cookies.
 - Pairing codes are one-time, expire after 10 minutes, are bound to the account
   that minted them, and require a verified email. They are hashed at rest, so a
@@ -57,6 +83,13 @@ Details:
   `Authorization: Bearer`; the legacy `?token=` query fallback was removed, so
   proxy access logs no longer record the token from that path. Never paste a
   Connector URL containing a token into an issue or chat.
+- A stored Connector token is bound to the `serverUrl` recorded beside it in
+  `state.json`. When the server is configured explicitly (`--server` or
+  `WAYSTATION_SERVER_URL`, even when naming the built-in default), an
+  origin-less or mismatched stored token is refused unless `--token` or
+  `--pair-code` is supplied. An unpinned run may use an origin-less token only
+  with the built-in default and does not rewrite `state.json`; `doctor` reports
+  `token_origin_mismatch`.
 
 ### Google sign-in
 
@@ -179,18 +212,38 @@ counter. Otherwise the counters live in memory per process.
   remote capability and the opener plugin.
 - The remote client opens external links with the opener plugin's `open_url`
   command; `open_url` is the only external-link command the remote ACL permits,
-  and the remote page does not use the `open_external` app command. Neither path
-  navigates the content WebView to the external page, so a third-party page is
-  not rendered inside the app shell. Local shell pages such as the Connect
-  screen still use `open_external` for browser hand-offs such as Google sign-in,
+  and the remote page does not use the `open_external` app command. External
+  links are handed to the opener plugin or a new browser tab rather than loaded
+  into the WebView. Local shell pages such as the Connect screen still use
+  `open_external` for browser hand-offs such as Google sign-in,
   and that command validates the http(s) scheme. In a plain browser, external
   `http(s)` links open in a new tab or window.
 - Both the desktop and Android shells guard the content WebView's top-level
-  navigation:
-  http(s) targets must match the configured server origin or an origin the
-  local Connect screen explicitly authorized for the current hand-off. Bundled
-  local pages and `about:blank` stay reachable; other schemes are refused as
-  top-level navigations.
+  navigation: http(s) targets must match the configured server origin or an
+  origin the local Connect screen explicitly authorized for the current
+  hand-off. Bundled local pages and `about:blank` stay reachable; other schemes
+  are refused as top-level navigations. Both shells also inspect committed page
+  loads and replace a disallowed top-level page with the local Connect page.
+  Because wry does not expose every navigation before commit (notably POST
+  307/308 redirects), a disallowed request can begin or briefly commit before
+  replacement; the guard is defense in depth, not a guarantee that no
+  disallowed document is ever loaded. The remote capability and Tauri ACL
+  remain the security boundary.
+- Android OAuth callbacks are persisted in app-private `SharedPreferences` with
+  synchronous `commit()`: a 10-minute pending TTL, cleared launch-Intent data,
+  and a bounded set of up to 8 consumed callback SHA-256 fingerprints kept for
+  24 hours so the same receipt cannot replay. Delivery uses a per-handoff token,
+  an independent 2-second watchdog and a 1.5-second probe fallback, waits for
+  the loaded local Connect
+  page, matches only `http://tauri.localhost/connect.html` (port 80) or
+  `tauri://localhost/connect.html`, and clears the pending receipt only after
+  the page confirms `ok` or `reload`. A late callback therefore cannot replay
+  against a different local page. Every OAuth callback (valid, invalid or
+  cancelled) supersedes a previous callback/exchange and pending navigation;
+  async register, Google and login chains re-check the navigation sequence
+  after every await, and native Google sign-in is single-flight across
+  `remember_server`, `sign_in` and token exchange with the browser fallback
+  used only for the current attempt.
 - The desktop shell starts the Connector only while the content WebView sits on
   the configured server origin. A stored token is reused only when the
   shell-owned `connector-pairing.json` record names the same server and the
@@ -205,10 +258,12 @@ counter. Otherwise the counters live in memory per process.
   (`android:usesCleartextTraffic="false"` plus a generated
   `network_security_config` whose cleartext allowance is limited to `localhost`,
   `127.0.0.1` and the app-local virtual asset origin `tauri.localhost` that
-  serves the bundled Connect/settings pages). The Connect screen rejects
-  non-loopback `http://` server addresses, requires HTTPS for LAN servers and
-  defaults bare LAN hostnames to https. Legacy LAN `http://` deployments must
-  move to TLS or a tunnel.
+  serves the bundled Connect/settings pages). The Connect screen accepts
+  `http://` server addresses only for `localhost` and `127.0.0.1` (not `::1` or
+  other loopback aliases), requires HTTPS for LAN servers and defaults bare LAN
+  hostnames to https. Legacy LAN `http://` deployments must move to TLS or a
+  tunnel. Its automatic resume falls back to the credential form after 12
+  seconds even if an IPC step stalls.
 
 ## Attachments and file access
 
@@ -256,7 +311,24 @@ counter. Otherwise the counters live in memory per process.
   `interruptSession` RPC with the platform and native session ids; a failed
   interrupt leaves the pending turn intact and returns a mapped error, and an
   accepted bridge turn stays pending until the native session settles or a
-  30-minute timeout.
+  30-minute timeout. Bridge Stop is command-sequence scoped so it does not
+  pre-cancel a later independent send, and the Bridge baseline is refreshed
+  from the native session before `StartTurn`; a Stop arriving during
+  `StartTurn` waits for startup to settle and interrupts only an accepted turn;
+  a pre-acceptance Stop cancels staging so no turn launches.
+- The desktop Connector monitor retries failed starts with capped exponential
+  backoff (12 seconds to 120 seconds), checks that the bundled sidecar is
+  available before minting a pairing code, and bounds the pairing-code HTTP
+  request at 15 seconds total / 10 seconds connect. Start attempts are
+  serialized across the monitor, manual reconnect and start so two
+  pairing-code mints or sidecar spawns cannot overlap; the monitor skips
+  contention and a manual retry while another attempt is in progress receives
+  an already-in-progress error. Exit-time server persistence requires a
+  configured server URL and ignores login/registration/portal, API/auth, asset,
+  service-worker and local pages, so a signed-out page is never persisted as the
+  saved server. Exit-time server
+  persistence is desktop-only; Android records trusted origins through the
+  Connect page and avoids `Webview::url()` during Exit.
 - Approvals arrive from the server and are answered by a signed-in user; review
   them before allowing tool execution, especially for a Host or device you do
   not recognize.
@@ -340,6 +412,10 @@ counter. Otherwise the counters live in memory per process.
   turn completion still relies on the native session scan or the 30-minute
   pending timeout because the bridge has no completion stream. ACP agents that
   omit message ids retain session-scoped positional event ids.
+- The WebView navigation guard cannot stop every request from beginning or
+  briefly committing before the committed-page replacement (some platform
+  redirects, such as POST 307/308, are not exposed before commit); the remote
+  capability and Tauri ACL remain the security boundary.
 - Google is the only external identity provider.
 - No encryption at rest beyond what the host provides; attachments are local
   disk only, and object storage is not implemented.

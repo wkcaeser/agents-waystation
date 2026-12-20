@@ -11,6 +11,212 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-21 — Handoff, priming, streaming and shell follow-ups
+
+Follow-up implementation tightened ticket handoff, priming/scan coordination,
+Connector outbox/ACP/Bridge ordering, client recovery and Android OAuth trust.
+
+- **Realtime ticket handoff.** Ticket expiry now applies only when a realtime
+  ticket is consumed at WebSocket authentication; the established
+  ticket-authenticated socket is not closed at the 60-second ticket lifetime.
+  `POST /api/v1/realtime/ticket` validates or upserts a supplied viewer device
+  (rejecting another account's or revoked device) and derives the access-token
+  device when `deviceId` is omitted; the ticket's device remains authoritative
+  and a differing client `auth.device_id` is ignored.
+- **Priming and scan coordination.** Connectors advertise
+  `events.materialization.final`. Final-capable Connectors complete priming only
+  on `EventBatch.Final` (with a 10-second initial/escape timeout extended on
+  chunks and an in-flight watchdog). When the watchdog expires while a chunk is
+  still in flight, the Server removes the priming gate immediately without DB
+  I/O, records an in-memory repair obligation/epoch and a bounded-retry worker
+  persists `needs_repair`; no unlocked fallback snapshot is broadcast. When the
+  stuck chunk returns, repair resets/materializes and publishes a `Final`
+  snapshot. A successful `Final` clears speculative `needs_repair` only while
+  the gate exists, the repair epoch is unchanged and no watchdog repair is owed.
+  Legacy Connectors without the capability still complete behind the 2-second
+  chunk-idle fallback. After Connector hello the Server waits for the first
+  complete non-delta session snapshot (`Complete=true`) with a 10-second
+  fallback before redispatching commands. Connectors complete their initial
+  scan before dialing and send fresh metadata immediately after hello (the
+  async dial-before-scan experiment was reverted). Migration
+  `028_session_runtime_source.sql` adds `session_runtime.source`; disconnect
+  downgrades unconditionally interrupt busy runtimes under the session lock
+  while the Host is offline (server time, source `server`), and
+  connector-authored runtime updates overwrite server rows regardless of clock
+  skew. Migration 027 adds the four identity lookup indexes; migration
+  `029_session_event_source_ordinal_index.sql` adds the
+  `(session_id, type, source_ordinal)` index.
+- **ACP, outbox and Bridge.** ACP durable events are published before streaming
+  deltas; a `messageId`-bearing chunk can adopt/rekey the current positional
+  message or a tool-suspended pre-tool segment into one identity-locked item,
+  while id-less chunks after a tool boundary start a fresh positional item
+  after the tool (preserving order) instead of merging into the pre-tool item,
+  and only identity-locked assistant messages stream deltas. A running
+  non-locked assistant settlement is withheld across tool-call boundaries (live
+  tool events still flow) and finalized at an identity/turn boundary, and split
+  settlements keep `part0` on the streamed message identity. Connector synthesis
+  ranks `step/end` after tool call/result/unknown items and before `turn/end`.
+  Outbox pending/in-flight markers are recorded before enqueueing, orphan
+  markers from fast acknowledgements are pruned, and permanently rejected event
+  batches are quarantined (bounded to 1,000 rows, excluded from active trim and
+  counted by `status`/`doctor` as `outboxQuarantined`; `status`/`doctor` also
+  read a pre-quarantine index.db schema). Harness/session metadata snapshots
+  are globally ordered per kind while an older snapshot is in flight or
+  retrying, and `upsert_failed` metadata rejections retry instead of
+  quarantining. Permanently rejected event batches trigger an immediate
+  coalesced full-window materialization resync and hold later session event
+  frames until it is accepted; the durable `outbox_resync` marker clears only
+  after all replay materialization batches (using Materialization and Final)
+  are acknowledged. Each connection rebuilds in-memory resync state from
+  durable markers and rows, trimmed replay rows are replayed again, and resync
+  replay stays ahead of later event rows across restart. A stale frame from an
+  old peer marks the session backlog so later frames do not overtake it; a
+  Bridge Stop arriving during `StartTurn` waits for startup to settle and only
+  an accepted turn is interrupted; a pre-acceptance Stop cancels staging so no
+  turn launches.
+- **Web client.** One resume-wake owner: `aw.services` owns socket wake
+  (`visibilitychange`, `online` only when offline, bfcache `pageshow` forces a
+  wake; a hidden initial tab seeds its hidden timestamp) while `aw-v2-sessions`
+  only refreshes the REST catalog. Auth HTTP probes and refresh remain 8 seconds
+  each, recovery verification (`ensureAuth` + `me`) has one 8-second deadline,
+  connect preparation has one 20-second deadline, and failed initial/pre-socket
+  connects retry from 1 second up to 30 seconds. A failed recovery reconnect or
+  socket connect timeout closes the stale socket and arms transient backoff. One
+  refresh POST per 401 cycle is reused for 1 second; a concurrent `connect()`
+  joining a transient recovery rejects with retryable `reconnect_pending` unless
+  called with `retryNow` (user-initiated `createSession` passes it). The fold
+  reparents a streamed delta message to its durable settlement turn, adopts a
+  split `part0` only while the provisional stream id is unsettled, creates a
+  separate part for `part1`, and moves attempts/drops emptied implicit
+  scaffolding turns; route sync only counts gestures on session/workspace
+  controls inside the sidebar container within its 2-second intent window and
+  handles a cleared selection.
+- **Shells and Android.** Android OAuth receipts keep a bounded set of up to 8
+  consumed SHA-256 fingerprints for 24 hours, clear launch-Intent data, persist
+  with synchronous `commit()`, and clear only after the page confirms
+  `ok`/`reload`; delivery uses a per-handoff token plus an independent 2-second
+  watchdog and 1.5-second probe fallback, waits for the loaded local Connect
+  page, and only `http://tauri.localhost/connect.html` (port 80) or
+  `tauri://localhost/connect.html` match. Every OAuth callback (valid, invalid
+  or cancelled) supersedes a previous callback/exchange and pending navigation;
+  register, Google and login async chains re-check the navigation sequence
+  after every await, native Google sign-in is single-flight across
+  `remember_server`, `sign_in` and token exchange, and the browser fallback
+  runs only for the current attempt. Connector start attempts are serialized
+  across the monitor, manual reconnect and start so two pairing-code mints or
+  sidecar spawns cannot overlap; a manual retry during another attempt returns
+  an already-in-progress error (the monitor skips contention). Exit-time server
+  persistence requires a configured server URL and rejects
+  login/register/portal/API/auth/asset/sw/local URLs so signed-out pages are
+  never repromoted. Android patch markers (`AW_SAFE_AREA`,
+  `AW_DOWNLOAD_BRIDGE`) fail loudly when expected anchors are missing. The
+  Connect screen's 12-second auto-resume watchdog and cancellation guards are
+  covered by tests.
+
+### 2026-12-20 — Credential binding, recovery and delivery follow-ups
+
+A second follow-up pass closed remaining authentication, window-repair, outbox
+ordering, client-recovery and native-shell edge cases without changing the WTP
+v2 wire shape.
+
+- **WebSocket credential binding and expiry.** A v2 `auth` frame is bound to the
+  device claimed by its access token or realtime ticket: the credential device
+  is authoritative, so a differing `AuthFrame.device_id` is ignored and no
+  client device is provisioned; a claimed device missing from `devices` is
+  rejected (legacy credentials without a device claim keep their
+  viewer-provisioning behavior). A realtime ticket is single-use and its
+  60-second expiry is checked only when consumed at authentication; idle
+  revalidation arms at `min(30s, access-token expiry)` instead of only the 30-second
+  ticker. Transient store lookup errors during revalidation keep the socket open
+  instead of reporting the credential as expired. The cookie token is re-parsed
+  for its device claim, and an expired or rotated credential is rejected rather
+  than downgrading to an unbound AuthFrame device.
+- **Subscribe priming, repair and reconnect.** Priming now tracks per-subscriber
+  claims with an initial 10-second timeout and a 2-second chunk-idle quiescence
+  timer: Connectors that set `EventBatch.Final` complete immediately on the last
+  materialization chunk, while older Connectors that omit `Final` complete about
+  two seconds after the last chunk. The no-relay full-backfill fallback publishes
+  a non-pending snapshot. Releasing one failed subscriber's claim no longer opens
+  another subscriber's gate, and only the last unrequested claim publishes a
+  refreshed non-pending snapshot. On Connector reconnect the Server resumes
+  already-subscribed sessions by re-arming materialization for empty windows and
+  tail-reconciling healthy ones. Identity conflicts, including an open step
+  re-described under a scoped id, set `session_event_coverage.needs_repair` and
+  immediately reset/re-materialize active subscribers; replay and identity checks
+  only run against retained events, and migration
+  `027_session_event_identity_indexes.sql` adds the composite identity lookup
+  indexes, while migration `029_session_event_source_ordinal_index.sql` adds
+  the `(session_id, type, source_ordinal)` index. Runtime disconnect
+  downgrades unconditionally interrupt busy sessions under the session write
+  lock while the Host is offline (server timestamp and `source='server'`;
+  migration `028_session_runtime_source.sql` adds `session_runtime.source`),
+  and connector-authored runtime updates overwrite server-sourced rows
+  regardless of clock skew; an `interrupted` runtime is dispatchable when the
+  durable log has no open turn.
+- **Connector provenance, outbox and ACP/Bridge ordering.** An origin-less
+  `state.json` token is refused when the server is explicit (`--server` or
+  `WAYSTATION_SERVER_URL`, even when naming the built-in default) unless a fresh
+  `--token` or `--pair-code` is supplied; an unpinned run may still use the token
+  with the default and does not rewrite `state.json`. `doctor` reports
+  `token_origin_mismatch`. A pre-pair load no longer rewrites the stored origin.
+  The outbox allows one unacked durable event batch per session (transient-delta
+  frames excluded); later batches stay durable until that head is acknowledged,
+  and acknowledgements wake the flush loop immediately. `internal` and
+  `upsert_failed` rejections are retryable, and permanent rejections are
+  quarantined through the additive `outbox.quarantined` column. A permanently
+  rejected event batch triggers an immediate coalesced materialization resync
+  and holds later session event frames until it is accepted; the resync marker
+  stays durable until all replay Materialization/Final batches are acknowledged
+  (per-connection state rebuilds from markers/rows; trimmed replay rows replay
+  again and replay stays ahead of later event rows across restart). Metadata
+  snapshots are ordered per kind while older snapshots are in flight or
+  retrying. A completion from
+  a closed previous connection is not marked in flight on the new connection.
+  ACP split settlements keep `part0` on the streamed message identity, and a
+  `messageId`-bearing chunk adopts/rekeys a current or tool-suspended pre-tool
+  positional segment into one identity-locked item while id-less chunks after a
+  tool boundary start a fresh positional item after the tool (preserving order);
+  a running non-locked assistant settlement is withheld across tool boundaries
+  and finalized at an identity/turn boundary, `step/end` ranks after tool
+  call/result/unknown and before `turn/end`, and `LastMessage` starts after the
+  active prompt's current user item.
+  DSH Bridge Stop is command-sequence scoped so it cannot pre-cancel a later
+  send, and its baseline refreshes from the native session immediately before
+  `StartTurn`. The Connector completes its initial scan before dialing and sends
+  fresh metadata immediately after hello. ACP materialization carries
+  `Materialization=true` and sends a final empty marker through the durable
+  outbox when no events exist.
+- **Web client auth recovery, resume and deep links.** Refresh is tri-state
+  (`refreshed`/`rejected`/`failed`): only a confirmed 401/403 (or missing
+  credential) is an auth rejection, while network failure, timeout, 5xx and 429
+  leave the session unverified with the retryable `auth_unverified` code and no
+  login redirect. Auth probes/refresh and connect preparation (`beforeConnect`
+  and device identity) are bounded (8 seconds per probe and a 20-second
+  preparation deadline); boot auth (15 seconds) and
+  module/script loading (20 seconds) show the fatal/retry panel. Short hidden
+  periods leave a healthy socket alone, hiding for at least 60 seconds may force
+  a replace, and bfcache `pageshow` restores resume separately. The Connect
+  screen's 12-second auto-resume watchdog returns to the credential form even
+  when an IPC step stalls. A pending deep link is superseded only by a real user
+  gesture within a 2-second intent window, and a user-started draft cancels the
+  open route and clears `/s/<id>`. A late slot-registration failure is reported
+  separately from a missing-slot timeout.
+- **Native shells and Android.** Android OAuth callbacks are persisted in
+  app-private `SharedPreferences` (10-minute pending TTL, synchronous commit,
+  bounded set of up to 8 consumed SHA-256 fingerprints for 24 hours) and
+  delivered only to the loaded exact local Connect page; both shells also check
+  committed page
+  loads and replace a disallowed top-level page with the local Connect page;
+  because wry does not expose every navigation before commit (notably POST
+  307/308 redirects), a disallowed request can begin or briefly commit before
+  replacement, so the guard is defense in depth rather than a promise that no
+  disallowed document is ever loaded. The desktop Connector monitor uses capped
+  exponential backoff (12 seconds to 120 seconds) and checks the sidecar is
+  available before minting a pairing code; pairing-code requests use a
+  15-second total and 10-second connect timeout. Exit-time server persistence
+  is desktop-only (Android avoids `Webview::url()` on Exit), and the loopback
+  cleartext allowance is exactly `localhost`/`127.0.0.1` (not `::1`).
+
 ### 2026-12-20 — Review follow-up hardening
 
 An adversarial review of the control-plane refactor found edge cases left by

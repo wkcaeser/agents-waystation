@@ -48,9 +48,17 @@ directly, and an expired one sends the WebView back to the Connect screen
   **应用 → 更改服务器…** returns to the Connect screen at any time and remembers
 the workspace you came from; the screen offers **返回工作台** to return with the
 existing session. The shared Connect screen accepts `http://` only for loopback
-hosts such as `http://127.0.0.1:8080`; LAN and public servers must use HTTPS
-(bare LAN hostnames default to `https://`). A legacy remembered plain-HTTP LAN
-server is rejected by the shell and returns to the Connect screen.
+hosts `localhost` and `127.0.0.1`, such as `http://127.0.0.1:8080` (not `::1` or
+other loopback aliases); LAN and public servers must use HTTPS (bare LAN
+hostnames default to `https://`). A legacy remembered plain-HTTP LAN server is
+rejected by the shell and returns to the Connect screen.
+The Connect screen's automatic resume falls back to the credential form after
+12 seconds if navigation does not complete (for example when a native IPC step
+stalls); deliberate interaction with the credentials card cancels a pending
+auto-resume. Every OAuth callback, including an invalid or cancelled one,
+supersedes a previous callback/exchange and pending navigation; register,
+Google and login async chains re-check the navigation sequence after every
+await.
 
 ![Session view](images/web-session.png)
 
@@ -73,6 +81,15 @@ which is what the `externalBin` entry in `tauri.conf.json` expects.
   different server, blocks auto-start and shows the pairing as needing repair.
   Changing the server stops the Connector and requires an explicit
   reconnect/re-pair, so a token from one server is never presented to another.
+  The Connector itself also refuses an origin-less or mismatched token when its
+  server is configured explicitly. The monitor retries failed starts with capped
+  exponential backoff (12 seconds up to 120 seconds), checks that the sidecar is
+  available before minting a pairing code, and bounds its pairing-code request
+  at 15 seconds total / 10 seconds connect. Monitor retries, automatic start
+  and manual **重新连接/重连** share one serialized attempt guard, so they cannot
+  mint duplicate pairing codes or spawn two sidecars; the monitor skips
+  contention and a manual retry while another attempt is in progress returns an
+  already-in-progress error.
 - The Connector runs only while the app process is alive and the content view
   is on a logged-in workspace. Signing out stops it; hiding the window to the
   tray keeps it running.
@@ -106,12 +123,12 @@ previews text and images, resolves relative paths against the active session's
 workspace, positions a requested line, and offers **Download**. Presented file
 cards, session file rows and the Host monitor Files tab download the original
 through `/api/file` and the bundled Connector, as do direct `/api/file?` links
-(they never navigate the WebView); the server's `Content-Disposition` supplies
-the filename. See [Host files](files.md).
+(served as downloads rather than rendered documents); the server's
+`Content-Disposition` supplies the filename. See [Host files](files.md).
 
-External http(s) links do not navigate the app WebView: the client intercepts
-them and calls the Tauri opener plugin's `open_url` command, which hands the URL
-to the system default browser. For external links the remote capability grants
+External http(s) links are intercepted by the client and handed to the Tauri
+opener plugin's `open_url` command, which opens them in the system default
+browser. For external links the remote capability grants
 the scoped `opener:allow-open-url` grant (plus the notification permission
 check/request/notify commands injected by Tauri's notification shim); the local
 Connect screen still uses the `open_external` app command for browser hand-offs
@@ -203,9 +220,8 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
   every webview and checks permission on load. `core:default` and the rest of
   `notification:default` are not granted to the remote page; shell execution
   stays local to the bundled Connector. External http(s) links go through the
-  Tauri opener plugin's `open_url` command, and the WebView does not navigate to
-  external sites. The local Connect screen still uses the `open_external` app
-  command for browser hand-offs such as Google sign-in.
+  Tauri opener plugin's `open_url` command. The local Connect screen still uses
+  the `open_external` app command for browser hand-offs such as Google sign-in.
 - The security boundary for the remote page is the scoped Tauri remote
   capability, not page-script global hiding: Tauri injects
   `window.__TAURI_INTERNALS__` into remote webviews and its property cannot be
@@ -217,8 +233,13 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
 - The content WebView is navigation-guarded: top-level http(s) navigation is
   allowed only to the configured server origin, an origin the local Connect
   screen explicitly authorized for the current hand-off, or bundled local
-  pages; custom and external schemes are not top-level navigations. External
-  links still leave through the opener plugin.
+  pages; custom and external schemes are not top-level navigations. The shell
+  also checks committed page loads and replaces a disallowed top-level page
+  with the local Connect page. Because wry does not expose every navigation
+  before commit (notably POST 307/308 redirects), a disallowed request can
+  begin or briefly commit before replacement; the guard is defense in depth
+  and the remote capability/ACL remains the security boundary. External links
+  still leave through the opener plugin.
 - The Connector state directory contains its bearer token. Keep it readable only
   by the user who runs the app.
 - The local settings file holds the last server origin and launch preferences,
@@ -226,6 +247,9 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
   and the pairing record are written mode `0600`; on Windows they live in the
   per-user app config directory and inherit that profile's ACL. The Connector
   token stays in its own `state.json` (mode `0600` on Unix-like hosts).
+- Exit-time server persistence requires a configured server URL and rejects
+  login/register/portal, API/auth, asset, `/sw` and local URLs, so a signed-out
+  page is never repromoted as the saved server.
 - The server URL is user-supplied. Prefer HTTPS outside loopback/LAN and verify
   the certificate normally.
 

@@ -82,14 +82,27 @@ Android 应用仅用于查看和控制。
 - 为浏览器在 `/api/v1/realtime` 提供一个多路复用的 WTP v2 WebSocket，也为 Connector 在 `/api/v1/connector/ws`
   提供相应连接，二者都使用 `waystation.v2` 子协议。浏览器请求使用 Cookie 或票据/访问令牌认证；
   Connector 只能通过 `Authorization: Bearer` 发送配对令牌（拒绝查询字符串令牌）。访问令牌在对应设备被撤销后会被拒绝。
+  浏览器套接字绑定到访问令牌或实时票据声明的设备：凭据声明的设备是权威来源，`auth` 帧指定的不同设备会被忽略且不会创建客户端设备；
+  声明了设备但 `devices` 中不存在时会被拒绝（没有设备声明的旧版凭据保留原有的查看器设备创建行为）。实时票据只能单次使用且必须在 60 秒内消费；
+  该到期时间只在 WebSocket 认证时检查，不约束已建立的套接字。签发票据时会校验或创建传入的查看器设备（拒绝属于其他账号或已撤销的设备），
+  省略 `deviceId` 时从访问令牌推导设备。空闲连接按 `min(30s, 访问令牌到期时间)` 重新校验，重校验期间的临时存储错误会保持连接打开。
 - PostgreSQL 是账号、主机、会话、保留的事件窗口、已读状态、队列记录、命令、附件元数据、会话文件索引和最新主机指标快照的权威数据源。
   PostgreSQL 还保存只追加的审计日志。Redis 可选，不保存任何持久化的权威数据。
 - 为每个会话分配连续的 `seq`，校验并持久化来自 Connector 的事件，再分发给订阅者；打开空窗口时从原生会话生成内容，
   也会识别受损窗口并从原生会话重建。订阅在初始快照/重放发送期间缓冲实时广播，缓冲溢出时关闭连接让客户端重新同步；
-  同一会话的日志写入由按会话的锁保护，锁跨提交和广播持有，因此不会阻塞事件接收。
+  同一会话的日志写入由按会话的锁保护，锁跨提交和广播持有，因此不会阻塞事件接收。尾部物化由按订阅者的引用声明门控。
+  Connector 公布 `events.materialization.final`：支持该能力的 Connector 只在 `EventBatch.Final` 时完成
+  （10 秒初始/兜底超时，分块到达会延长，并带在途看门狗）。若看门狗在分块仍在途时到期，Server 会立即移除 priming 门控且不进行数据库 I/O，
+  先在内存记录修复义务和 epoch，再由有界重试的持久化工作线程标记 `needs_repair`；不会广播未加锁的回退快照。卡住的分块返回后，
+  修复会重置/物化窗口并发布 `Final` 快照。成功的 `Final` 仅在门控仍存在、修复 epoch 未变且没有待处理看门狗修复时清除推测性的
+  `needs_repair`。没有该能力的旧 Connector 在最后一块空闲约两秒后完成；无 relay 回退和最后一个失败的订阅者都会发布非 pending 快照。
+  Connector 重连会恢复已订阅会话（为空窗口重新布防物化、对健康窗口做尾部对账），身份冲突会立即为活动订阅者重置并重新物化。
+  已接受的物化请求会重新布防初始超时和 generation。
 - 将命令（`session.create`、队列或引导模式的 `session.send`、`session.interrupt`、`notice.respond` 和 `selection.update`）
   派发给对应主机的 Connector，也负责派发持久化队列中的命令。只有 Connector 写入方接收了帧之后才把命令标记为已派发；
   否则队列行会退回，并如实报告结果。
+- Connector hello 之后，待派发命令会等到它发布首个完整的非 delta 会话快照（`Complete=true`）后再重新派发，
+  最多等待 10 秒兜底，以免排队的发送和中断与初始扫描竞争。
 - 提供支持 keyset 分页的 `GET /api/v1/sessions`（`limit` 默认 100、最大 200，不透明 `cursor`）和仅限元数据的搜索
   （`query`，别名 `q`），以及按用户限定、可按 action 过滤的 `GET /api/v1/audit` 审计时间线。
 - 在 PostgreSQL advisory lock 下应用内嵌迁移，为每个已应用迁移校验 SHA-256 校验和，不一致时拒绝启动。
@@ -100,7 +113,10 @@ Android 应用仅用于查看和控制。
 
 ### Connector（`src/services/connector`）
 
-- 每台机器安装一个 Go 进程（也可作为桌面应用的伴随进程随包提供），并与一个 Server 配对。
+- 每台机器安装一个 Go 进程（也可作为桌面应用的伴随进程随包提供），并与一个 Server 配对。已存令牌绑定到 `state.json`
+  中记录的服务器来源：服务器被显式配置（`--server` 或 `WAYSTATION_SERVER_URL`，包括内置默认值）时，缺少来源的令牌会被拒绝，
+  除非提供新的 `--token` 或 `--pair-code`；未显式指定服务器的运行仍可在内置默认服务器上使用它，且不改写该文件。
+  `doctor` 报告 `token_origin_mismatch`。
 - 扫描 Codex、Claude Code、DSH 及已配置 ACP 智能体的原生会话存储，监视会话文件的变化，并将原生记录转换为统一的对话事件。
   原生存储是一个智能体系列以文件为后端的权威数据源；只有没有原生文件存储且仅支持 ACP 的智能体才使用独立 ACP 存储。
 - 将绑定的驱动（原生 CLI/app-server、ACP 封装、DSH Web 和可选的 DSH Desktop 桥接）归并到每个原生存储对应的唯一规范 Harness，
@@ -113,16 +129,30 @@ Android 应用仅用于查看和控制。
 - 使用本地 SQLite 索引进行增量扫描，并用持久化发件箱应对离线。Server 仍是共享时间线的唯一写入者，主机上的原生会话仍是权威记录。
   本地索引每小时清理一次（旧的终态命令结果、通知修订号、已发布事件去重行和缺失会话缓存）；清理已发布事件行可能导致之后重放，
   Server 会按事件 ID 去重。
+- Connector 在连接 Server 前完成初始扫描，并在 hello 之后立即发送最新元数据；重连时也先重新扫描再连接。发件箱在入队前记录
+  pending/在途标记（并清理孤立标记），每个会话最多只有一个未确认的持久事件批次（瞬时 delta 帧除外）；后续批次在队头确认前保持持久，
+  确认会唤醒刷新循环。`internal` 和 `upsert_failed` 拒绝可重试，永久拒绝通过新增的 `outbox.quarantined` 列隔离（最多保留 1,000 行、
+  不参与活动裁剪，并以 `outboxQuarantined` 上报）。Harness/会话元数据快照按类型全局有序，旧快照在途或等待重试时新快照不会越过它。
+  被永久拒绝的事件批次会立即触发合并的全窗口物化重同步，并在重同步被接受前暂扣该会话的后续事件帧。持久化的 `outbox_resync` 标记
+  只在所有重放物化批次（使用 Materialization 和 Final）都被确认后清除；每个连接都会根据持久标记和发件箱行重建内存重同步状态，
+  被裁剪的重放行会再次重放，重启后重同步重放仍排在后续事件行之前。
+  来自旧对端的过期帧会把会话标记为积压，避免后续帧越过它；来自已关闭旧连接的结果不会在新连接上被标记为在途。
+  只读的 `status`/`doctor` 无需写入即可读取隔离列出现之前的 index.db 结构。
 - 采集主机资源指标，通过同一条已认证的 WebSocket 按需提供文件数据块；受控机器不开入站端口。
 - 文件访问通过 `os.OpenRoot` 约束：工作区根目录和下载时的会话工作目录作为根，符号链接或路径穿越逃逸会被拒绝。
   批量文件 stat 协议请求不带会话 ID，因此只限工作区根目录。
 - 启动的智能体和 ACP 进程获得过滤后的环境，移除所有 `WAYSTATION_*` 变量，避免智能体看到控制面令牌和配对码。
-- 写入运行时自有的 `status.json`（权限 0600），记录连接、扫描、监视器和发件箱健康状态供 `status` 和 `doctor` 读取。
-  `doctor` 还检查 DSH Web、Desktop Bridge、ACP 配置、监视器状态、发件箱年龄和已知但不受支持的 DSH 会话格式。
+- 写入运行时自有的 `status.json`（权限 0600），记录连接、扫描、监视器和发件箱健康状态（包括隔离的发件箱行数）供 `status` 和 `doctor` 读取。
+  `doctor` 还检查 DSH Web、Desktop Bridge、ACP 配置、监视器状态、发件箱年龄/隔离行和已知但不受支持的 DSH 会话格式；
+  只读检查同样支持隔离列出现之前的 index.db 结构。
 - DSH 同一时间只有一个写入方。一旦 DSH Web 拥有某个会话，其所有权会被持久化；DSH Web 暂时不可用时发送会失败关闭，
   不会回退到 CLI 或 Desktop Bridge。Desktop Bridge 2.x 的 `interruptSession` RPC 为桥接拥有的回合提供 Stop；
   已接受的桥接回合保持进行中，直到原生会话稳定或 Stop 成功（并有 30 分钟超时兜底），
-  中断失败会如实报告且不会清除挂起的回合状态。
+  中断失败会如实报告且不会清除挂起的回合状态。Bridge Stop 按命令序号限定作用范围，只取消 Stop 之前收到的发送，
+  不会预先取消之后的独立发送；桥接基线在 `StartTurn` 前从原生会话刷新；在 `StartTurn` 期间到达的 Stop 会等待启动完成，
+  只中断已接受的回合；接受前到达的 Stop 会取消暂存，不会启动回合。
+- ACP 物化会把回填批次标记为 `Materialization=true`；没有事件的 ACP 会话仍会发送一个空的最终批次，
+  并通过持久发件箱发送，以释放 Server 的 priming 门控。
 
 <a name="web-client-srcappsclient"></a>
 
@@ -133,13 +163,24 @@ Android 应用仅用于查看和控制。
 - `aw.services` 将 Waystation 的能力接入原版外壳，实现 DSH 0.3 客户端接口约定：会话、历史加载状态与延迟消费「加载更早内容」、
   待提交消息的附件、会话状态与阅读、远程事件流、会话级 Cordis 上下文、主机、审批、队列、附件、账号、模型与权限选择，以及主机监控。
   入口模块只是轻量的组合层，服务实现位于 `src/apps/client/src/aw-services/` 下按职责拆分的模块；插槽注册使用原版
-  `slots.inject` 生命周期（优先使用；不可用时回退到有界重试，并带 15 秒看门狗和卸载清理），不再使用长时间重试定时器。
+  `slots.inject` 生命周期（优先使用；不可用时回退到有界重试，并带 15 秒看门狗和卸载清理），不再使用长时间重试定时器；
+  插槽延迟注册失败会与插槽缺失超时分开报告。
 - 账号设置对话框提供 Web Push 启用/停用开关（不支持、已拒绝、服务端未启用、已启用、已停用和错误状态）。
   会话搜索调用 `GET /api/v1/sessions`，支持取消和短时页面缓存；活动会话通过 `pushState`/`replaceState`/`popstate`
-  与 `/s/<id>` 同步，并规范化旧别名。对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
-- 致命的认证和协议错误会停止重连循环；每个 401 周期执行一次单飞认证刷新；终态未授权会跳转登录，协议不匹配视为终态。
-  临时的 1008 关闭（限流、慢消费者）仍会退避重连。
+  与 `/s/<id>` 同步，并规范化旧别名。待处理的深链只会被 2 秒意图窗口内发生在侧边栏容器中的会话/工作区控件上的真实用户手势取代，
+  用户主动新建草稿会取消正在打开的深链并清理 `/s/<id>`；选择被清空时不会写入会话 URL。
+  对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
+- 认证恢复为三态：只有确认的 401/403（或缺少凭据）才算认证拒绝；网络失败、超时、5xx 和 429 会让会话保持“未验证”并返回可重试的
+  `auth_unverified`，不会跳转登录页。认证 HTTP 探测和刷新各限时 8 秒，认证恢复校验（`ensureAuth` + `me`）有一个 8 秒总期限；连接准备（`beforeConnect` 和设备身份）只有一个 20 秒总期限，
+  失败的初始/建连前连接从 1 秒到 30 秒退避重试。每个 401 周期只发一次刷新 POST，其结果复用 1 秒；并发 `connect()`
+  加入临时恢复时返回可重试的 `reconnect_pending`，除非调用方传入 `retryNow`（用户主动的 `createSession` 会传入）。
+  恢复重连失败或套接字连接超时会关闭旧套接字并布防临时重试退避。启动认证（15 秒）和启动脚本/模块加载（20 秒）超时后会显示致命错误/重试面板。致命的认证和协议错误会停止重连循环；
+  每个 401 周期执行一次单飞认证刷新；终态未授权会跳转登录，协议不匹配视为终态。临时的 1008 关闭（限流、慢消费者）仍会退避重连。
+  `aw.services` 负责套接字唤醒，`aw-v2-sessions` 只刷新 REST 目录：短暂隐藏不会打扰健康连接；隐藏至少 60 秒可能会强制替换连接；
+  `online` 事件只在离线时唤醒连接，bfcache 的 `pageshow` 恢复会强制唤醒；在隐藏标签页中首次打开的页面会记录隐藏时间戳。
 - 流式渲染缓存折叠后的视图模型，把瞬时增量合并到 33 ms，并用内容哈希而不是整窗字符串化来识别条目。
+  `fold` 会把流式 delta 消息重新归属到其持久结算回合，仅在临时流式 ID 未结算时采用拆分的 `part0`，为 `part1` 创建独立分段，
+  迁移尝试记录并丢弃被清空的隐式脚手架回合。
   默认把保留的较早历史限制为 50,000 个事件（`UNLIMITED_EARLIER_EVENTS` 可取消限制）；服务层用户文案提供中英文。
 - 客户端通过 `/api/file` 支撑的已认证文件预览打开 `dsh-resource://file/...` 资源、文件引用按钮和行内文件路径。相对路径以会话工作区为基准解析，
   并提供下载功能。桌面和 Android 外壳拦截外部 HTTP(S) 链接，交给 Tauri 的 opener 插件执行 `open_url` 命令（远程页面的调用权限仅限
@@ -155,17 +196,32 @@ Android 应用仅用于查看和控制。
 
 - `src/apps/shell-desktop` 是供 Windows/macOS 桌面应用使用的 Tauri 2 项目。安装包将 Go Connector 声明为 `externalBin` 伴随进程，
   由 Rust 宿主启动并监控（见 `src-tauri/src/lib.rs` 的 `start_connector`）。内容 WebView 的顶层导航被限制在已配置的服务器源站、
-  连接页明确授权的源站或本地应用页面；外部 HTTP(S) 链接不会在 WebView 内导航。监控线程仅在内容 WebView 位于已配置服务器的
+  连接页明确授权的源站或本地应用页面；外部 HTTP(S) 链接通过 opener 插件打开。两种外壳还会检查已提交的页面加载，把不允许的
+  顶层页面替换为本地连接页。由于 wry 不会在提交前报告所有导航（尤其是 POST 307/308 重定向），被拒绝的请求可能在替换前
+  已经开始或短暂提交；该守卫属于纵深防御，安全边界仍是远程能力的 ACL。监控线程仅在内容 WebView 位于已配置服务器的
   已登录工作区时启动 Connector。只有外壳自有的配对记录（`connector-pairing.json`）指明该服务器、
   且 Connector 状态记录中的令牌属于该源站时才复用已存令牌；
   全新机器可在该源站上自动配对，而缺少匹配记录的令牌或属于另一服务器的记录会阻止自动启动，直到显式重连或重新配对。
-  监控线程在退出登录时停止 Connector；更改服务器会停止 Connector，并要求显式重连或重新配对。本地设置页的 **本机 Connector** 面板可查看状态和重新连接；
+  监控线程使用封顶指数退避（12 秒到 120 秒）重试启动失败，在生成配对码前检查 sidecar 是否可用，配对码请求使用
+  15 秒总超时/10 秒连接超时。监控重试、启动和手动重连共享串行化的尝试守卫，因此不会并发生成两个配对码或启动两个 sidecar
+  （监控线程在竞争时跳过，手动重试收到“已在进行中”错误）。退出时持久化服务器地址要求已配置服务器 URL，
+  并忽略 login、register、portal、`/api/`、`/auth/`、资源、`/sw` 和本地页面，因此已退出登录的页面绝不会被重新保存为服务器。
+  它在退出登录时停止 Connector；更改服务器会停止 Connector，并要求显式重连或重新配对。
+  本地设置页的 **本机 Connector** 面板可查看状态和重新连接；
   Unix 风格主机上设置和配对文件以 0600 写入，Windows 依赖按用户隔离的应用配置目录 ACL。
 - Android 构建使用同一个 Tauri 项目，但将 `externalBin` 设为空列表，不带 Connector 伴随进程，仅用于查看和控制。
   应用从本地连接页面启动，再加载所配置 Server 的 Web 客户端。Android 生成的清单和网络安全配置默认禁用明文传输，
-  Tauri 导航插件钩子在 Android 上执行与桌面相同的顶层导航允许列表（仅已配置/授权的服务器源站和内置本地页面）。
-  仅允许环回服务器主机和应用内置页面的本地资源源站 `tauri.localhost` 使用 `http://`；
-  连接页拒绝非环回 `http://`，局域网服务器必须使用 HTTPS，未写协议的局域网主机默认补全为 https。
+  Tauri 导航插件钩子在 Android 上执行与桌面相同的顶层导航允许列表（仅已配置/授权的服务器源站和内置本地页面），
+  上述已提交页面的回退同样适用。Android OAuth 回调持久化到应用私有的 `SharedPreferences`，待投递有效期 10 分钟，
+  使用同步 `commit()`，清除启动 Intent 数据并保留最多 8 个、有效期 24 小时的已消费 SHA-256 指纹集合。
+  投递使用每次交接令牌、独立的 2 秒看门狗和 1.5 秒探测回退，等待本地连接页加载完成，
+  只匹配 `http://tauri.localhost/connect.html`（80 端口）或 `tauri://localhost/connect.html`，
+  并只在页面确认 `ok`/`reload` 后清除待投递回执。每次 OAuth 回调（成功、无效或已取消）都会取代之前的回调/兑换和待处理导航；
+  注册、Google 和登录异步链在每次 await 后重新检查导航序号。原生 Google 登录在 `remember_server`、`sign_in` 和令牌兑换之间保持单飞，
+  浏览器回退仅用于当前尝试。退出时持久化服务器地址只在桌面端执行
+  （Android 在 Exit 时避免调用 `Webview::url()`，而从连接页记录受信源站）。
+  仅允许 `localhost`、`127.0.0.1`（不含 `::1` 等其他环回写法）和应用内置页面的本地资源源站 `tauri.localhost` 使用 `http://`；
+  连接页只接受 `localhost`/`127.0.0.1` 的 `http://`，局域网服务器必须使用 HTTPS，未写协议的局域网主机默认补全为 https。
 - 两种外壳都是可选的。浏览器本身就是一个完整的客户端。
 
 <a name="harness-model-native-stores-and-drivers"></a>
@@ -239,7 +295,14 @@ DSH 事件 ID 由原生回合和条目身份派生，因此重新扫描或缓存
 而不是被当作缺失会话；扫描或遍历错误会保留之前的会话状态，不再伪造缺失行。
 Claude Code 采用同样的方式：用户回合锚定到对话记录条目 ID，步骤锚定到原生 `message.id`；
 ACP 使用会话更新中可选的 `messageId`、工具的 `toolCallId` 和按内容寻址的 raw 条目 ID。
-省略消息 ID 的 ACP 智能体保留会话范围内的位置回退方案。源顺序号和数字回合/步骤索引保持不变。
+省略消息 ID 的 ACP 智能体保留会话范围内的位置回退方案。拆分后的助手结算让 `:part0` 使用独立事件 ID，
+而 `MessageId` 保持逻辑流式消息身份（后续分段使用各自的分段 ID），使第一部分可以就地结算实时气泡。
+ACP 持久事件先于流式 delta 入队。带原生 `messageId` 的分块可以采用/重键当前的位置消息或被工具调用挂起的位置分段，并合并为
+一个身份已锁定的条目；工具边界之后到达的无 ID 分块会在工具之后开启新的位置条目以保持事件顺序，不会并回工具前条目。
+只有身份已锁定的助手消息才输出流式 delta，因此稍后到达的 `messageId` 可以开始流式输出且不会留下重复的部分气泡。
+ACP 完成结果的 `LastMessage` 会在重键后从活动提示词当前的用户条目开始计算。提示词运行期间，尚未锁定身份的 ACP 助手结算会跨工具调用
+边界暂扣（实时工具事件仍会发布），只在身份/回合边界最终确定，使被挂起的位置分段可以在不截断、不拆分消息的情况下重键。
+源顺序号和数字回合/步骤索引保持不变。
 当 Connector 更换事件 ID 方案时，如果某个重放事件的 `(type, source_ordinal)` 已以另一个 `event_id` 存在，
 Server 会忽略该重放事件，以保留的行为准，不会追加重复的边界或消息；真正新的原生位置仍会追加。
 
@@ -268,6 +331,11 @@ Server 会忽略该重放事件，以保留的行为准，不会追加重复的�
 浏览器客户端使用 `waystation.v2` 子协议连接 `GET /api/v1/realtime`，并在第一帧（`auth`）中用会话 Cookie、票据或访问令牌认证。
 Connector 使用配对令牌连接 `GET /api/v1/connector/ws`，令牌只放在 `Authorization: Bearer` 请求头中；不接受查询字符串令牌。
 
+浏览器套接字绑定到访问令牌或实时票据声明的设备：凭据声明的设备是权威来源，因此不同的客户端 `auth.device_id` 会被忽略，
+  也不会创建客户端设备；不存在的已声明设备会被拒绝（没有设备声明的旧版凭据保留原有的查看器设备创建回退）。实时票据在 60 秒内只能消费一次，
+  到期时间只在 WebSocket 认证时检查；已建立的票据认证套接字不会在票据生命周期结束时关闭。
+  空闲认证观察器按 `min(30s, 访问令牌到期时间)` 重新校验，重校验期间的临时存储错误会保持连接打开，而不是报告凭据过期。
+
 客户端帧：`auth`、`subscribe`、`unsubscribe`、`ack`、`fetch`、`command`、`ping`。
 
 Server 帧：`hello`、`snapshot`、`events`、`transient_delta`、`fetch_result`、`command_result`、`runtime`、`queue`、`resync`、`error`、`pong`。
@@ -281,7 +349,8 @@ Server 在 `hello` 中公布协议能力：`events.v2`、`snapshot.v2`、`fetch.
 另外带上传输标记 `host.desktop` 和 `connector.wss`。
 
 Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`history.relay.v1`、`uninstall.v1`、`host.file.v1`、`host.metrics.v1`、
-`host.metrics.details.v1`，以及可选的指标分区能力 `host.metrics.docker`、`host.metrics.gpu.nvidia`、`host.metrics.gpu.ascend` 和 `host.metrics.gpu.dcu`。
+`host.metrics.details.v1`，以及 `events.materialization.final` 和可选的指标分区能力 `host.metrics.docker`、
+`host.metrics.gpu.nvidia`、`host.metrics.gpu.ascend` 和 `host.metrics.gpu.dcu`。
 
 ### 订阅顺序与背压
 
@@ -291,6 +360,17 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
 - 订阅处理程序先发送快照/重放以及非时间线的 `runtime`/`queue` 帧，然后原子激活订阅并按顺序刷新待发帧。
   处于快照/重放水位线及以下的事件会被过滤，因此实时广播不会重复或越过初始内容。
 - 出站事件帧同时按事件数量和由 `WAYSTATION_MAX_FRAME_BYTES` 推导的字节预算分块。
+- 尾部物化由带按订阅者声明的 priming 门控保护。公布 `events.materialization.final` 的 Connector 只在
+  `EventBatch.Final` 时完成，带 10 秒初始/兜底超时（分块到达会延长）和在途看门狗。看门狗在分块仍卡住时到期时，会立即移除门控
+  且不进行数据库 I/O，先在内存记录修复义务/epoch，再由有界重试工作线程持久化 `needs_repair`；不会广播未加锁的回退快照，
+  卡住分块返回后的修复会重置/物化窗口并发布 `Final` 快照。成功的 `Final` 仅在门控仍存在、epoch 未变且没有待处理看门狗修复时
+  清除推测性的 `needs_repair`。已接受的物化请求会重新布防初始超时/generation。没有该能力的旧 Connector
+  会在最后一块空闲约两秒后完成。无 relay 的全量回填回退和最后一个
+  失败的订阅者都会发布非 pending 快照；释放一个订阅者的声明不会打开另一个订阅者的门控。Connector 重连时，Server 会恢复已订阅会话：
+  为空窗口重新布防物化，对健康窗口做尾部对账。
+- 当入库或物化报告身份冲突（包括在带作用域的新 ID 下重新描述的开放步骤）时，Server 会标记
+  `session_event_coverage.needs_repair`，并立即为活动订阅者重置窗口、请求物化。重放与身份检查只针对已保留事件运行，
+  因此物化空窗口不会被误认为重放。
 - 每个会话日志写入方（Connector 接收、服务器状态事件、窗口重置/修复和 GC 删除）都从带引用计数的注册表获取按会话锁；
   锁跨提交和广播持有，订阅者会看到严格递增的 seq。`WindowForClient` 在单个可重复读事务中读取会话、覆盖范围、回合索引和事件；
   接收工作线程也不会在生产者入队时退出队列。
@@ -317,6 +397,8 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
 `assistant/attempt`、`tool/call`、`tool/result`、`notice_created`、`notice_resolved`、`runtime_state`、`session_meta`、`queue_state` 和
 `unknown_native`（适配器无法映射的原生记录所用的可忽略占位符）。
 
+- Connector 事件合成把 `step/end` 排在 `tool/call`、`tool/result` 和 `unknown_native` 条目之后、`turn/end` 之前，
+  保证工具是回合最后一项时仍保持工具顺序。
 - `turn/end` 携带的原因必须是 `completed`、`aborted`、`interrupted`、`error` 或 `max_tokens` 之一；可选的可读失败消息不包含提示词文本。
 - Connector 批量发布事件。Server 校验顺序和 ID，分配 `seq`，然后持久化并分发。客户端重连后从最后应用的 `seq` 恢复；如果游标在保留窗口之外，就收到新的快照；
   如果重放发现日志存在缺口，`resync` 帧会要求客户端重新订阅。
@@ -329,6 +411,11 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
   并发送等待中的快照；收到该批事件后，用重建后的窗口替换它。旧版 Connector 若缺少 `history.relay.v1`，则收到全量回填请求。
 - 以下情况视为窗口受损：有事件但没有回合元数据；事件引用已被淘汰的回合；已关闭的回合在 `turn/end` 后又收到事件；或当前打开的回合缺少保留范围内与它相邻的最新完整回合。
   当主机 Connector 上线或客户端订阅时，Server 会重置此类窗口并从原生会话重建；`latest_seq` 永不回退。
+- `session_event_coverage.needs_repair` 也会记录入库期间检测到的身份/重放冲突；每个会话的修复是单飞的，
+  如果物化请求无法送达，该标记会保留到下次重连或订阅。Connector 断开时，主机仍在离线的忙碌会话运行时会在按会话写锁下无条件降级为
+  `interrupted`，使用服务器时间并标记 `source='server'`（迁移 `028_session_runtime_source.sql` 增加 `session_runtime.source`）。
+  Connector 编写的运行时更新会覆盖由服务器写入的 interrupted 行，不受时钟偏差影响；只要日志没有开放回合，队列就可以派发处于
+  `interrupted` 的会话。
 - 终止边界 `turn/end` 和 `step/end` 必须引用日志中已保留、或在同一批次中已被接受的开始边界。
   入库守卫会丢弃缺少开始边界的终止事件（以及属于因身份方案冲突而被拒绝的回合/步骤开始的事件）；
   客户端折叠会忽略孤立的终止事件而不是合成空回合；包含孤立结束边界的保留窗口会被视为损坏，并从原生会话重新物化。
@@ -362,7 +449,11 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 
 已应用的迁移记录在 `schema_migrations` 中，并保存内嵌 SQL 的 SHA-256 校验和。启动时获取 PostgreSQL advisory lock，
 为没有校验和的旧记录回填，并在已应用迁移的校验和与内嵌文件不一致时拒绝启动。迁移脚本由能识别 PostgreSQL 引号字符串/标识符、
-注释和美元引用体的拆分器拆分。
+注释和美元引用体的拆分器拆分。迁移 `027_session_event_identity_indexes.sql` 为 `session_events` 增加按回合、步骤、消息和调用 ID
+查询已保留身份的复合索引；`029_session_event_source_ordinal_index.sql` 增加 `(session_id, type, source_ordinal)` 索引；
+`026_session_window_repair.sql` 增加
+`session_event_coverage.needs_repair` 修复标记；`028_session_runtime_source.sql` 增加 `session_runtime.source`
+（默认 `connector`，旧的断开 interrupted 行标为 `server`）。
 
 附件存储在 `WAYSTATION_ASSET_DIR` 下的本地磁盘中，使用内容寻址键和签名 URL。如果横向扩展 Server，就需要共享卷，但目前不支持横向扩展。
 
@@ -388,16 +479,21 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - Connector 只能访问已配置的工作区根目录及所选会话的工作目录，并通过符号链接安全的 `os.Root` 约束强制执行。
   批量文件 stat 请求不带会话 ID，只使用工作区根目录。
 - 浏览器会话使用 HttpOnly Cookie；访问令牌是签名 JWT，刷新令牌和 Connector 令牌以哈希形式存储。
-- 访问令牌在对应设备被撤销后会被拒绝。
+- 访问令牌在对应设备被撤销后会被拒绝；v2 WebSocket 认证绑定到令牌或票据声明的设备，凭据设备是权威来源，
+  不同的客户端 auth 帧设备会被忽略且不会创建设备，缺失的已声明设备会被拒绝；票据到期只在认证消费时检查。
+  已退出登录或 login/portal/API/资源内容 URL 绝不会被持久化为已保存服务器。
 - 门户登录/注册与 API 共用限流；限流不会让缓慢或不可用的 Redis 阻塞请求：调用最长 200 ms，失败后回退到内存。
 - Connector WebSocket 只通过 `Authorization: Bearer` 认证；推送订阅端点必须是白名单推送服务主机上的 https 地址，且发送前会再次校验并清理无效旧行；
   静态响应带有 `nosniff`、引用策略和不限制脚本的 CSP。
 - 桌面内容 WebView 只在已配置（或连接页授权）的服务器源站和本地页面之间导航，其远程 Tauri 能力只授予限定范围的
   `opener:allow-open-url` 以及 Tauri 通知插件注入的 Notification 权限检查/请求/通知命令；
   外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器、
-  且 Connector 状态记录中的令牌属于该源站时才复用。Unix 风格主机上设置和配对文件权限为 0600；
+  且 Connector 状态记录中的令牌属于该源站时才复用。已提交的不允许导航会被替换为本地连接页，但请求可能在替换前已开始或短暂提交
+  （例如 wry 的 POST 307/308 重定向），因此导航守卫属于纵深防御，边界是能力/ACL。Connector 自身也会对显式服务器拒绝缺少来源或来源不匹配的
+  `state.json` 令牌。Unix 风格主机上设置和配对文件权限为 0600；
   Windows 依赖按用户隔离的应用配置目录 ACL。
-- Android 构建禁用除环回服务器主机和应用本地 `tauri.localhost` 资源源站外的明文传输，连接页要求非环回服务器使用 HTTPS。
+- Android 构建禁用除 `localhost`、`127.0.0.1`（不含 `::1` 等其他环回写法）和应用本地 `tauri.localhost` 资源源站外的明文传输，
+  连接页要求其他服务器使用 HTTPS。连接页的自动恢复在 IPC 步骤卡住时也会在 12 秒后回退到凭据表单。
 - 子智能体和 ACP 进程获得过滤后的环境，不含 `WAYSTATION_*` 变量，避免控制面凭据暴露给提示词或工具。
 - Connector 的状态目录含有它的持有者令牌（`state.json`，Unix 风格主机上权限 `0600`）、运行时状态（`status.json`，同样权限）
   和本地索引；Windows 依赖按用户隔离的状态目录 ACL；必须像保护其他凭据一样加以保护。

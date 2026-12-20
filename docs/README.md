@@ -26,9 +26,29 @@ task you are trying to finish.
   default to the hosted instance at <https://aw.wkcaeser.top> and can be
   repointed on the Connect screen. Android Google sign-in returns to the app
   through a PKCE deep link (`waystation://oauth/callback`), and Android file
-  downloads use the system save-as picker.
+  downloads use the system save-as picker. An early Android OAuth callback is
+  persisted with a 10-minute pending TTL, a bounded set of up to 8 SHA-256
+  consumed fingerprints kept for 24 hours, a per-handoff delivery token with a
+  2-second watchdog and 1.5-second probe fallback,
+  exact `http://tauri.localhost/connect.html` (port 80) or
+  `tauri://localhost/connect.html` matching, and clears only after the page
+  confirms `ok`/`reload`. Every OAuth callback (valid, invalid or cancelled)
+  supersedes a previous callback/exchange and pending navigation; register,
+  Google and login async chains re-check the navigation sequence after every
+  await, and native Google sign-in is single-flight across `remember_server`,
+  `sign_in` and token exchange with the browser fallback used only for the
+  current attempt.
 - **Security and audit.** Access tokens stop working when their device is
-  revoked; the portal's login/registration forms share the API rate limits;
+  revoked, and a v2 realtime socket is bound to the device claimed by its
+  access token or ticket (a differing client device id is ignored and the
+  credential device is authoritative; a missing claimed device is rejected; a
+  ticket is a single-use 60-second handoff whose expiry is checked only when
+  consumed at WebSocket authentication and does not close the established
+  socket; ticket issuance validates or creates the supplied viewer device or
+   derives the access-token device; idle
+  sockets revalidate at `min(30s, access-token expiry)`, with
+  transient store errors keeping the socket open). The portal's
+  login/registration forms share the API rate limits;
   Connector WebSockets accept only an Authorization bearer token; push
   endpoints must be https on an allowlisted push-service host. The Server
   records best-effort, user-scoped audit events (pruned by
@@ -37,8 +57,12 @@ task you are trying to finish.
   is navigation-guarded and its remote Tauri capability is the scoped
   `opener:allow-open-url` grant plus only the notification permission
   check/request/notify commands needed by Tauri's injected Notification shim;
-  Android disables cleartext except for loopback and its app-local
-  `tauri.localhost` asset origin.
+  committed disallowed navigations are replaced with the local Connect page,
+  though a request can begin or briefly commit before replacement (wry does
+  not expose every redirect, notably POST 307/308), so the guard is defense in
+  depth and the ACL is the boundary. Android disables cleartext except for
+  `localhost`/`127.0.0.1` (not `::1`) and its app-local `tauri.localhost`
+  asset origin.
 - **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
   browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
   `scripts/vendor-dsh.mjs` re-mirrors that tree, applies the recorded patches
@@ -48,10 +72,32 @@ task you are trying to finish.
   `scripts/aw-boot-audit.mjs` checks a built client's boot entries and mounts.
   The entry module `aw-services.client.ts` composes focused modules under
   `src/apps/client/src/aw-services/`, and slot registration prefers the stock
-  lifecycle with a bounded watchdog and teardown. The client provides browser
+  lifecycle with a bounded watchdog, teardown and separate reporting of a late
+  registration failure. The client provides browser
   push settings in the account dialog, session search over REST, `/s/<id>` URL
   sync with alias canonicalization, keyboard-accessible dialogs and rows, and
-  terminal auth/protocol handling that stops reconnect loops. AW adapts the DSH 0.3 session contract
+  auth/protocol handling where only a confirmed rejection is terminal: transient
+  refresh/probe failures stay unverified (`auth_unverified`) and retry, auth
+  probes and refresh time out after 8 seconds each, connect preparation has one
+  20-second deadline, recovery verification (`ensureAuth` + `me`) has one
+  8-second deadline, and failed initial connects retry from 1 to 30 seconds.
+  A failed recovery reconnect or socket connect timeout closes the stale
+  socket and arms transient backoff.
+  One refresh POST per 401 cycle is reused for 1 second; a concurrent connect
+  joining a transient recovery returns retryable `reconnect_pending` unless
+  explicitly retried (user-initiated session creation passes `retryNow`). Boot
+  auth/script loading after 15/20 seconds show the retry panel. `aw.services`
+  owns socket wake while `aw-v2-sessions` only refreshes the REST catalog: a
+  hidden initial tab seeds its hidden timestamp, a short hide leaves a healthy
+  socket alone, a
+  hide of at least 60 seconds may force a replace, `online` wakes only an
+  offline socket, and bfcache `pageshow` restores force a wake. Route sync
+  counts only gestures on session/workspace controls inside the sidebar
+  container within its 2-second intent window, and the fold reparents streamed
+  delta messages to their settlement turn (adopting split `part0` only while
+  the provisional stream id is unsettled, giving `part1` its own part, and
+  dropping emptied implicit scaffolding turns). A pending deep link is superseded
+  only by that user gesture (a user-started draft clears `/s/<id>`). AW adapts the DSH 0.3 session contract
   (history loading and deferred `consumeOlder`, retain facets, pending-submission
   attachments, `remote.$stream`/`sessionStatus`, `toolResults`, session events
   and Cordis 4.2 session scope) and keeps its own searchable model picker, with
@@ -69,11 +115,13 @@ task you are trying to finish.
   web client and, on desktop and Android, go through the Tauri opener plugin's
   `open_url` command to the system default browser (remote capability scoped to
   the `opener:allow-open-url` grant for `http://`/`https://` plus the injected
-  Notification shim's permission/notify commands), never inside the WebView;
-  the desktop content WebView additionally restricts top-level
-  navigation to the configured/authorized server origin and local pages.
-  Android requires HTTPS for every non-loopback server (loopback `http://` is
-  allowed for local testing).
+  Notification shim's permission/notify commands). Both shells restrict
+  top-level navigation to the configured/authorized server origin and local
+  pages and replace a committed disallowed page with the local Connect page;
+  wry may begin or briefly commit some redirects (notably POST 307/308) before
+  replacement, so the guard is defense in depth. Android requires HTTPS for
+  every server except `localhost`/`127.0.0.1` (no `::1` or other loopback
+  aliases), which may use `http://` for local testing.
 - **DSH bridge.** `turn/start` and `turn/end` are explicit turn boundaries;
   failed turns retain their error (for example `429 RATE_LIMIT`), and synthetic
   or continuation turns without a human user message start their own turn. The

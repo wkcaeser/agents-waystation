@@ -85,7 +85,18 @@ viewer/controller only.
   subprotocol. Browser requests authenticate with the cookie or a ticket/access
   token; Connectors send their paired token only as `Authorization: Bearer`
   (query-string tokens are rejected). Access tokens are rejected after their
-  device is revoked.
+  device is revoked. A browser socket is bound to the device claimed by its
+  access token or realtime ticket: the credential device is authoritative, so
+  a differing client auth-frame device is ignored and no client device is
+  provisioned; a claimed device missing from `devices` is rejected (legacy
+  credentials without a device claim keep viewer provisioning). A realtime
+  ticket is single-use and must be consumed within 60 seconds; that expiry is
+  checked at WebSocket authentication and does not bound the established
+  socket. Issuing a ticket validates or creates the supplied viewer device
+  (rejecting another account's or revoked device) or derives the access-token
+  device when `deviceId` is omitted. Idle connections revalidate at
+  `min(30s, access-token expiry)`, and transient store errors during
+  revalidation leave the socket open.
 - PostgreSQL is the source of truth for accounts, hosts, sessions, the retained
   event window, read state, queue rows, commands, attachment metadata, the
   session file index, the append-only audit log and the latest host metrics
@@ -96,12 +107,33 @@ viewer/controller only.
   native session. A subscription buffers live broadcasts while its initial
   snapshot/replay is in flight and closes on overflow so the client resyncs;
   session-log writes for one session are ordered by a per-session lock held
-  across commit and broadcast.
+  across commit and broadcast. Tail materialization is gated by per-subscriber
+  claims. Connectors advertise `events.materialization.final`: those complete
+  priming only on `EventBatch.Final` (a 10-second initial/escape timeout
+  extended on chunks, with an in-flight watchdog). If the watchdog expires
+  while a chunk is still in flight, the Server removes the priming gate
+  immediately without DB I/O, records an in-memory repair obligation and
+  epoch, and a bounded-retry persistence worker marks `needs_repair`; no
+  unlocked fallback snapshot is broadcast. When the stuck chunk returns, repair
+  resets/materializes the window and publishes a `Final` snapshot. A successful
+  `Final` clears speculative `needs_repair` only while the gate still exists,
+  the repair epoch is unchanged and no watchdog repair is owed. Legacy
+  Connectors without the capability complete via a 2-second chunk-idle timer
+  after the last chunk. The no-relay fallback and the last failed subscriber
+  publish a non-pending snapshot. An accepted materialization request re-arms
+  the initial timeout and generation. Connector reconnect resumes subscribed sessions
+  (re-arming materialization for empty windows and tail-reconciling healthy
+  ones), and an identity conflict immediately resets/re-materializes active
+  subscribers.
 - Dispatches commands (`session.create`, `session.send` in queue or steer mode,
   `session.interrupt`, `notice.respond` and `selection.update`) to the Connector
   that owns the host, including durable queue dispatch. A command is marked
   dispatched only after the frame is accepted by the Connector writer; otherwise
   the queue row reverts and the result is reported truthfully.
+- After a Connector hello, redispatches pending commands only once the Connector
+  publishes its first complete non-delta session snapshot (`Complete=true`),
+  with a 10-second fallback so queued sends and interrupts do not race the
+  initial scan.
 - Serves `GET /api/v1/sessions` with keyset pagination (`limit` default 100,
   maximum 200, opaque `cursor`) and metadata-only search (`query`, alias `q`),
   and `GET /api/v1/audit` with a user-scoped, action-filterable audit timeline.
@@ -116,7 +148,12 @@ viewer/controller only.
 ### Connector (`src/services/connector`)
 
 - Go process installed once per machine (or bundled as the desktop sidecar) and
-  paired with one Server.
+  paired with one Server. The stored token is bound to the server origin in
+  `state.json`: an origin-less token is refused when the server is configured
+  explicitly (`--server` or `WAYSTATION_SERVER_URL`, including the built-in
+  default) unless a new `--token` or `--pair-code` is supplied; an unpinned run
+  may still use it with the built-in default and leaves the file untouched.
+  `doctor` reports `token_origin_mismatch`.
 - Scans the native session stores of Codex, Claude Code, DSH and configured ACP
   agents, watches changed session files, and converts native records into
   canonical conversation events. A Native Store is the file-backed source of
@@ -142,6 +179,28 @@ viewer/controller only.
   pruned hourly (old terminal command results, notice revisions, published-event
   dedupe rows and missing-session caches); dropping published-event rows can
   cause a later replay, which the Server deduplicates by event id.
+- The Connector completes its initial scan before dialing the Server and sends
+  fresh metadata immediately after hello; it scans again on reconnect. The
+  outbox records pending/in-flight markers before enqueueing (pruning orphan
+  markers) and keeps at most one unacked durable event batch in flight per
+  session (transient-delta frames are excluded); later batches stay durable
+  behind that head and acknowledgements wake the flush loop. `internal` and
+  `upsert_failed` rejections retry with backoff, while permanent rejections are
+  quarantined via the additive `outbox.quarantined` column (bounded to 1,000
+  rows, excluded from active trim and reported as `outboxQuarantined`).
+  Harness/session metadata snapshots are globally ordered per kind while an
+  older snapshot is in flight or awaiting retry. A permanent event-batch
+  rejection triggers an immediate coalesced full-window materialization resync
+  and holds later session event frames until the resync is accepted. The
+  durable `outbox_resync` marker clears only after all replay materialization
+  batches (using Materialization and Final) are acknowledged; per-connection
+  in-memory resync state is rebuilt from durable markers and rows, trimmed
+  replay rows are replayed again, and resync replay stays ahead of later event
+  rows across restart. A stale frame from an
+  old peer marks the session backlog so later frames do not overtake it; a
+  completion from a closed prior connection is not marked in flight on the new
+  connection. Read-only `status`/`doctor` inspect an index.db schema from before
+  the quarantine column was added without requiring a write.
 - Samples host resources and serves on-demand file chunks over the same
   authenticated WebSocket; no inbound port is opened on the controlled machine.
 - File access goes through `os.OpenRoot` containment: workspace roots and a
@@ -152,16 +211,26 @@ viewer/controller only.
   `WAYSTATION_*` variable removed, so control-plane tokens and pairing codes are
   not visible to agents.
 - Writes a runtime-owned `status.json` (mode 0600) with connection, scan,
-  watcher and outbox health for `status` and `doctor`. `doctor` also checks DSH
-  Web, the Desktop Bridge, ACP configuration, watcher health, outbox age and
-  known-but-unsupported DSH session formats.
+  watcher and outbox health (including the quarantined outbox count) for
+  `status` and `doctor`. `doctor` also checks DSH Web, the Desktop Bridge, ACP
+  configuration, watcher health, outbox age/quarantined rows and
+  known-but-unsupported DSH session formats; read-only checks also understand
+  an index.db schema created before outbox quarantine existed.
 - DSH uses one writer at a time. Once DSH Web owns a session, that ownership is
   persisted and a Web outage fails the send closed instead of falling back to
   the CLI or Desktop Bridge. The Desktop Bridge 2.x `interruptSession` RPC backs
   Stop for bridge-owned turns; an accepted bridge turn stays pending until the
   native session settles or a successful Stop, with a 30-minute timeout
   fallback, and a failed interrupt is reported truthfully without clearing the
-  pending turn.
+  pending turn. Bridge Stop is command-sequence scoped, so it cancels sends
+  received before the Stop and does not pre-cancel a later independent send;
+  the Bridge baseline is refreshed from the native session before `StartTurn`,
+  and a Stop arriving during `StartTurn` waits for startup to settle and
+  interrupts only an accepted turn; a pre-acceptance Stop cancels staging so
+  no turn launches.
+- ACP materialization marks its backfill batch with `Materialization=true`; an
+  ACP session with no events still sends a final empty batch through the
+  durable outbox so the Server's priming gate is released.
 
 ### Web client (`src/apps/client`)
 
@@ -178,21 +247,51 @@ viewer/controller only.
   implementation lives in focused modules under
   `src/apps/client/src/aw-services/`, and slot registration prefers the stock
   `slots.inject` lifecycle (with a bounded retry fallback, a 15-second watchdog
-  and teardown) instead of long retry timers.
+  and teardown) instead of long retry timers; a late slot-registration failure
+  is reported separately from a missing-slot timeout.
 - The account settings dialog hosts the Web Push enable/disable control
   (unsupported, denied, server-disabled, enabled, disabled and error states).
   Session search calls `GET /api/v1/sessions` with abort handling and a short
   page cache; the active session synchronizes with `/s/<id>` through
-  `pushState`/`replaceState`/`popstate` and canonicalizes legacy aliases.
+  `pushState`/`replaceState`/`popstate` and canonicalizes legacy aliases. A
+  pending deep-link open is superseded only by a real user gesture on a
+  session/workspace control inside the sidebar container within a 2-second
+  intent window, and a
+  user-started draft cancels the open route and clears `/s/<id>`; a cleared
+  selection is handled without writing a session URL.
   Dialogs trap focus, close on Escape and restore focus; file paths and host
   rows are keyboard operable.
-- Fatal authentication and protocol errors stop the reconnect loop; one
-  single-flight auth refresh runs per 401 cycle, a terminal unauthorized
-  response redirects to login, and a protocol mismatch is terminal. Transient
-  1008 closes (rate limits, slow consumers) still reconnect with backoff.
+- Auth recovery is tri-state: only a confirmed 401/403 (or missing credential)
+  is an auth rejection; network failure, timeout, 5xx and 429 leave the session
+  unverified with the retryable `auth_unverified` code and never redirect to
+  login. Auth HTTP probes and refresh are bounded at 8 seconds each, and
+  auth-recovery verification (`ensureAuth` + `me`) has one 8-second total
+  deadline; connect
+  preparation (`beforeConnect` and device identity) has one 20-second deadline,
+  and failed initial/pre-socket connects retry from 1 second up to 30 seconds.
+  One refresh POST per 401 cycle is reused for 1 second; a concurrent
+  `connect()` joining a transient recovery rejects with a retryable
+  `reconnect_pending` unless the caller passes `retryNow` (user-initiated
+  `createSession` does). A failed recovery reconnect or socket connect timeout
+  closes the stale socket and arms the transient retry backoff. Boot auth (15
+  seconds) and boot
+  script/module loading (20 seconds) show the fatal/retry panel on timeout.
+  Fatal authentication and protocol errors stop the reconnect loop; one
+  single-flight auth refresh runs per 401 cycle, a
+  terminal unauthorized response redirects to login, and a protocol mismatch is
+  terminal. Transient 1008 closes (rate limits, slow consumers) still reconnect
+  with backoff. `aw.services` owns socket wake while `aw-v2-sessions` only
+  refreshes the REST catalog: short visibility hides leave a healthy socket
+  alone, hiding for at least 60 seconds may force a replace, an `online` event
+  wakes only an offline socket, and bfcache `pageshow` restores force a wake;
+  a page first opened in a hidden tab seeds the hidden timestamp.
 - The streaming pipeline caches folded view models, coalesces transient deltas
   to 33 ms, and identifies entries by content hash instead of stringifying the
-  whole window. Earlier history is bounded to 50,000 retained events by default
+  whole window. The fold reparents a streamed delta message to its durable
+  settlement turn, adopts a split `part0` only while the provisional stream id
+  is unsettled, creates a separate part for `part1`, moves attempts and drops
+  empty implicit scaffolding turns. Earlier history is
+  bounded to 50,000 retained events by default
   (`UNLIMITED_EARLIER_EVENTS` opts out), and service-layer user strings have
   Chinese and English variants.
 - The client opens `dsh-resource://file/...` resources, file-mention buttons and
@@ -219,15 +318,30 @@ viewer/controller only.
   and the Rust host starts and supervises it (`start_connector` in
   `src-tauri/src/lib.rs`). The content WebView's top-level navigation is guarded
   to the configured server origin, an origin explicitly authorized by the
-  packaged Connect screen, or local app pages; external http(s) links are not
-  navigated inside the WebView. A monitor thread starts the Connector only when
+  packaged Connect screen, or local app pages; external http(s) links go through
+  the opener plugin. Both shells also check committed page loads and replace a
+  disallowed top-level page with the local Connect page. Because wry does not
+  expose every navigation before commit (notably POST 307/308 redirects), a
+  disallowed request can begin or briefly commit before that replacement; the
+  guard is defense in depth, while the remote capability's ACL remains the
+  security boundary. A monitor thread starts the Connector only when
   the content WebView is on the configured server's signed-in workspace. A
   stored token is reused only when the shell-owned pairing record
   (`connector-pairing.json`, written mode 0600 on Unix-like hosts) names that
   server and the Connector state records the token for that origin; a fresh machine may
   pair automatically on that origin, while a token without a matching record
   or a record for another server blocks auto-start until an explicit
-  reconnect/re-pair. The monitor stops the Connector on sign-out; changing the
+  reconnect/re-pair. The monitor retries failed starts with capped exponential
+  backoff (12 seconds to 120 seconds), checks that the sidecar is available
+  before minting a pairing code, and its pairing-code HTTP request has a
+  15-second total/10-second connect timeout. Monitor retries, start and manual
+  reconnect share a serialized attempt guard, so attempts cannot mint duplicate
+  pairing codes or spawn two sidecars (the monitor skips contention and a
+  manual retry receives an already-in-progress error). Exit-time server
+  persistence requires a configured server URL and ignores login, register,
+  portal, `/api/`, `/auth/`, asset, `/sw` and local pages, so a signed-out
+  page is never repromoted as the saved server. It stops the Connector on sign-out;
+  changing the
   server stops the Connector and requires an explicit reconnect/re-pair. The local settings page
   has a **本机 Connector** pane for status and reconnects; on Unix-like hosts
   settings and pairing files are written 0600, while Windows stores them under
@@ -237,12 +351,30 @@ viewer/controller only.
   on a local Connect screen and then loads the configured Server's web client.
   The Tauri navigation plugin hook enforces the same top-level navigation
   allowlist on Android as on desktop (configured/authorized server origins and
-  bundled local pages only).
+  bundled local pages only), and the committed-page fallback above applies.
+  Android OAuth callbacks are persisted in app-private `SharedPreferences` with
+  a 10-minute pending TTL, synchronous `commit()`, cleared launch-Intent data
+  and a bounded set of up to 8 consumed SHA-256 fingerprints kept for 24 hours.
+  Delivery uses a per-handoff token, a 2-second independent watchdog and a
+  1.5-second probe fallback, waits for the loaded local Connect page, matches
+  only
+  `http://tauri.localhost/connect.html` (port 80) or
+  `tauri://localhost/connect.html`, and clears the pending receipt only after
+  the page confirms `ok`/`reload`. Every OAuth callback (valid, invalid or
+  cancelled) supersedes any previous callback/exchange and pending navigation;
+  register, Google and login async chains re-check the navigation sequence
+  after every await. Native Google sign-in is single-flight across
+  `remember_server`, `sign_in` and token exchange, with the browser fallback
+  used only for the current attempt. Exit-time server persistence runs only on
+  desktop (Android
+  avoids `Webview::url()` on Exit and records trusted origins from the Connect
+  page instead).
   Android's generated manifest and network security config disable cleartext
-  traffic by default, allowing `http://` only for loopback server hosts and the
-  app-local `tauri.localhost` asset origin that serves the bundled pages; the
-  Connect screen rejects non-loopback `http://`, requires HTTPS for LAN servers
-  and defaults bare LAN hosts to https.
+  traffic by default, allowing `http://` only for `localhost`, `127.0.0.1`
+  (not `::1` or other loopback aliases) and the app-local `tauri.localhost`
+  asset origin that serves the bundled pages; the Connect screen accepts
+  `http://` only for `localhost`/`127.0.0.1`, requires HTTPS for LAN servers and
+  defaults bare LAN hosts to https.
 - Both shells are optional. A browser is a complete client.
 
 ## Harness model: Native Stores and drivers
@@ -361,8 +493,24 @@ Claude Code uses the same approach: user turns anchor to transcript item ids,
 and steps anchor to native `message.id` values; ACP uses optional `messageId`
 values on session updates, `toolCallId` for tools and content-addressed raw
 item ids. ACP agents that omit message ids keep the session-scoped positional
-fallback. Source ordinals and numeric turn/step indexes are unchanged. When a
-connector changes its identity scheme, the Server ignores a replayed event
+fallback. A split assistant settlement gives `:part0` its own event id while its
+`MessageId` stays the logical streamed message identity (later parts use their
+part ids), so the first part settles the live bubble in place. ACP durable
+events are enqueued before streaming deltas. A chunk carrying a native
+`messageId` can adopt/rekey the current positional message or a positional
+segment suspended by a tool call into one identity-locked item; id-less chunks
+emitted after a tool boundary start a fresh positional item after the tool,
+preserving event order, instead of merging back into the pre-tool item. Only
+identity-locked assistant messages stream deltas, so a later `messageId` can
+begin streaming without leaving duplicate partial bubbles. The ACP
+completion's `LastMessage` is computed from the active prompt's current user
+item after any such rekey. While a prompt is running, a non-identity-locked
+ACP assistant settlement is withheld across tool-call boundaries (live tool
+events still flow) and finalized only at an identity/turn boundary, so
+suspended positional segments can be rekeyed without truncating or splitting
+the message. Source ordinals and
+numeric turn/step indexes are unchanged. When a connector changes its identity
+scheme, the Server ignores a replayed event
 whose `(type, source_ordinal)` already exists under a different `event_id`, so
 the retained row stays authoritative instead of appending duplicate
 boundaries or messages; genuinely new native positions still append.
@@ -408,6 +556,17 @@ cookie or a ticket/access token. Connectors connect to
 `GET /api/v1/connector/ws` with their paired token in the `Authorization:
 Bearer` header; query-string tokens are not accepted.
 
+The browser socket is bound to the device claimed by its access token or
+realtime ticket: the credential device is authoritative, so a differing client
+`auth.device_id` is ignored and no client device is provisioned; a claimed
+device that does not exist is rejected (legacy credentials without a device
+claim keep the old viewer-provisioning fallback). A realtime ticket is valid for
+60 seconds for consumption only, and its expiry is checked at WebSocket
+authentication; the established ticket-authenticated socket is not closed at
+that ticket lifetime. The idle auth watcher revalidates at
+`min(30s, access-token expiry)`, and transient store errors during revalidation
+keep the socket open rather than reporting it as expired.
+
 Client frames: `auth`, `subscribe`, `unsubscribe`, `ack`, `fetch`, `command`,
 `ping`.
 
@@ -429,7 +588,8 @@ transport markers `host.desktop` and `connector.wss`.
 
 A Connector advertises its own capabilities in `hello`: `steer`,
 `conversation.v2`, `history.relay.v1`, `uninstall.v1`, `host.file.v1`,
-`host.metrics.v1` and `host.metrics.details.v1`, plus the optional section
+`host.metrics.v1`, `host.metrics.details.v1` and `events.materialization.final`,
+plus the optional section
 capabilities `host.metrics.docker`, `host.metrics.gpu.nvidia`,
 `host.metrics.gpu.ascend` and `host.metrics.gpu.dcu`.
 
@@ -447,6 +607,29 @@ capabilities `host.metrics.docker`, `host.metrics.gpu.nvidia`,
   initial content.
 - Outbound event frames are chunked to both the event-count chunk and the
   byte budget derived from `WAYSTATION_MAX_FRAME_BYTES`.
+- Tail materialization is guarded by a priming gate with per-subscriber claims.
+  A Connector advertising `events.materialization.final` completes only on
+  `EventBatch.Final`, with a 10-second initial/escape timeout extended on chunks
+  and an in-flight watchdog. On watchdog expiry with a stuck chunk the gate is
+  removed immediately without DB I/O, a repair obligation/epoch is recorded in
+  memory and a bounded-retry worker persists `needs_repair`; no unlocked
+  fallback snapshot is broadcast, and the returning chunk's repair
+  resets/materializes with a `Final` snapshot. A successful `Final` clears
+  speculative `needs_repair` only while the gate still exists, the repair epoch
+  is unchanged and no watchdog repair is owed. An accepted materialization
+  request re-arms the initial timeout/generation. A legacy Connector without that capability
+  completes once the last chunk has been idle for about two seconds. The
+  no-relay full-backfill fallback and the last failed
+  subscriber publish a non-pending snapshot; releasing one subscriber's claim
+  does not open another subscriber's gate. On Connector reconnect the Server
+  resumes subscribed sessions: empty windows are re-armed for materialization
+  and healthy windows get a tail reconcile.
+- When ingest or materialization reports an identity conflict (including an open
+  step re-described under a new scoped id), the Server marks
+  `session_event_coverage.needs_repair`, resets the window and requests
+  materialization immediately for active subscribers. Replay and identity
+  checks only run against retained events, so materializing an empty window is
+  not mistaken for a replay.
 - Every session-log writer (Connector ingest, server state events, window
   reset/repair and GC drop) takes a per-session lock from a reference-counted
   registry; the lock is held across commit and broadcast so subscribers observe
@@ -477,6 +660,9 @@ Event types: `turn/start`, `turn/end`, `step/start`, `step/end`,
 `runtime_state`, `session_meta`, `queue_state` and `unknown_native` (an
 ignorable placeholder for native records the adapter cannot map).
 
+- Connector synthesis ranks `step/end` after `tool/call`, `tool/result` and
+  `unknown_native` items and before `turn/end`, preserving tool ordering when a
+  tool is the last item in a turn.
 - `turn/end` carries one reason from the closed vocabulary `completed`,
   `aborted`, `interrupted`, `error` and `max_tokens`, plus an optional readable
   failure message that never contains prompt text.
@@ -507,6 +693,16 @@ ignorable placeholder for native records the adapter cannot map).
   missing. The Server resets and re-materializes such a window from the native
   session when the Host Connector comes online or a client subscribes;
   `latest_seq` never moves backwards.
+- `session_event_coverage.needs_repair` also records identity/replay conflicts
+  detected during ingest; repair is single-flight per session, and if the
+  materialization request cannot be delivered the flag remains set for the
+  next reconnect or subscribe. On Connector disconnect, the Host's busy session
+  runtimes are unconditionally downgraded to `interrupted` under the
+  per-session write lock while the Host is offline, stamped with server time
+  and source `server` (migration `028_session_runtime_source.sql` adds
+  `session_runtime.source`). A connector-authored runtime update overwrites a
+  server-sourced interrupted row regardless of clock skew; `interrupted` is
+  dispatchable for the queue once the log has no open turn.
 - Terminal `turn/end` and `step/end` events must reference a start retained in
   the log or accepted earlier in the same batch. The ingest guard drops a
   terminal boundary whose start is missing (and drops events belonging to a
@@ -555,7 +751,14 @@ of the embedded SQL. Startup takes a PostgreSQL advisory lock, backfills
 legacy rows without checksums, and refuses to start if an applied migration's
 checksum no longer matches the embedded file. Migration scripts are split with
 a PostgreSQL-aware splitter (quoted strings/identifiers, comments and
-dollar-quoted bodies).
+dollar-quoted bodies). Migration `027_session_event_identity_indexes.sql` adds
+composite `session_events` indexes for retained identity lookups by turn, step,
+message and call id; `029_session_event_source_ordinal_index.sql` adds the
+`(session_id, type, source_ordinal)` index;
+`026_session_window_repair.sql` adds the
+`session_event_coverage.needs_repair` recovery flag, and
+`028_session_runtime_source.sql` adds `session_runtime.source` (default
+`connector`, legacy interrupted disconnect rows marked `server`).
 
 Attachments are stored on local disk under `WAYSTATION_ASSET_DIR` with
 content-addressed keys and signed URLs. A shared volume would be required if the
@@ -586,7 +789,12 @@ is no separate audit retention or export job.
   roots only.
 - Browser sessions use HttpOnly cookies; access tokens are signed JWTs, and
   refresh/connector tokens are stored hashed. Access tokens are rejected after
-  their device is revoked.
+  their device is revoked, and v2 WebSocket authentication is bound to the
+  device claimed by the token or ticket: the credential device is authoritative,
+  a differing client auth-frame device is ignored without provisioning, and a
+  missing claimed device is rejected. Ticket expiry is checked only when the
+  ticket is consumed at authentication. A signed-out or login/portal/API/asset
+  content URL is never persisted as the saved server.
 - Portal login/registration share the API rate limits, and rate limiting never
   lets a slow or down Redis stall requests: calls are bounded to 200 ms and fall
   back to memory after a failure.
@@ -601,11 +809,18 @@ is no separate audit retention or export job.
   shell only starts the Connector when the content origin matches the
   configured server; a stored token is reused only when the shell-owned pairing
   record names the same server and the Connector state records a token for that
-  origin. On Unix-like hosts settings and pairing files are 0600; Windows relies
+  origin. Committed disallowed navigations are replaced with the local Connect
+  page, but a request can briefly begin or commit before replacement (for
+  example a wry POST 307/308 redirect), so the navigation guard is defense in
+  depth; the capability/ACL is the boundary. The Connector's own token check
+  also refuses an origin-less or mismatched `state.json` token for an explicit
+  server. On Unix-like hosts settings and pairing files are 0600; Windows relies
   on the per-user app config directory ACL.
-- The Android build disables cleartext traffic except for loopback server hosts
-  and its app-local `tauri.localhost` asset origin, and the Connect screen
-  requires HTTPS for non-loopback servers.
+- The Android build disables cleartext traffic except for `localhost`,
+  `127.0.0.1` (no `::1` or other loopback aliases) and its app-local
+  `tauri.localhost` asset origin, and the Connect screen requires HTTPS for every
+  other server. The Connect screen's automatic resume falls back to the
+  credential form after 12 seconds even if an IPC step stalls.
 - Child agent and ACP processes get a filtered environment without
   `WAYSTATION_*` variables, so control-plane credentials are not exposed to
   prompts or tools.

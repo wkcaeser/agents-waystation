@@ -12,6 +12,8 @@ request and response fields are camelCase. Realtime traffic uses protocol v2
   `?token=` query-string credentials.
 - Access tokens are bound to a device; a token whose device has been revoked is
   rejected on REST and realtime requests.
+- A realtime socket is bound to the device claimed by its access token or
+  ticket; see [Realtime (WTP v2)](#realtime-wtp-v2).
 - Errors use one envelope; the optional `detail` is intended for operators.
 
 ```json
@@ -92,6 +94,14 @@ otherwise. Access tokens carry the issuing device id. Revoking the device makes
 its access tokens fail on each use and makes refresh rotation fail, so the
 device's access and refresh credentials stop working together.
 
+`POST /api/v1/auth/refresh` returns `401 invalid_refresh_token` when the refresh
+cookie is missing, expired, revoked or belongs to a revoked device. A client
+should treat a `401`/`403` response as a confirmed auth rejection; network
+failures, timeouts, `429` and `5xx` are transient, and the web client reports
+them as the retryable `auth_unverified` state without clearing the session or
+redirecting to login. The web client sends one refresh POST per 401 cycle and
+reuses its outcome for 1 second.
+
 ### Mobile PKCE hand-off
 
 The Android shell can use its native Google sign-in plugin (Credential Manager,
@@ -125,7 +135,7 @@ flow without PKCE parameters still uses the 8-character code page
 | GET | `/api/v1/hosts/{id}/details` | — | On-demand process/accelerator/Docker view from the online Connector |
 | PATCH | `/api/v1/hosts/{id}` | `{name}` | Rename a Host; name is at most 64 characters |
 | DELETE | `/api/v1/hosts/{id}` | — | Remove a Host and its derived rows; returns `{ok, uninstalled}` |
-| POST | `/api/v1/realtime/ticket` | `{hostId, deviceId?}` | Mint a single-use 60-second WTP ticket for that online Host; returns `{ticket, expiresAt, expiresIn, hostId, url, protocol}` |
+| POST | `/api/v1/realtime/ticket` | `{hostId, deviceId?}` | Mint a single-use 60-second WTP ticket for that online Host; omitting `deviceId` derives the access-token device, a supplied device is validated/created (403 `device_forbidden`/`device_revoked`); returns `{ticket, expiresAt, expiresIn, hostId, url, protocol}` |
 | GET | `/api/present.host` | — | Stock client host probe; always reports `{name:"Waystation", available:false, fileManager:null}` |
 
 `uninstalled` is `true` only when an online Connector advertised
@@ -287,9 +297,19 @@ asset store that is not writable answers `503 asset_storage_unavailable`.
 The browser socket is authenticated by the first frame (`auth`), which carries
 a ticket or access token and the device id. The HTTP handshake can also carry
 the session cookie. A realtime ticket is single-use, valid for 60 seconds and
-bound to the Host id named in the auth frame. Unauthenticated sockets are closed
-with a policy violation. Connector sockets authenticate from the
-`Authorization: Bearer` header (not a query parameter).
+bound to the Host id named in the auth frame; that expiry is checked only when
+the ticket is consumed at authentication and does not close the established
+socket. Unauthenticated sockets are closed
+with a policy violation. The access token or ticket's claimed device is
+authoritative: a differing `auth.device_id` is ignored (the credential device
+is used and no client device is provisioned), and a claimed device missing from
+`devices` is rejected (credentials without a device claim keep the legacy
+viewer-provisioning behavior; an omitted `device_id` resolves to the claimed
+device). Idle sockets are
+revalidated at `min(30s, access-token expiry)`; transient store lookup errors keep
+the socket open, while revoked or expired credentials close it. Connector
+sockets authenticate from the `Authorization: Bearer` header (not a query
+parameter).
 
 ### Client → Server frames
 
@@ -353,6 +373,29 @@ the row.
   client reconnects and resynchronizes instead of missing events silently.
   Event frames are chunked to the frame byte budget, and live broadcasts never
   block ingest.
+- Tail materialization for an empty window uses a priming gate with per-
+  subscriber claims. A Connector advertising `events.materialization.final`
+  completes only on `EventBatch.Final` (10-second initial/escape timeout
+  extended on chunks, with an in-flight watchdog). If the watchdog expires
+  with a chunk still in flight, the Server removes the gate immediately without
+  DB I/O, records a repair obligation/epoch in memory and a bounded-retry
+  worker persists `needs_repair`; no unlocked fallback snapshot is broadcast.
+  The returning chunk's repair resets/materializes and publishes a `Final`
+  snapshot; a successful `Final` clears speculative `needs_repair` only while
+  the gate still exists, the epoch is unchanged and no watchdog repair is owed.
+  An accepted materialization re-arms the initial timeout/generation; a
+  legacy Connector without
+  that capability completes about two seconds after its last chunk becomes
+  idle. The no-relay full-backfill fallback
+  sends a non-pending snapshot. Releasing one failed subscriber's claim does not
+  open another subscriber's gate, and only the last unrequested claim publishes
+  a refreshed non-pending snapshot. On Connector reconnect, subscribed empty
+  windows are re-armed for materialization and healthy subscribed windows are
+  tail-reconciled.
+- Ingest/materialization identity conflicts (including an open step re-described
+  under a scoped id) set `session_event_coverage.needs_repair`; the Server resets
+  and re-materializes the window for active subscribers without requiring a
+  resubscribe. Replay and identity checks only run against retained events.
 - `fetch(before_seq, limit, cursor)` reads older events. Inside the retained
   window it pages PostgreSQL; below the window it relays a native page from the
   Connector (`history.relay.v1`); those events are streamed, not stored, and
@@ -377,8 +420,9 @@ the row.
 The Server advertises protocol capabilities in `hello`, and the full list
 (including `host.desktop` and `connector.wss`) in `GET /api/v1/meta`: see the
 list above. A Connector advertises `steer`, `conversation.v2`,
-`history.relay.v1`, `uninstall.v1`, `host.file.v1`, `host.metrics.v1` and
-`host.metrics.details.v1`, plus optional section capabilities such as
+`history.relay.v1`, `uninstall.v1`, `host.file.v1`, `host.metrics.v1`,
+`host.metrics.details.v1` and `events.materialization.final`, plus optional
+section capabilities such as
 `host.metrics.docker` and the vendor GPU capabilities.
 
 Realtime errors use the same `{code,message,retryable}` shape inside an `error`
@@ -390,11 +434,23 @@ frame. Common codes include `invalid_frame`, `invalid_command`, `unauthorized`,
 carry the Connector's failure code, for example `session_busy`,
 `invalid_payload` or `unsupported_capability`.
 
+After a Connector hello, pending commands are redispatched once it publishes
+its first complete non-delta `SessionSnapshot` (`Complete=true`), with a
+10-second fallback.
+
 `unauthorized`/`unauthenticated` error frames and authentication policy closes
-are terminal on the client: it stops reconnecting and redirects a terminal
-unauthorized session to login. `protocol_mismatch` is also terminal. Other
-policy closes such as command rate limiting and slow-consumer closes are
-transient and reconnect with backoff.
+start the client's single-flight auth recovery. A confirmed rejection (or a
+second rejection after a successful refresh) is terminal: the client stops
+reconnecting and redirects to login. A transient refresh or probe failure
+(network, timeout, 5xx or 429) is reported as retryable `auth_unverified` and
+reconnects with backoff instead of logging out; a failed recovery reconnect or
+socket connect timeout closes the stale socket and arms that backoff. Auth HTTP
+probes/refresh time out after 8 seconds each, recovery verification
+(`ensureAuth` + `me`) has one 8-second total deadline, and a concurrent connect
+during transient recovery returns retryable `reconnect_pending` unless called
+with `retryNow` (session creation does). `protocol_mismatch` is always
+terminal. Other policy closes such as command rate limiting and slow-consumer
+closes are transient and reconnect with backoff.
 
 ## Common HTTP error codes
 
@@ -404,6 +460,8 @@ transient and reconnect with backoff.
 | `unauthenticated` | 401 | No valid cookie, bearer token or ticket |
 | `invalid_credentials` | 401 | Wrong email/password |
 | `forbidden` | 403 | Authenticated but not allowed |
+| `device_forbidden` | 403 | Supplied realtime-ticket device does not belong to the account |
+| `device_revoked` | 403 | Supplied realtime-ticket device has been revoked |
 | `not_found` | 404 | Resource missing or not visible to this account |
 | `session_not_found` | 404 | Session missing or not owned by this account |
 | `host_not_found` | 404 | Host missing or not owned by this account |

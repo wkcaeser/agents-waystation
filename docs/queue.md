@@ -19,9 +19,9 @@ dispatcher disappear and the queue routes answer `404 host_queue_disabled`.
   prompt. Switching sessions, restarting the app, reconnecting the Connector or
   restarting the Server does not lose it.
 - **One turn at a time.** The Server dispatches only the mailbox head and only
-  when the runtime is dispatchable (`idle` or `error`) and the durable event log
-  has no open turn, so the queue never starts a second queued turn while one is
-  active.
+  when the runtime is dispatchable (`idle`, `error` or `interrupted`) and the
+  durable event log has no open turn, so the queue never starts a second queued
+  turn while one is active.
 - **Durable, replayable state.** Every mutation is appended to the session log as
   a `queue_state` event and broadcast as a `queue` frame, so a late-joining
   device rebuilds the same inbox from the same stream it uses for the transcript.
@@ -87,7 +87,12 @@ text and surface an `invalid_payload` failure that can be edited.
   host reconnect, idle runtime/event updates and command results. A session
   with no runtime status or `unknown` runtime never dispatches; `error` runtime
   is dispatchable so one failed turn does not stall the mailbox, provided the
-  durable log has no open turn.
+  durable log has no open turn. `interrupted` (for example a runtime downgraded
+  when the Connector disconnected) is likewise dispatchable once the log has no
+  open turn, so a disconnect cannot leave the queue permanently blocked.
+- After a Connector hello, pending commands (including queued dispatch) wait
+  for its first complete non-delta session snapshot (`Complete=true`) with a
+  10-second fallback, so a send does not race the initial scan.
 - Dispatch claims the head row with a 60-second lease and sends one command.
   The next row is dispatched only after the previous turn settles (no active
   dispatch row and no open turn).
@@ -125,8 +130,14 @@ text and surface an `invalid_payload` failure that can be edited.
   while failure leaves the pending turn and timer intact and returns a mapped
   error. An accepted Bridge turn stays pending until the native session
   settles or a 30-minute timeout; completion still relies on the native scan
-  because the bridge has no completion stream. `steer` stays unavailable while
-  the Bridge owns prompts.
+  because the bridge has no completion stream. Stop is command-sequence scoped:
+  it cancels sends received before the Stop and does not pre-cancel a later
+  independent send; the baseline is refreshed from the native session before
+  `StartTurn`. A Stop arriving during `StartTurn` waits for startup to settle
+  and interrupts only an accepted turn; a pre-acceptance Stop cancels staging
+  and prevents the turn from launching without sending an interrupt. `steer`
+  stays unavailable while the
+  Bridge owns prompts.
 
 ### Connector outbox acknowledgements
 
@@ -136,13 +147,37 @@ shares the same delivery contract:
 - `accepted` deletes the durable row. Empty and unknown ack states are not
   treated as delivery; the row stays for replay after reconnect.
 - A `rejected` ack with a retryable code (`server_busy`, `retryable`,
-  `unavailable`, `overloaded`, `timeout`, `deadline_exceeded`) keeps the row and
-  retries it after exponential backoff (500 ms base, 30-second cap), reusing the
-  original batch id so the Server deduplicates. Later batches for that session
-  wait behind the retried head, so per-session order is preserved.
-- A permanent rejection (for example `event_too_large`) keeps the row out of
-  rotation; it is not retried automatically and remains available for replay
-  after reconnect.
+  `internal`, `upsert_failed`, `unavailable`, `overloaded`, `timeout`,
+  `deadline_exceeded`)
+  keeps the row and retries it after exponential backoff (500 ms base,
+  30-second cap), reusing the original batch id so the Server deduplicates.
+  Later batches for that session wait behind the retried head, so per-session
+  order is preserved.
+- At most one unacked durable event batch is in flight per session (transient
+  delta frames are excluded from this barrier). Later event batches stay
+  durable until the head is acknowledged. Pending/in-flight markers are set
+  before the frame is handed to the writer, acknowledgements clear them and
+  wake the flush loop immediately, and orphan markers left by a fast
+  acknowledgement are pruned. A stale frame from an old peer marks the session
+  backlog so later frames do not overtake it; a completion from a closed prior
+  connection is not marked in flight on the new connection.
+- Metadata `upsert_failed` rejections retry with backoff rather than
+  quarantining. Harness/session metadata snapshots are globally ordered per
+  kind while an older snapshot is in flight or awaiting retry.
+- A permanent rejection (for example `event_too_large`) quarantines the row via
+  the additive `outbox.quarantined` column: it remains stored for diagnostics
+  (bounded to 1,000 rows, excluded from the active queue and trim budget) but
+  leaves the active ordering rotation so later frames for that session can
+  proceed. It is not retried automatically. A permanently rejected event batch
+  records an `outbox_resync` marker and triggers an immediate coalesced
+  full-window materialization resync; later session event frames are held
+  until that resync is accepted. The resync uses `Materialization=true` and
+  `Final`; the durable marker clears only after all replay materialization
+  batches are acknowledged. Each connection rebuilds in-memory resync state
+  from durable markers and rows, trimmed replay rows are replayed again, and
+  resync replay stays ahead of later event rows across restart.
+  `status` and `doctor` report the quarantined count as `outboxQuarantined`
+  and can read an index.db schema from before the quarantine column existed.
 
 ## Editing, removing and steering
 
@@ -246,6 +281,7 @@ An item looks like:
 | Connector restarts mid-dispatch | The lease expires after 60s or the command result is unknown. Durable user-message evidence marks the row `done`; otherwise it is re-queued while attempts remain and finally resolved through the `needs_attention` compensation path. |
 | Server restarts | The startup sweep recovers stale leases and resumes dispatch. The command id prevents a double send. |
 | Turn fails | The `error` runtime still counts as dispatchable when the log has no open turn, so the next row is not stuck. |
+| Connector disconnects mid-turn | While the Host is offline, busy runtimes are unconditionally downgraded to `interrupted` under the session lock with server time and `source='server'`; a connector-authored runtime update later overwrites the server-sourced row regardless of clock skew; `interrupted` is dispatchable when the log has no open turn, so the mailbox resumes instead of stalling. |
 | Stale client revision | `409 queue_revision_conflict`; the client refreshes the snapshot. |
 | Turn ends before a steer request | `409 session/not-running`; benign, the row stays queued. |
 | DSH synthetic continuation turn | It becomes its own turn, and the failed turn before it keeps its error reason, so queue dispatch follows the real turn state. |

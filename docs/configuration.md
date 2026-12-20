@@ -234,7 +234,7 @@ Connector. Its commands:
 | --- | --- |
 | `run` (default) | Scan, stream sessions, execute commands and stay connected |
 | `pair --pair-code <code>` | Pair this machine; `--force` replaces an existing pairing, `--device-name` sets the displayed name |
-| `doctor [--offline]` | Check state directory, token, server reachability, harnesses, DSH Web/Bridge configuration, ACP config, watcher health, outbox age and unsupported DSH session formats |
+| `doctor [--offline]` | Check state directory, token, server reachability, harnesses, DSH Web/Bridge configuration, ACP config, watcher health, outbox age/quarantined rows (read-only checks also support a pre-quarantine index.db schema) and unsupported DSH session formats |
 | `status [--online]` | Show local status; `--online` adds a read-only server check |
 | `harness list` | List detected harnesses and their capabilities |
 | `session list [--limit N]` | List sessions found in local agent stores |
@@ -272,7 +272,7 @@ Where noted, an environment variable is used when the flag is omitted.
 | `--attachment-max-bytes` | `WAYSTATION_CONNECTOR_ATTACHMENT_MAX_BYTES` | `104857600` | Outbound attachment cap |
 | `--attachment-image-max-bytes` | `WAYSTATION_CONNECTOR_ATTACHMENT_IMAGE_MAX_BYTES` | `20971520` | Outbound image cap |
 | `--attachment-allowed-mime` | `WAYSTATION_CONNECTOR_ATTACHMENT_ALLOWED_MIME` | same list as the server | Outbound MIME allow-list |
-| `--outbox-max-rows` | — | `10000` | Pending frames kept while offline |
+| `--outbox-max-rows` | — | `10000` | Active pending frames kept while offline; quarantined rows are excluded and capped at 1,000, and `status`/`doctor` report them as `outboxQuarantined` |
 | `--outbox-max-bytes` | `WAYSTATION_CONNECTOR_OUTBOX_MAX_BYTES` | `134217728` (128 MiB) | Pending payload budget |
 | `--host-root` | `WAYSTATION_HOST_ROOT` | — | Read-only host filesystem root (e.g. `/host`) for disk monitoring in Docker |
 | `--notice-max-wait` | `WAYSTATION_NOTICE_MAX_WAIT` | `0` (wait until answered) | Optional cap on how long a no-TTL approval/question notice stays open; when set, an unanswered notice expires with a reason and the harness responder is notified of the timeout |
@@ -322,6 +322,22 @@ Pairing persists the URL, so a paired machine only needs
 `waystation-connector run`. To move it to another server, pair again with
 `--server` and `--force`. `http://` connects over `ws://`, `https://` over
 `wss://`; TLS uses the system trust store.
+
+The stored token is bound to the `serverUrl` recorded beside it in
+`state.json`:
+
+- when the server is explicit (`--server` or `WAYSTATION_SERVER_URL`, even when
+  it names the built-in default), a `state.json` that contains a token but no
+  `serverUrl` is refused with an origin-unknown error unless `--token` or
+  `--pair-code` supplies a replacement;
+- a token whose recorded `serverUrl` differs from the resolved server is refused
+  rather than presented to that server;
+- an unpinned run (no explicit server) may still use an origin-less legacy token
+  with the built-in default, but does not rewrite `state.json` to claim an
+  origin;
+- pairing itself persists the explicit `serverUrl`; loading before a pairing
+  attempt does not rewrite the old token's origin, and `doctor` reports
+  `token_origin_mismatch` for the same conditions.
 
 ### Services
 
@@ -414,8 +430,9 @@ server, and the value is never a secret. Users can override it at any time on
 the Connect screen (**Change server**), and the choice is stored in the
 WebView's local storage. The Android build rejects cleartext traffic by default
 except for `localhost`/`127.0.0.1` servers and the app-local `tauri.localhost`
-asset origin; the Connect screen requires `https://` for any non-loopback
-server (bare LAN hosts default to https). See
+asset origin (not `::1` or other loopback aliases); the Connect screen accepts
+`http://` only for `localhost`/`127.0.0.1` and requires `https://` for every
+other server (bare LAN hosts default to https). See
 [Desktop app](desktop.md) and [Android app](android.md).
 
 ## While the agent is busy

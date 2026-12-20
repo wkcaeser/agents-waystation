@@ -262,6 +262,17 @@ it has been restored once.
 > metadata are carried forward. Back up the database first as usual; old
 > bookmarks and queue/API references continue to resolve through the alias.
 
+> **Additive recovery/runtime migrations:** `026_session_window_repair.sql`
+> adds the `session_event_coverage.needs_repair` recovery flag,
+> `027_session_event_identity_indexes.sql` adds `session_events` identity
+> indexes, `029_session_event_source_ordinal_index.sql` adds the
+> `(session_id, type, source_ordinal)` index, and
+> `028_session_runtime_source.sql` adds `session_runtime.source` (default
+> `connector`; legacy `connector_disconnected` interrupted rows are marked
+> `server`). They do not delete session events; `doctor`/`status` can inspect a
+> local Connector index from before the outbox quarantine column without
+> migrating it.
+
 There are no down migrations. Keep the previous image tagged (for example
 `docker tag waystation:production waystation:rollback-YYYYMMDD`) before an
 upgrade; the prune script never removes tagged images.
@@ -356,6 +367,8 @@ server {
 - `proxy_buffering off` and the long read timeout keep streaming replies and the
   realtime socket alive through idle periods.
 - Do not strip `Authorization` or the session cookies.
+- This example proxies only the Waystation Server; DSH Web is a separate
+  loopback service used by the Connector and is not part of this vhost.
 
 ## Native systemd
 

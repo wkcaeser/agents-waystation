@@ -26,8 +26,9 @@ root, and the Android shell loads that page.
 - On first launch the Connect screen is pre-filled with the hosted instance
   (`https://aw.wkcaeser.top`) in official builds; tap **更改 / Change server** to
   use your own. The phone must be able to reach the server over HTTPS (or over
-  `http://` when the server is the phone itself at `localhost`/`127.0.0.1`, which
-  is useful only for local testing). Use the server's HTTPS domain for a LAN
+  `http://` when the server is the phone itself at `localhost`/`127.0.0.1` —
+  not `::1` or other loopback aliases — which is useful only for local
+  testing). Use the server's HTTPS domain for a LAN
   server; a bare hostname without a scheme is completed to `https://`. The URL is
   stored in the WebView's local storage and reused on later launches.
 - After login, the WebView loads the server's web client. It is the same
@@ -40,6 +41,15 @@ root, and the Android shell loads that page.
   button and, for older servers, the 8-character code field usable — Google
   refuses OAuth inside an embedded WebView, so an expired session must not
   strand the app on the server's login form.
+- The Connect page records the trusted server origin for Android. Exit-time
+  server persistence is desktop-only; Android avoids calling `Webview::url()`
+  on Exit because the getter can block on the UI thread. Server persistence
+  requires a configured server URL and rejects login/register/portal, `/api/`,
+  `/auth/`, asset, `/sw` and local pages, so a signed-out page is never
+  repromoted as the saved server. Every OAuth callback (valid, invalid or
+  cancelled) supersedes a previous callback/exchange and pending navigation,
+  and register, Google and login async chains re-check the navigation sequence
+  after every await.
 - **Google sign-in can run in the system browser.** The Connect screen generates
   a PKCE verifier and state, opens
   `/api/v1/auth/google/start?app=android&redirect_uri=waystation://oauth/callback&code_challenge=…&code_challenge_method=S256&state=…`
@@ -48,21 +58,38 @@ root, and the Android shell loads that page.
   Google. The app exchanges the one-time code at
   `POST /api/v1/auth/app/token` and lands on
   `/auth/app/boot`, which sets the same session cookies as every other sign-in.
+  Native Google sign-in is single-flight across `remember_server`, `sign_in`
+  and token exchange, and the browser fallback runs only for the current
+  attempt.
   The verifier stays in the Connect page's local storage, so another app that
   receives the custom-scheme URL cannot redeem the code. The browser hand-off
   needs no Google SDK, OAuth client or signing-certificate registration; Play
-  services are used only by the optional native attempt described below.
+  services are used only by the optional native attempt described below. A
+  callback that arrives before the page is ready is persisted in app-private
+  `SharedPreferences` (synchronous `commit()`) with a 10-minute pending TTL,
+  clears the launch Intent data, and records a bounded set of up to 8 consumed
+  SHA-256 fingerprints kept for 24 hours so the same receipt cannot replay.
+  Delivery uses a per-handoff token, an independent 2-second watchdog and a
+  1.5-second probe fallback, waits for the exact loaded local Connect page —
+  `http://tauri.localhost/connect.html` (port 80) or
+  `tauri://localhost/connect.html` — is retried on Activity create/resume, and
+  clears the pending receipt only after the page confirms `ok` or `reload`.
 - **External links open outside the WebView.** In the remote page, http(s) links
   use the Tauri opener plugin's `open_url` command; the remote capability's
   opener grant is `opener:allow-open-url`, scoped to `http://` and `https://`
   URLs (the capability also carries only the notification permission
   check/request/notify commands injected by Tauri's Notification shim). In a
   plain web browser the same client opens a new tab/window with
-  `noopener,noreferrer`. The WebView does not navigate to external sites.
-  Top-level navigation is guarded by the same Tauri navigation plugin hook as
+  `noopener,noreferrer`. Top-level navigation is guarded by the same Tauri
+  navigation plugin hook as
   the desktop shell: http(s) targets must match the configured server origin,
   an origin explicitly authorized by the local Connect screen, or bundled local
-  pages; custom and other schemes are refused as top-level navigations.
+  pages; custom and other schemes are refused as top-level navigations. The
+  shell also checks committed page loads and replaces a disallowed top-level
+  page with the local Connect page. Because wry does not expose every
+  navigation before commit (notably POST 307/308 redirects), a disallowed
+  request can begin or briefly commit before replacement; the guard is defense
+  in depth and the remote capability/ACL remains the security boundary.
 - **Files preview in AW and save through Android's picker.** File mentions/links
   open AW's preview panel, which reads the authenticated `/api/file` route.
   Clicking a presented file card or a direct `/api/file?` link — and
@@ -83,8 +110,11 @@ permits cleartext only for `localhost`, `127.0.0.1` and the app-local asset
 origin `tauri.localhost` (the bundled Connect/settings pages are served from
 that virtual origin); every user-configured server on any other host must be
 reached over HTTPS (see the patch step below). The Connect screen enforces the
-same rule for server addresses: it rejects a non-loopback `http://` address and
-requires `https://` for LAN servers. A deployment currently served over plain
+same rule for server addresses: it accepts `http://` only for `localhost` and
+`127.0.0.1` (not `::1` or other loopback aliases) and requires `https://` for
+LAN servers. Its automatic resume falls back to the credential form after 12
+seconds even when an IPC step stalls; deliberate interaction with the
+credentials card cancels a pending auto-resume. A deployment currently served over plain
 LAN HTTP must move to TLS (or a tunnel) before Android clients can connect;
 there is no cleartext opt-out for servers in the app. For local development,
 use `http://127.0.0.1:8080` with a server on the phone/emulator, or expose an
@@ -138,8 +168,9 @@ pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
 
 - disables cleartext HTTP: it sets the generated
   `manifestPlaceholders["usesCleartextTraffic"]` to `"false"`, writes
-  `network_security_config.xml` with a cleartext allowance limited to loopback
-  and the app-local `tauri.localhost` asset origin, and applies
+  `network_security_config.xml` with a cleartext allowance limited to `localhost`
+  and `127.0.0.1` (not `::1`) plus the app-local `tauri.localhost` asset origin,
+  and applies
   `android:usesCleartextTraffic="false"` plus
   `android:networkSecurityConfig="@xml/network_security_config"` on the
   manifest `<application>`;
@@ -150,11 +181,22 @@ pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
   picker, cookie-bearing download streaming, progress/cancel and completion
   handling described above; the bridge is attached to every WebView because the
   workspace WebView is created after the Connect page;
+- verifies the feature markers `// AW_SAFE_AREA` and `// AW_DOWNLOAD_BRIDGE`
+  and reports an explicit error when expected `MainActivity` anchors (class or
+  `onCreate`) are missing instead of silently skipping the patch;
 - registers `waystation://oauth/callback` on `MainActivity` and wires the intent
   into the Connect page (`onCreate` for a cold start, `onNewIntent` while the app
-  is running; a callback that arrives before the page is ready is stored in
-  local storage for the next load); the activity already uses `singleTask`, so
-  the browser's redirect returns to the existing task.
+  is running); an early callback is persisted in app-private
+  `SharedPreferences` with a 10-minute pending TTL and synchronous `commit()`,
+  clears the launch Intent data, and carries a bounded set of up to 8 consumed
+  SHA-256 fingerprints kept for 24 hours. Delivery uses a per-handoff token,
+  an independent 2-second watchdog and a 1.5-second probe fallback, waits for
+  the loaded exact local Connect page
+  (`http://tauri.localhost/connect.html` on port 80 or
+  `tauri://localhost/connect.html`) and clears the pending receipt only after
+  the page confirms `ok`/`reload`; the
+  activity already uses `singleTask`, so the browser's redirect returns to the
+  existing task.
 
 The output is an unsigned APK under
 `src/apps/shell-desktop/src-tauri/gen/android/app/build/outputs/apk/`. Sign it
@@ -252,7 +294,8 @@ described in [Development](development.md#version-policy).
   not deliver notifications while the app is not running.
 - No Connector sidecar on Android; the phone is a viewer/controller, not a host.
 - No cleartext for LAN servers: `http://` is accepted only for
-  `localhost`/`127.0.0.1` server addresses (the WebView additionally permits
+  `localhost`/`127.0.0.1` server addresses, not `::1` or other loopback aliases
+  (the WebView additionally permits
   cleartext only for its own bundled `tauri.localhost` asset origin), so a
   legacy plain-HTTP LAN deployment needs TLS or a tunnel (or local port
   forwarding for development).
