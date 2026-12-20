@@ -196,6 +196,28 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 	if hasOrphans {
 		return true, nil
 	}
+	// A terminal boundary without its start (for example a step/end or
+	// turn/end left behind when a connector identity migration's new start
+	// boundary was rejected) materializes as an empty completed turn in the
+	// client. Rebuild the window from the native session.
+	var hasOrphanEnds bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM session_events e
+		WHERE e.session_id=$1 AND (
+			(e.type=$2 AND e.turn_id<>'' AND NOT EXISTS (
+				SELECT 1 FROM session_events st
+				WHERE st.session_id=e.session_id AND st.type=$3 AND st.turn_id=e.turn_id))
+			OR
+			(e.type=$4 AND e.step_id<>'' AND NOT EXISTS (
+				SELECT 1 FROM session_events st
+				WHERE st.session_id=e.session_id AND st.type=$5 AND st.step_id=e.step_id))
+		)
+	)`, sessionID, eventTurnEnd, eventTurnStart, eventStepEnd, eventStepStart).Scan(&hasOrphanEnds); err != nil {
+		return false, err
+	}
+	if hasOrphanEnds {
+		return true, nil
+	}
 	// A closed turn that still receives events after its turn/end is a damaged
 	// window: the Connector folded a synthetic continuation turn (no human user
 	// message) into the previous turn. The client stops rendering at turn/end,
@@ -304,6 +326,18 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 		      SELECT 1 FROM session_events e
 		      JOIN session_turn_index t ON t.session_id=e.session_id AND t.turn_id=e.turn_id
 		      WHERE e.session_id=s.id AND t.status<>'open' AND t.end_seq>0 AND e.seq>t.end_seq
+		    )
+		    OR EXISTS (
+		      SELECT 1 FROM session_events e
+		      WHERE e.session_id=s.id AND (
+		        (e.type='turn/end' AND e.turn_id<>'' AND NOT EXISTS (
+		          SELECT 1 FROM session_events st
+		          WHERE st.session_id=e.session_id AND st.type='turn/start' AND st.turn_id=e.turn_id))
+		        OR
+		        (e.type='step/end' AND e.step_id<>'' AND NOT EXISTS (
+		          SELECT 1 FROM session_events st
+		          WHERE st.session_id=e.session_id AND st.type='step/start' AND st.step_id=e.step_id))
+		      )
 		    )
 		    OR EXISTS (
 		      SELECT 1 FROM session_turn_index o

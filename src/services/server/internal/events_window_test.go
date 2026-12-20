@@ -226,6 +226,47 @@ func TestSessionWindowNeedsRepairDetectsEventsAfterClosedTurnEnd(t *testing.T) {
 	}
 }
 
+// TestSessionWindowNeedsRepairDetectsOrphanEndBoundaries covers a legacy
+// window damaged by an identity-migration replay: a step/end or turn/end with
+// no matching start renders as an empty completed turn until it is rebuilt.
+func TestSessionWindowNeedsRepairDetectsOrphanEndBoundaries(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	store.SetEventRetainTurns(2)
+	ctx := context.Background()
+	for turn := 1; turn <= 2; turn++ {
+		events := ev2TurnEvents(turn, 1_700_000_000_000, true)
+		for index, event := range events {
+			event.SourceOrdinal = fmt.Sprintf("%020d:%03d", turn*100, 10+index*10)
+		}
+		ev2Ingest(t, store, hostID, sessionID, events, turn == 1)
+	}
+	var latest int64
+	if err := store.pool.QueryRow(ctx, `SELECT latest_seq FROM agent_sessions WHERE id=$1`, sessionID).Scan(&latest); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.pool.Exec(ctx, `INSERT INTO session_events
+		(session_id,seq,event_id,type,ts,turn_id,step_id,data,ignorable,source_ordinal)
+		VALUES ($1,$2,'ev-orphan-end',$3,now(),'turn-orphan','',$4::jsonb,false,'')`,
+		sessionID, latest+1, eventTurnEnd, `{"type":"turn/end","body":{"turnEnd":{"reason":"completed","turnIndex":1}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs, err := store.SessionWindowNeedsRepair(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needs {
+		t.Fatal("a turn/end without its turn/start must mark the window damaged")
+	}
+	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].SessionID != sessionID || candidates[0].UserID != userID {
+		t.Fatalf("repair candidates = %+v, want session %s for user %s", candidates, sessionID, userID)
+	}
+}
+
 func TestSessionWindowRepairRestoresMissingCompleteTurn(t *testing.T) {
 	store, userID, hostID, sessionID := ev2TestFixture(t)
 	store.SetEventRetainTurns(2)

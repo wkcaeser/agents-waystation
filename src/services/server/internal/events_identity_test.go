@@ -88,3 +88,65 @@ func TestIngestIdentityGuardDoesNotBlockOtherTypesAtSamePosition(t *testing.T) {
 		t.Fatalf("different type at same ordinal = %d written, %d conflicts; want 1/0", len(result.Written), result.IdentityConflicts)
 	}
 }
+
+// TestIngestDropsOrphanEndsWhenMigratedStartsAreRejected reproduces the
+// production symptom where a connector identity migration replays an old turn
+// with new stable ids: the new turn/start and message are dropped as identity
+// conflicts, but a trailing unknown native item shifts the new turn/end to a
+// fresh source ordinal. Without dropping the rejected turn's dependants, that
+// orphan turn/end was appended and the client rendered a second empty
+// "completed" turn below the real answer.
+func TestIngestDropsOrphanEndsWhenMigratedStartsAreRejected(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	const ts = 1_700_000_000_000
+
+	oldTurn := ev2TurnEvents(1, ts, true)
+	oldOrdinals := []string{"10:10", "10:40", "10:30", "10:90"}
+	for index := range oldTurn {
+		oldTurn[index].SourceOrdinal = oldOrdinals[index]
+	}
+	if first := ev2Ingest(t, store, hostID, sessionID, oldTurn, false); len(first.Written) != 4 {
+		t.Fatalf("initial ingest = %d written, want 4", len(first.Written))
+	}
+
+	// The replayed start/message ids change and conflict at their old native
+	// positions; the new closing boundary moves to a fresh ordinal because a
+	// trailing unknown native item (cost-state/last-prompt style) was added.
+	newStart := ev2TurnStart("stable-start", "turn-new", 1, ts)
+	newStart.SourceOrdinal = "10:10"
+	newMessage := ev2AssistantMessage("stable-assistant", "turn-new", "msg-1", "answer", ts)
+	newMessage.SourceOrdinal = "10:30"
+	trailing := ev2UnknownNative("unknown-trailing", ts, true)
+	trailing.SourceOrdinal = "11:80"
+	newEnd := ev2TurnEnd("stable-end", "turn-new", 1, turnReasonCompleted, ts)
+	newEnd.SourceOrdinal = "11:90"
+
+	result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{
+		newStart, newMessage, trailing, newEnd,
+	}, false)
+	if result.IdentityConflicts != 3 {
+		t.Fatalf("identity conflicts = %d, want 3 (turn/start, assistant, turn/end)", result.IdentityConflicts)
+	}
+	if len(result.Written) != 1 || result.Written[0].GetEventId() != "unknown-trailing" {
+		t.Fatalf("written = %d events, want only the trailing unknown native event", len(result.Written))
+	}
+	if count, err := store.SessionEventsCount(ctx, sessionID); err != nil || count != 5 {
+		t.Fatalf("event count = %d, err=%v; want 5 (old turn + trailing unknown)", count, err)
+	}
+	var orphanTurns int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM session_events
+		WHERE session_id=$1 AND type=$2 AND turn_id='turn-new'`, sessionID, eventTurnEnd).Scan(&orphanTurns); err != nil {
+		t.Fatal(err)
+	}
+	if orphanTurns != 0 {
+		t.Fatalf("orphan turn/end rows = %d, want 0", orphanTurns)
+	}
+
+	// A later batch carrying only a stray terminal boundary is also dropped.
+	stray := ev2TurnEnd("stray-end", "turn-never-started", 1, turnReasonCompleted, ts)
+	stray.SourceOrdinal = "12:90"
+	if strayResult := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{stray}, false); len(strayResult.Written) != 0 || strayResult.IdentityConflicts != 1 {
+		t.Fatalf("stray turn/end = %d written, %d conflicts; want 0/1", len(strayResult.Written), strayResult.IdentityConflicts)
+	}
+}

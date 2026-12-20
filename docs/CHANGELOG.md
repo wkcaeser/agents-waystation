@@ -32,6 +32,14 @@ authentication and client reliability without changing the WTP v2 wire shape.
   revert to queued instead of disappearing. Command results are applied only
   for the reporting Connector's Host and user; host-file stat waiters are
   always cleaned up; a failed subscribe releases priming.
+- **Boundary migration safety.** A connector identity-scheme replay can
+  introduce new-id start events that conflict with retained rows while a
+  closing boundary moves to a fresh source ordinal. The Server now drops
+  events belonging to a rejected turn/step start and rejects orphan
+  `step/end`/`turn/end` boundaries whose start is absent; the client fold
+  ignores stray terminal events instead of synthesizing an empty completed
+  turn, and orphan-end windows are marked damaged and re-materialized from the
+  native session.
 - **Authentication, rate limits and transport hardening.** Portal login and
   registration form posts now share the API's per-IP rate-limit scopes, the
   Connector WebSocket accepts only `Authorization: Bearer` (the legacy

@@ -34,6 +34,40 @@ describe("foldSession", () => {
     expect(vm.runtime.state).toBe("idle");
   });
 
+  it("ignores stray step/end and turn/end boundaries that have no matching start", () => {
+    // A connector identity-scheme replay can leave a new step/end and turn/end
+    // whose start boundaries were rejected as duplicates. They must not be
+    // synthesized into an empty completed turn (which rendered a second
+    // "已完成，用时 1 秒" row below the real answer).
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "turn-a" }),
+      fx.userMessageEvent(2, "question", { turnId: "turn-a", rpcId: "rpc-1" }),
+      fx.stepStartEvent(3, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.assistantMessageEvent(4, "answer", { turnId: "turn-a", stepId: "step-a", messageId: "msg-a" }),
+      fx.stepEndEvent(5, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.turnEndEvent(6, 0, "completed", { turnId: "turn-a" }),
+      fx.stepEndEvent(7, 1, 1, { turnId: "turn-b", stepId: "step-b" }),
+      fx.turnEndEvent(8, 1, "completed", { turnId: "turn-b" }),
+    ]);
+
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.turnId).toBe("turn-a");
+    expect(vm.turns[0]!.status).toBe("completed");
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+  });
+
+  it("does not create a step from a step/end with an unknown step id", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "turn-a" }),
+      fx.stepStartEvent(2, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.stepEndEvent(3, 0, 0, { turnId: "turn-a", stepId: "step-missing" }),
+      fx.turnEndEvent(4, 0, "completed", { turnId: "turn-a" }),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+    expect(vm.turns[0]!.steps[0]!.stepId).toBe("step-a");
+  });
+
   it("streams assistant deltas and lets assistant/message settle the same message_id", () => {
     const base = [
       fx.turnStartEvent(1, 0, { turnId: "t" }),

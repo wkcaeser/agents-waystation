@@ -415,6 +415,36 @@ export function foldSession(
   };
 
   /**
+   * Find the existing turn a terminal event belongs to. Terminal events never
+   * create a turn: a stray `turn/end`/`step/end` without a matching start is
+   * left over from an identity-scheme replay and must not become an empty
+   * completed turn in the transcript. Legacy events without a turn id fall back
+   * to the ordinal hint or the most recent turn.
+   */
+  const existingTurnForEnd = (event: ConversationEvent): TurnAcc | null => {
+    if (event.turnId) return turnByKey.get(event.turnId) ?? null;
+    const hint = turnIndexHint(event);
+    if (hint !== null) {
+      for (const candidate of turns) {
+        if (candidate.index === hint) return candidate;
+      }
+    }
+    return lastTurnRef.current;
+  };
+
+  /** Find the existing step a terminal event belongs to without creating one. */
+  const existingStepForEnd = (turn: TurnAcc, event: ConversationEvent): StepAcc | null => {
+    const naturalId = event.stepId;
+    if (naturalId) return turn.stepByKey.get(naturalId) ?? null;
+    const hint = stepIndexHint(event);
+    if (hint === null) return null;
+    for (const candidate of turn.steps) {
+      if (candidate.index === hint) return candidate;
+    }
+    return null;
+  };
+
+  /**
    * A live-streamed DSH attempt publishes deltas under the provisional id
    * `stream:<turnId>:<stepId>`; the durable assistant/message settlement then
    * carries the log's real message id. Adopt the provisional message into the
@@ -612,7 +642,8 @@ export function foldSession(
         break;
       }
       case "turnEnd": {
-        const turn = ensureTurn(event);
+        const turn = existingTurnForEnd(event);
+        if (turn === null) break;
         turn.index = body.event.value.turnIndex;
         turn.indexKnown = true;
         turn.status = turnStatusFromReason(body.event.value.reason);
@@ -635,8 +666,9 @@ export function foldSession(
         break;
       }
       case "stepEnd": {
-        const turn = ensureTurn(event);
-        const step = ensureStep(turn, event);
+        const turn = existingTurnForEnd(event);
+        if (turn === null) break;
+        const step = existingStepForEnd(turn, event);
         if (step) {
           step.status = "ended";
           step.index = body.event.value.stepIndex;

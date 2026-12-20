@@ -502,6 +502,13 @@ ignorable placeholder for native records the adapter cannot map).
   missing. The Server resets and re-materializes such a window from the native
   session when the Host Connector comes online or a client subscribes;
   `latest_seq` never moves backwards.
+- Terminal `turn/end` and `step/end` events must reference a start retained in
+  the log or accepted earlier in the same batch. The ingest guard drops a
+  terminal boundary whose start is missing (and drops events belonging to a
+  turn/step start that it rejected as an identity-scheme conflict), the client
+  fold ignores stray terminal events instead of synthesizing an empty turn,
+  and a retained window containing an orphan end is treated as damaged and
+  re-materialized from the native session.
 - Older history is relayed from the Connector's native session on demand
   (`history.relay.v1`) and is never persisted by the Server. A `fetch` below the
   window is numbered below the live seq space and streamed through; it is not a

@@ -498,18 +498,32 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 			}
 			if len(existingIdentities) > 0 {
 				accepted := make(map[string]string, len(existingIdentities))
+				rejectedTurns := map[string]struct{}{}
+				rejectedSteps := map[string]struct{}{}
 				filtered := unique[:0]
 				for _, event := range unique {
 					typ := event.GetType()
 					ordinal := strings.TrimSpace(event.GetSourceOrdinal())
 					if ordinal != "" && eventHasNativeIdentity(typ) {
 						key := typ + "\x00" + ordinal
+						conflict := false
 						if existingID, ok := existingIdentities[key]; ok && existingID != event.GetEventId() {
-							result.IdentityConflicts++
-							continue
+							conflict = true
+						} else if firstID, ok := accepted[key]; ok && firstID != event.GetEventId() {
+							conflict = true
 						}
-						if firstID, ok := accepted[key]; ok && firstID != event.GetEventId() {
+						if conflict {
 							result.IdentityConflicts++
+							if typ == eventTurnStart {
+								if id := strings.TrimSpace(event.GetTurnId()); id != "" {
+									rejectedTurns[id] = struct{}{}
+								}
+							}
+							if typ == eventStepStart {
+								if id := strings.TrimSpace(event.GetStepId()); id != "" {
+									rejectedSteps[id] = struct{}{}
+								}
+							}
 							continue
 						}
 						accepted[key] = event.GetEventId()
@@ -517,8 +531,125 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 					filtered = append(filtered, event)
 				}
 				unique = filtered
+				// A rejected start boundary means the new-id form of that
+				// turn/step is not being introduced. Drop its dependent events
+				// (members, step/end, turn/end) in this batch too; otherwise a
+				// closing boundary with a shifted ordinal would append an
+				// orphan empty turn to the retained window.
+				if len(rejectedTurns) > 0 || len(rejectedSteps) > 0 {
+					filtered = unique[:0]
+					for _, event := range unique {
+						turnID := strings.TrimSpace(event.GetTurnId())
+						stepID := strings.TrimSpace(event.GetStepId())
+						_, turnRejected := rejectedTurns[turnID]
+						_, stepRejected := rejectedSteps[stepID]
+						if (turnID != "" && turnRejected) || (stepID != "" && stepRejected) {
+							result.IdentityConflicts++
+							continue
+						}
+						filtered = append(filtered, event)
+					}
+					unique = filtered
+				}
 			}
 		}
+	}
+
+	// Terminal boundaries must reference a turn/step started in the retained
+	// log or earlier in this same batch. A stray step/end or turn/end without
+	// its start (for example a migrated boundary whose start was rejected
+	// above) would otherwise materialize as an empty completed turn in the
+	// client.
+	if len(unique) > 0 {
+		existingTurnStarts := map[string]struct{}{}
+		existingStepStarts := map[string]struct{}{}
+		wantedTurns := map[string]struct{}{}
+		wantedSteps := map[string]struct{}{}
+		for _, event := range unique {
+			switch event.GetType() {
+			case eventTurnEnd:
+				if id := strings.TrimSpace(event.GetTurnId()); id != "" {
+					wantedTurns[id] = struct{}{}
+				}
+			case eventStepEnd:
+				if id := strings.TrimSpace(event.GetStepId()); id != "" {
+					wantedSteps[id] = struct{}{}
+				}
+			}
+		}
+		if len(wantedTurns) > 0 {
+			ids := make([]string, 0, len(wantedTurns))
+			for id := range wantedTurns {
+				ids = append(ids, id)
+			}
+			rows, err := tx.Query(ctx, `SELECT turn_id FROM session_events
+				WHERE session_id=$1 AND type=$2 AND turn_id = ANY($3)`, sessionID, eventTurnStart, ids)
+			if err != nil {
+				return result, err
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return result, err
+				}
+				existingTurnStarts[id] = struct{}{}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return result, err
+			}
+		}
+		if len(wantedSteps) > 0 {
+			ids := make([]string, 0, len(wantedSteps))
+			for id := range wantedSteps {
+				ids = append(ids, id)
+			}
+			rows, err := tx.Query(ctx, `SELECT step_id FROM session_events
+				WHERE session_id=$1 AND type=$2 AND step_id = ANY($3)`, sessionID, eventStepStart, ids)
+			if err != nil {
+				return result, err
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return result, err
+				}
+				existingStepStarts[id] = struct{}{}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return result, err
+			}
+		}
+		filtered := unique[:0]
+		for _, event := range unique {
+			switch event.GetType() {
+			case eventTurnStart:
+				if id := strings.TrimSpace(event.GetTurnId()); id != "" {
+					existingTurnStarts[id] = struct{}{}
+				}
+			case eventStepStart:
+				if id := strings.TrimSpace(event.GetStepId()); id != "" {
+					existingStepStarts[id] = struct{}{}
+				}
+			case eventTurnEnd:
+				id := strings.TrimSpace(event.GetTurnId())
+				if _, ok := existingTurnStarts[id]; id == "" || !ok {
+					result.IdentityConflicts++
+					continue
+				}
+			case eventStepEnd:
+				id := strings.TrimSpace(event.GetStepId())
+				if _, ok := existingStepStarts[id]; id == "" || !ok {
+					result.IdentityConflicts++
+					continue
+				}
+			}
+			filtered = append(filtered, event)
+		}
+		unique = filtered
 	}
 
 	pending := make([]ingestedEvent, 0, len(unique))
