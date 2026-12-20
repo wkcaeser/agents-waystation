@@ -400,8 +400,9 @@ packages point at the hosted instance; a fork sets the variable to its own
 server, and the value is never a secret. Users can override it at any time on
 the Connect screen (**Change server**), and the choice is stored in the
 WebView's local storage. The Android build rejects cleartext traffic by default
-except for `localhost`/`127.0.0.1`; the Connect screen requires `https://` for
-any non-loopback server (bare LAN hosts default to https). See
+except for `localhost`/`127.0.0.1` servers and the app-local `tauri.localhost`
+asset origin; the Connect screen requires `https://` for any non-loopback
+server (bare LAN hosts default to https). See
 [Desktop app](desktop.md) and [Android app](android.md).
 
 ## While the agent is busy

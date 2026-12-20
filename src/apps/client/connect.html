@@ -480,11 +480,12 @@
         return true;
       };
 
-      // Plain http is allowed only for the two loopback spellings the Android
-      // network security config exempts (localhost and 127.0.0.1). Anything
+      // Plain http is allowed only for the two loopback spellings used for
+      // local servers (localhost and 127.0.0.1). Anything
       // else, including LAN addresses and other loopback aliases, must use
       // https so credentials and session cookies never cross a network in
-      // cleartext.
+      // cleartext. Android's network security config also permits only its
+      // app-local tauri.localhost asset origin for the bundled pages.
       function isLoopbackHost(value) {
         var raw = String(value || '').trim().toLowerCase();
         if (!raw) return false;

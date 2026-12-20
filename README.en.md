@@ -192,8 +192,9 @@ deep link (`waystation://oauth/callback`); downloads use the system **save as**
 picker. Official packages point at the hosted instance by default, and the
 Connect screen (below) accepts any other server address.
 
-Android builds disable cleartext traffic by default: only `localhost` and
-`127.0.0.1` may use `http://`. The Connect screen rejects a non-loopback
+Android builds disable cleartext traffic by default: the platform policy allows
+`http://` only for `localhost`/`127.0.0.1` servers and the app-local
+`tauri.localhost` asset origin (bundled pages). The Connect screen rejects a non-loopback
 `http://` address, and a bare LAN hostname is completed to `https://`. Deployments
 that used plain LAN `http://` must move to TLS or a tunnel; for local
 development use `http://127.0.0.1:8080` (the phone/emulator itself) or an HTTPS

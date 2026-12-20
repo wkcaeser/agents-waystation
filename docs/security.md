@@ -190,10 +190,12 @@ counter. Otherwise the counters live in memory per process.
   written mode 0600.
 - The Android build disables cleartext traffic by default
   (`android:usesCleartextTraffic="false"` plus a generated
-  `network_security_config` whose only cleartext allowance is `localhost` and
-  `127.0.0.1`). The Connect screen rejects non-loopback `http://` addresses,
-  requires HTTPS for LAN servers and defaults bare LAN hostnames to https.
-  Legacy LAN `http://` deployments must move to TLS or a tunnel.
+  `network_security_config` whose cleartext allowance is limited to `localhost`,
+  `127.0.0.1` and the app-local virtual asset origin `tauri.localhost` that
+  serves the bundled Connect/settings pages). The Connect screen rejects
+  non-loopback `http://` server addresses, requires HTTPS for LAN servers and
+  defaults bare LAN hostnames to https. Legacy LAN `http://` deployments must
+  move to TLS or a tunnel.
 
 ## Attachments and file access
 

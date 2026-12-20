@@ -73,13 +73,16 @@ root, and the Android shell loads that page.
 
 Builds **disable cleartext HTTP by default**. The generated Android manifest sets
 `android:usesCleartextTraffic="false"` and a generated `network_security_config`
-permits cleartext only for `localhost` and `127.0.0.1`; every other host must be
+permits cleartext only for `localhost`, `127.0.0.1` and the app-local asset
+origin `tauri.localhost` (the bundled Connect/settings pages are served from
+that virtual origin); every user-configured server on any other host must be
 reached over HTTPS (see the patch step below). The Connect screen enforces the
-same rule: it rejects a non-loopback `http://` address and requires `https://`
-for LAN servers. A deployment currently served over plain LAN HTTP must move to
-TLS (or a tunnel) before Android clients can connect; there is no cleartext
-opt-out in the app. For local development, use `http://127.0.0.1:8080` with a
-server on the phone/emulator, or expose an HTTPS tunnel.
+same rule for server addresses: it rejects a non-loopback `http://` address and
+requires `https://` for LAN servers. A deployment currently served over plain
+LAN HTTP must move to TLS (or a tunnel) before Android clients can connect;
+there is no cleartext opt-out for servers in the app. For local development,
+use `http://127.0.0.1:8080` with a server on the phone/emulator, or expose an
+HTTPS tunnel.
 
 ## Prerequisites
 
@@ -129,8 +132,9 @@ pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
 
 - disables cleartext HTTP: it sets the generated
   `manifestPlaceholders["usesCleartextTraffic"]` to `"false"`, writes
-  `network_security_config.xml` with a loopback-only cleartext allowance, and
-  applies `android:usesCleartextTraffic="false"` plus
+  `network_security_config.xml` with a cleartext allowance limited to loopback
+  and the app-local `tauri.localhost` asset origin, and applies
+  `android:usesCleartextTraffic="false"` plus
   `android:networkSecurityConfig="@xml/network_security_config"` on the
   manifest `<application>`;
 - installs the Waystation "AW" launcher icons from
@@ -242,8 +246,10 @@ described in [Development](development.md#version-policy).
   not deliver notifications while the app is not running.
 - No Connector sidecar on Android; the phone is a viewer/controller, not a host.
 - No cleartext for LAN servers: `http://` is accepted only for
-  `localhost`/`127.0.0.1`, so a legacy plain-HTTP LAN deployment needs TLS or a
-  tunnel (or local port forwarding for development).
+  `localhost`/`127.0.0.1` server addresses (the WebView additionally permits
+  cleartext only for its own bundled `tauri.localhost` asset origin), so a
+  legacy plain-HTTP LAN deployment needs TLS or a tunnel (or local port
+  forwarding for development).
 - The UI is Chinese-first (`zh-CN`); English coverage is partial.
 - Downloads are written to the destination chosen in the system "save as" picker
   (falling back to `DownloadManager`'s public `Download/` directory), not to the

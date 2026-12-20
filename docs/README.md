@@ -34,7 +34,8 @@ task you are trying to finish.
   records best-effort, user-scoped audit events (no retention job or admin-wide
   view yet, and failed-login rows are not listable). The desktop content WebView
   is navigation-guarded and its remote Tauri capability is only the scoped
-  `opener:allow-open-url` grant; Android disables cleartext except for loopback.
+  `opener:allow-open-url` grant; Android disables cleartext except for loopback
+  and its app-local `tauri.localhost` asset origin.
 - **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
   browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
   `scripts/vendor-dsh.mjs` re-mirrors that tree, applies the recorded patches

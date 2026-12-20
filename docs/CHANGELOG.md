@@ -126,7 +126,8 @@ authentication and client reliability without changing the WTP v2 wire shape.
   the Connector and requires an explicit reconnect or re-pair, and
   settings/pairing files are written 0600. Android rejects
   cleartext by default through a generated `network_security_config` that
-  permits `http://` only for `localhost`/`127.0.0.1` and sets
+  permits `http://` only for `localhost`/`127.0.0.1` servers and the app-local
+  `tauri.localhost` asset origin (bundled pages), and sets
   `usesCleartextTraffic=false`; the Connect screen rejects non-loopback
   `http://`, requires HTTPS for LAN servers and defaults bare LAN hosts to
   https. LAN `http://` deployments must move to TLS or a tunnel.

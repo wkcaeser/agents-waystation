@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Harden the generated Android project: disable cleartext HTTP by default and
-// permit it only for loopback hosts (localhost / 127.0.0.1) via a generated
-// network security config. Non-loopback servers must use HTTPS; connect.html
-// enforces the same rule and Android's cleartext policy backs it up.
+// permit it only for loopback server hosts (localhost / 127.0.0.1) plus Tauri's
+// app-local asset origin (http://tauri.localhost, which serves the bundled
+// Connect/settings pages) via a generated network security config.
+// Non-loopback servers must use HTTPS; connect.html enforces that rule for
+// user-entered servers and Android's cleartext policy backs it up.
 //
 // Tauri's template defines `manifestPlaceholders["usesCleartextTraffic"]` in
 // build.gradle.kts (false for release) and the manifest only carries the
@@ -47,13 +49,17 @@ console.log(`android-patch-manifest: disabled cleartext traffic in ${gradle}`);
 
 // Android Network Security Config: deny cleartext globally, allow it only for
 // loopback so `http://127.0.0.1:8080` and `http://localhost:8080` still work for
-// local testing. A LAN server must be reached over HTTPS.
+// local testing, and for Tauri's virtual app-asset origin `tauri.localhost`
+// (bundled Connect/settings pages and the unauthenticated app return URL). The
+// latter is served by the app itself, not a network destination; a LAN server
+// must be reached over HTTPS.
 const networkConfig = `<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">tauri.localhost</domain>
     </domain-config>
 </network-security-config>
 `;
@@ -62,7 +68,7 @@ mkdirSync(resXmlDir, { recursive: true });
 const networkConfigPath = join(resXmlDir, "network_security_config.xml");
 if (!existsSync(networkConfigPath) || readFileSync(networkConfigPath, "utf8") !== networkConfig) {
   writeFileSync(networkConfigPath, networkConfig);
-  console.log(`android-patch-manifest: wrote loopback-only cleartext policy to ${networkConfigPath}`);
+  console.log(`android-patch-manifest: wrote local-only cleartext policy (loopback + tauri.localhost) to ${networkConfigPath}`);
 }
 
 function setAttributeOnApplication(xml, name, value) {

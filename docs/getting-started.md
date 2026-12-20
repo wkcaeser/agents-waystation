@@ -261,7 +261,8 @@ new tab.
 - **Android**: a viewer/controller shell. It does **not** run a Connector or scan
   files on the phone. Serve the server over HTTPS for a LAN address (the app
   rejects cleartext except `http://localhost`/`http://127.0.0.1`, and
-  `127.0.0.1` on a phone means the phone itself). File cards and `/api/file`
+  `127.0.0.1` on a phone means the phone itself; the platform also allows only
+  its own bundled `tauri.localhost` asset origin). File cards and `/api/file`
   links open the system **save as** picker.
 
 Both shells load the server's web client, so server and web-client updates appear

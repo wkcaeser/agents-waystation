@@ -64,7 +64,7 @@
   仅限定的 `opener:allow-open-url` 授权（移除了 `core:default` 和 `notification:default`）。Connector 自动启动/配对要求
   内容页源站等于已配置服务器，并使用外壳自有的 `connector-pairing.json`（0600）记录，确保已存令牌只用于签发它的服务器；
   更改服务器会停止 Connector，且需要显式重连或重新配对；设置和配对文件以 0600 写入。Android 通过生成的 `network_security_config` 默认拒绝明文传输，
-  仅允许 `localhost`/`127.0.0.1` 使用 `http://`，并设置 `usesCleartextTraffic=false`；连接页拒绝非环回 `http://`，
+  仅允许 `localhost`/`127.0.0.1` 服务器和应用本地 `tauri.localhost` 资源源站（内置页面）使用 `http://`，并设置 `usesCleartextTraffic=false`；连接页拒绝非环回 `http://`，
   局域网服务器必须使用 HTTPS，未写协议的局域网主机默认补全为 https。局域网 `http://` 部署必须迁移到 TLS 或隧道。
 - **构建、第三方依赖完整性和 CI。** 生产客户端构建在首屏 gzip 超过 2 MB 时以非零状态退出，除非传入
   `--allow-budget-overrun`；`--dev` 只发出警告。随项目分发的 DSH 最终源码树记录在 `vendor/dsh/INTEGRITY.json`，

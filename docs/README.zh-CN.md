@@ -24,7 +24,7 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
 - **安全与审计。** 设备被撤销后其访问令牌立即失效；门户登录/注册表单与 API 共用限流；Connector WebSocket
   只接受 Authorization Bearer 令牌；推送端点必须是白名单推送服务主机上的 https 地址。Server 尽力记录按用户限定的审计事件
   （尚无保留清理任务或管理员全局视图，登录失败行不可通过 API 查看）。桌面内容 WebView 带导航限制，其远程 Tauri 能力
-  仅授予限定范围的 `opener:allow-open-url`；Android 除环回主机外禁用明文传输。
+  仅授予限定范围的 `opener:allow-open-url`；Android 除环回主机和应用本地 `tauri.localhost` 资源源站外禁用明文传输。
 - **Web 客户端。** 在 `src/apps/client/vendor/dsh` 嵌入随项目维护的 DeepSeek Harness Web
   `0.3.0-rc.3`（28 个浏览器包和一个 Vite 外壳）。`scripts/vendor-dsh.mjs` 重新镜像该源码树、应用已记录的补丁并写入
   `vendor/dsh/INTEGRITY.json`；每次构建都会离线校验该清单，生产构建首屏 gzip 超过 2 MB 时默认失败

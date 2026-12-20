@@ -234,9 +234,10 @@ viewer/controller only.
   empty list: it has no Connector sidecar and is a viewer/controller. It starts
   on a local Connect screen and then loads the configured Server's web client.
   Android's generated manifest and network security config disable cleartext
-  traffic by default, allowing `http://` only for loopback hosts; the Connect
-  screen rejects non-loopback `http://`, requires HTTPS for LAN servers and
-  defaults bare LAN hosts to https.
+  traffic by default, allowing `http://` only for loopback server hosts and the
+  app-local `tauri.localhost` asset origin that serves the bundled pages; the
+  Connect screen rejects non-loopback `http://`, requires HTTPS for LAN servers
+  and defaults bare LAN hosts to https.
 - Both shells are optional. A browser is a complete client.
 
 ## Harness model: Native Stores and drivers
@@ -586,8 +587,9 @@ is no separate audit retention or export job.
   Connector when the content origin matches the configured server; a stored
   token is reused only when the shell-owned pairing record names the same
   server. Settings and pairing files are 0600.
-- The Android build disables cleartext traffic except for loopback, and the
-  Connect screen requires HTTPS for non-loopback servers.
+- The Android build disables cleartext traffic except for loopback server hosts
+  and its app-local `tauri.localhost` asset origin, and the Connect screen
+  requires HTTPS for non-loopback servers.
 - Child agent and ACP processes get a filtered environment without
   `WAYSTATION_*` variables, so control-plane credentials are not exposed to
   prompts or tools.

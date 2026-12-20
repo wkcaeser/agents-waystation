@@ -150,8 +150,9 @@ Android 的 Google 登录使用系统浏览器和 PKCE deep link
 （`waystation://oauth/callback`）返回应用；下载使用系统“另存为”选择器。官方安装包
 默认指向托管实例，Connect 页面（下图）可填写任意其他 Server 地址。
 
-Android 构建默认禁用明文传输，只有 `localhost` 和 `127.0.0.1` 允许使用 `http://`；
-连接页会拒绝非环回的 `http://` 地址，未写协议的局域网主机默认补全为 `https://`。
+Android 构建默认禁用明文传输，平台策略只对 `localhost`/`127.0.0.1` 服务器和
+应用内置页面的本地资源源站 `tauri.localhost` 允许 `http://`；
+连接页会拒绝非环回的 `http://` 服务器地址，未写协议的局域网主机默认补全为 `https://`。
 原先通过局域网 `http://` 部署的实例需要改用 TLS 或隧道，本地开发可使用
 `http://127.0.0.1:8080`（指手机/模拟器自身）或 HTTPS 隧道。
 
