@@ -262,6 +262,43 @@ func TestACPCreateSendNormalizesUpdates(t *testing.T) {
 	}
 }
 
+func TestACPSendWithMessageIDUsesAdoptedUserItemAndLastMessage(t *testing.T) {
+	adapter, root := newFakeACPAdapter(t, "message_id", ACPAdapterOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := adapter.CreateSession(ctx, root, "message-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := adapter.Send(ctx, session.NativeSessionID, "hello", "cm-message-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUserID := "acp:" + session.SessionID + ":user:msg:user-1"
+	if result.UserMessageItemID != wantUserID {
+		t.Fatalf("UserMessageItemID = %q, want %q", result.UserMessageItemID, wantUserID)
+	}
+	if result.LastMessage != "Hi there" {
+		t.Fatalf("LastMessage = %q, want Hi there", result.LastMessage)
+	}
+	snapshot := adapter.Session(session.NativeSessionID)
+	if snapshot == nil {
+		t.Fatal("session snapshot missing")
+	}
+	foundUser := false
+	for _, item := range snapshot.Items {
+		if item.ItemID == wantUserID {
+			foundUser = true
+		}
+		if item.ItemID == "acp:"+session.SessionID+":user:1" {
+			t.Fatalf("stale positional optimistic user item survived: %+v", item)
+		}
+	}
+	if !foundUser {
+		t.Fatalf("adopted user item %q not found in snapshot", wantUserID)
+	}
+}
+
 func TestACPListLoadResume(t *testing.T) {
 	adapter, _ := newFakeACPAdapter(t, "full", ACPAdapterOptions{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

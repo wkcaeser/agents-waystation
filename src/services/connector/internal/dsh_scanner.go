@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 const dshSupportedSessionVersion = 4
@@ -427,6 +428,19 @@ func (s *DSHScanner) scanFile(ctx context.Context, path string) (*ParsedSession,
 	s.updatePathMaps(updated)
 	s.setClassification(updated, subagent)
 	return updated, true, nil
+}
+
+// RefreshSession re-reads one cached DSH session file and returns its latest
+// snapshot. Callers serialize with scanner scans (the Runtime holds scanMu).
+func (s *DSHScanner) RefreshSession(ctx context.Context, session *ParsedSession) *ParsedSession {
+	if s == nil || session == nil || strings.TrimSpace(session.Path) == "" {
+		return nil
+	}
+	updated, _, err := s.scanFile(ctx, session.Path)
+	if err != nil || updated == nil {
+		return nil
+	}
+	return updated
 }
 
 func (s *DSHScanner) updatePathMaps(session *ParsedSession) {

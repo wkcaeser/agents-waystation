@@ -177,16 +177,32 @@ func listSessionsReadOnly(stateDir string, limit int, harness string) ([]session
 }
 
 func readOutboxCount(stateDir string) (int, bool) {
+	count, _, ok := readOutboxCounts(stateDir)
+	return count, ok
+}
+
+func readOutboxCounts(stateDir string) (active, quarantined int, ok bool) {
 	db, err := openIndexReadOnly(stateDir)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	defer db.Close()
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&count); err != nil {
-		return 0, false
+	hasColumn, err := outboxHasColumn(db, "quarantined")
+	if err != nil {
+		return 0, 0, false
 	}
-	return count, true
+	if !hasColumn {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&active); err != nil {
+			return 0, 0, false
+		}
+		return active, 0, true
+	}
+	if err := db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN quarantined=0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN quarantined=1 THEN 1 ELSE 0 END),0) FROM outbox`).Scan(&active, &quarantined); err != nil {
+		return 0, 0, false
+	}
+	return active, quarantined, true
 }
 
 // indexReadOnlyCheck runs doctor's SQLite checks without creating or
@@ -210,35 +226,88 @@ func indexReadOnlyCheck(stateDir string) (outbox int, warnings []string, err err
 	if strings.TrimSpace(quickCheck) != "ok" {
 		return 0, nil, fmt.Errorf("SQLite quick_check failed: %s", quickCheck)
 	}
-	if count, ok := countOutboxRows(db); ok {
-		outbox = count
-		if count > 0 {
-			warnings = append(warnings, fmt.Sprintf("outbox has %d pending frame(s)", count))
+	if active, quarantined, ok := countOutboxRows(db); ok {
+		outbox = active
+		if active > 0 {
+			warnings = append(warnings, fmt.Sprintf("outbox has %d pending frame(s)", active))
+		}
+		if quarantined > 0 {
+			warnings = append(warnings, fmt.Sprintf("outbox has %d quarantined permanently rejected frame(s)", quarantined))
 		}
 	}
 	return outbox, warnings, nil
 }
 
-// outboxStatsReadOnly returns the pending count and oldest creation time
+// outboxStatsReadOnly returns the active/quarantined counts and oldest active time
 // without creating or writing the index.
-func outboxStatsReadOnly(stateDir string) (count int, oldestCreatedAtMS int64, ok bool) {
+func outboxStatsReadOnly(stateDir string) (count, quarantined int, oldestCreatedAtMS int64, ok bool) {
 	db, err := openIndexReadOnly(stateDir)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	defer db.Close()
+	hasColumn, err := outboxHasColumn(db, "quarantined")
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	if !hasColumn {
+		if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MIN(created_at_ms),0) FROM outbox`).Scan(&count, &oldestCreatedAtMS); err != nil {
+			return 0, 0, 0, false
+		}
+		return count, 0, oldestCreatedAtMS, true
+	}
+	if err := db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN quarantined=0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN quarantined=1 THEN 1 ELSE 0 END),0),
+		COALESCE(MIN(CASE WHEN quarantined=0 THEN created_at_ms END),0) FROM outbox`).Scan(&count, &quarantined, &oldestCreatedAtMS); err != nil {
+		return 0, 0, 0, false
+	}
+	return count, quarantined, oldestCreatedAtMS, true
+}
+
+func countOutboxRows(db *sql.DB) (active, quarantined int, ok bool) {
+	hasColumn, err := outboxHasColumn(db, "quarantined")
 	if err != nil {
 		return 0, 0, false
 	}
-	defer db.Close()
-	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MIN(created_at_ms),0) FROM outbox`).Scan(&count, &oldestCreatedAtMS); err != nil {
+	if !hasColumn {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&active); err != nil {
+			return 0, 0, false
+		}
+		return active, 0, true
+	}
+	if err := db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN quarantined=0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN quarantined=1 THEN 1 ELSE 0 END),0) FROM outbox`).Scan(&active, &quarantined); err != nil {
 		return 0, 0, false
 	}
-	return count, oldestCreatedAtMS, true
+	return active, quarantined, true
 }
 
-func countOutboxRows(db *sql.DB) (int, bool) {
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM outbox`).Scan(&count); err != nil {
-		return 0, false
+// outboxHasColumn tolerates read-only status/doctor runs against an older
+// index.db that predates a schema migration (for example the additive
+// quarantined column).
+func outboxHasColumn(db *sql.DB, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(outbox)`)
+	if err != nil {
+		return false, err
 	}
-	return count, true
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, typ string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &primaryKey); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(strings.TrimSpace(name), column) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // verifyIndexReadOnly is a small helper used by tests to assert that the

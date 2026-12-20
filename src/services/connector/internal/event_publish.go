@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -164,6 +165,13 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 			return nil, err
 		}
 	}
+	if suppressRunningAssistant {
+		// The trailing ACP assistant message is not durable yet, so neither are
+		// step boundaries that would otherwise publish a step key that can still
+		// be re-keyed when the native messageId arrives mid-stream.
+		drafts = dropUnstableAssistantStepBoundaries(drafts, session)
+		drafts = dropBoundaryOnlySteps(drafts)
+	}
 	SortEventDrafts(drafts)
 	for _, draft := range drafts {
 		if draft == nil || draft.Event == nil {
@@ -174,6 +182,117 @@ func (r *Runtime) buildSessionEventDrafts(session *ParsedSession, forceInterrupt
 		}
 	}
 	return drafts, nil
+}
+
+func ordinalBase(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if colon := strings.IndexByte(raw, ':'); colon > 0 {
+		return strings.TrimSpace(raw[:colon])
+	}
+	return ""
+}
+
+// dropUnstableAssistantStepBoundaries suppresses step boundaries opened by an
+// ACP assistant message whose native messageId/identity is not locked yet. The
+// step can still be re-keyed mid-stream, so publishing its old positional step
+// id would make the later native step/start conflict on the server.
+func dropUnstableAssistantStepBoundaries(drafts []*EventDraft, session *ParsedSession) []*EventDraft {
+	if session == nil || len(drafts) == 0 {
+		return drafts
+	}
+	start := 0
+	for index, item := range session.Items {
+		if item.Kind != "message" {
+			continue
+		}
+		var payload struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(item.PayloadJSON, &payload) == nil && strings.EqualFold(strings.TrimSpace(payload.Role), "user") {
+			start = index + 1
+		}
+	}
+	unlocked := map[string]struct{}{}
+	for _, item := range session.Items[start:] {
+		if item.Kind != "message" {
+			continue
+		}
+		var payload struct {
+			Role           string `json:"role"`
+			IdentityLocked bool   `json:"identityLocked"`
+		}
+		if json.Unmarshal(item.PayloadJSON, &payload) == nil &&
+			strings.EqualFold(strings.TrimSpace(payload.Role), "assistant") && !payload.IdentityLocked {
+			unlocked[stableOrdinal(int64(item.Ordinal))] = struct{}{}
+		}
+	}
+	if len(unlocked) == 0 {
+		return drafts
+	}
+	unstableSteps := map[string]bool{}
+	for _, draft := range drafts {
+		if draft == nil || draft.Event == nil || draft.Event.GetType() != EventStepStart {
+			continue
+		}
+		if _, ok := unlocked[ordinalBase(draft.Event.GetSourceOrdinal())]; ok {
+			if stepID := strings.TrimSpace(draft.Event.GetStepId()); stepID != "" {
+				unstableSteps[stepID] = true
+			}
+		}
+	}
+	if len(unstableSteps) == 0 {
+		return drafts
+	}
+	filtered := drafts[:0]
+	for _, draft := range drafts {
+		if draft != nil && draft.Event != nil {
+			if typ := draft.Event.GetType(); typ == EventStepStart || typ == EventStepEnd {
+				if unstableSteps[strings.TrimSpace(draft.Event.GetStepId())] {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, draft)
+	}
+	return filtered
+}
+
+// dropBoundaryOnlySteps removes step/start and step/end events that have no
+// durable member event in the same draft batch. It is used for an active ACP
+// assistant message whose trailing step is intentionally held back until its
+// final settlement; steps containing tool or other member events keep their
+// boundaries.
+func dropBoundaryOnlySteps(drafts []*EventDraft) []*EventDraft {
+	if len(drafts) == 0 {
+		return drafts
+	}
+	members := map[string]int{}
+	for _, draft := range drafts {
+		if draft == nil || draft.Event == nil {
+			continue
+		}
+		switch draft.Event.GetType() {
+		case EventStepStart, EventStepEnd, EventTurnStart, EventTurnEnd:
+			continue
+		}
+		if stepID := strings.TrimSpace(draft.Event.GetStepId()); stepID != "" {
+			members[stepID]++
+		}
+	}
+	filtered := drafts[:0]
+	for _, draft := range drafts {
+		if draft == nil || draft.Event == nil {
+			filtered = append(filtered, draft)
+			continue
+		}
+		if typ := draft.Event.GetType(); typ == EventStepStart || typ == EventStepEnd {
+			if members[strings.TrimSpace(draft.Event.GetStepId())] == 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, draft)
+	}
+	return filtered
 }
 
 // clampDraftTimestamps keeps a publish batch monotonic in time: a draft whose ts
@@ -366,6 +485,14 @@ func (r *Runtime) noteInterruptSettled(sessionID string, events []*waystationv2.
 // publishSessionEvents converts one parsed session into canonical events,
 // uploads image assets, and enqueues them into the durable v2 outbox.
 func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessionID string, opts publishOptions) bool {
+	published, _ := r.publishSessionEventsResult(ctx, peer, sessionID, opts)
+	return published
+}
+
+// publishSessionEventsResult also reports how many EventBatch frames were
+// successfully persisted/enqueued; materialization fallbacks use zero chunks to
+// decide whether a Final marker is still required.
+func (r *Runtime) publishSessionEventsResult(ctx context.Context, peer *wsPeer, sessionID string, opts publishOptions) (bool, int) {
 	// Serialize per session: the pending client-message correlation is a
 	// read-modify-write across the build/filter/enqueue steps, including asset
 	// uploads. Different sessions publish independently.
@@ -375,21 +502,21 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 	session := r.scan.ByID[sessionID]
 	r.mu.Unlock()
 	if session == nil {
-		return false
+		return false, 0
 	}
 	holdRecent := opts.Backfill || opts.Source == "event-runtime" || opts.Source == "backfill"
 	drafts, err := r.buildSessionEventDrafts(session, opts.ForceInterrupted, holdRecent)
 	if err != nil {
 		r.logger.Warn("build conversation events", "session", sessionID, "harness", session.HarnessKind, "error", err)
-		return false
+		return false, 0
 	}
 	if len(drafts) == 0 {
-		return false
+		return false, 0
 	}
 	selected, atNativeStart := selectEventDrafts(drafts, opts)
 	if len(selected) == 0 {
 		r.logger.Debug("v2 publish skipped: no selected drafts", "session", sessionID)
-		return false
+		return false, 0
 	}
 	// A normal (non-backfill) publish can claim native start only when this
 	// batch actually carries the whole native snapshot from item one. Once the
@@ -405,13 +532,13 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		r.applyPendingClientMessages(sessionID, selected)
 		if len(selected) == 0 {
 			r.logger.Debug("v2 publish skipped: no selected drafts", "session", sessionID)
-			return false
+			return false, 0
 		}
 	} else {
 		selected = r.correlateAndFilter(sessionID, selected)
 		if len(selected) == 0 {
 			r.logger.Debug("v2 publish skipped: all drafts already published", "session", sessionID)
-			return false
+			return false, 0
 		}
 	}
 	if !opts.Backfill && !opts.Materialization && completeDrafts && len(selected) == len(drafts) {
@@ -442,14 +569,14 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 	resolved, err := r.resolveEventAssets(ctx, sessionID, selected)
 	if err != nil {
 		r.logger.Warn("resolve event assets", "session", sessionID, "error", err)
-		return false
+		return false, 0
 	}
 	if len(resolved) == 0 {
-		return false
+		return false, 0
 	}
 	chunks := chunkConversationEvents(resolved, eventBatchBytes)
 	if len(chunks) == 0 {
-		return false
+		return false, 0
 	}
 	r.logger.Debug("v2 publish", "session", sessionID, "drafts", len(drafts), "events", len(resolved), "chunks", len(chunks))
 	highest := ""
@@ -460,6 +587,7 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		}
 	}
 	published := make([]PublishedEvent, 0, len(resolved))
+	enqueued := 0
 	finalBatch := opts.Final || opts.Materialization
 	for index, chunk := range chunks {
 		batchID := uuid.Must(uuid.NewV7()).String()
@@ -476,8 +604,9 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		}
 		if err := r.enqueueDurable(peer, "event_batch", sessionID, frame); err != nil {
 			r.logger.Error("persist conversation event batch", "session", sessionID, "error", err)
-			return false
+			return false, enqueued
 		}
+		enqueued++
 		for _, event := range chunk {
 			published = append(published, PublishedEvent{EventID: event.GetEventId(), SourceOrdinal: event.GetSourceOrdinal()})
 		}
@@ -532,7 +661,7 @@ func (r *Runtime) publishSessionEvents(ctx context.Context, peer *wsPeer, sessio
 		r.activeEventSessions[sessionID] = true
 	}
 	r.mu.Unlock()
-	return true
+	return true, enqueued
 }
 
 // selectEventDrafts picks the wired events for one pass. Backfill limits to the
@@ -826,6 +955,25 @@ func chunkConversationEvents(events []*waystationv2.ConversationEvent, maxBytes 
 
 // enqueueDurable persists a v2 frame in the SQLite outbox before handing it to
 // the writer, so a crash or disconnect cannot lose events.
+func isTransientDeltaFrame(frame *waystationv2.ConnectorFrame) bool {
+	if frame == nil {
+		return false
+	}
+	if frame.GetTransientDelta() != nil {
+		return true
+	}
+	batch := frame.GetEvents()
+	if batch == nil || len(batch.GetEvents()) == 0 {
+		return false
+	}
+	for _, event := range batch.GetEvents() {
+		if event.GetType() != EventAssistantDelta {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *waystationv2.ConnectorFrame) error {
 	if frame.GetBatchId() == "" {
 		frame.BatchId = uuid.Must(uuid.NewV7()).String()
@@ -844,29 +992,137 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 	// entries whose durable row disappeared so a dead retry cannot keep
 	// blocking the session.
 	r.pruneStaleOutboxRetries()
+	r.pruneOutboxResyncState()
+	isEventFrame := frame.GetEvents() != nil || frame.GetTransientDelta() != nil
+	isEvent := kind == "event_batch" && !isTransientDeltaFrame(frame)
+	materialization := frame.GetEvents() != nil && frame.GetEvents().GetMaterialization()
 	r.mu.Lock()
+	if sessionID != "" && isEvent && materialization && r.outboxResyncPending[sessionID] {
+		if r.outboxResyncBatches == nil {
+			r.outboxResyncBatches = map[string]string{}
+		}
+		r.outboxResyncBatches[frame.GetBatchId()] = sessionID
+	}
+	currentPeer := r.peer
+	if peer == nil || peer != currentPeer {
+		// Offline or a completed command from a previous connection: leave the
+		// row for the current connection's flush instead of marking it in-flight
+		// against a dead peer that can never produce an ack. Mark the session as
+		// backlogged so a newer live frame cannot overtake this durable row.
+		if sessionID != "" {
+			if r.outboxBacklog == nil {
+				r.outboxBacklog = map[string]bool{}
+			}
+			r.outboxBacklog[sessionID] = true
+		}
+		r.mu.Unlock()
+		r.signalOutboxFlush()
+		return nil
+	}
 	// While a batch of this session is waiting for a retry backoff, a newer
-	// live frame must not overtake it. Keep the durable row and let flushOutbox
-	// deliver it in order after the retry is accepted.
-	blocked := sessionID != "" && (r.outboxSessionBlockedLocked(sessionID) || r.outboxBacklog[sessionID])
+	// live frame must not overtake it. Event batches are also serialized to at
+	// most one unacked head per session so a later chunk cannot be accepted
+	// ahead of a server_busy-rejected chunk.
+	blocked := false
+	metadataKind := sessionID == "" && outboxMetadataKind(kind)
+	if metadataKind {
+		inflight := r.outboxInflightMetadata[kind]
+		if (inflight != "" && inflight != frame.GetBatchId()) || r.outboxMetadataBlockedLocked(kind) {
+			blocked = true
+		}
+	}
+	if sessionID != "" {
+		resyncPending := r.outboxResyncPending[sessionID]
+		switch {
+		case resyncPending && isEvent && materialization:
+			// A full-window resync may be sent while the session is held, but
+			// still honors the one-unacked-event-head ordering barrier.
+			side := r.outboxInflightEvents[sessionID]
+			blocked = side != "" && side != frame.GetBatchId()
+		case resyncPending && isEventFrame:
+			// Hold later live event/delta frames until the resync replay has
+			// been durably enqueued and accepted.
+			blocked = true
+		default:
+			blocked = r.outboxSessionBlockedLocked(sessionID) || r.outboxBacklog[sessionID]
+			if !blocked && isEvent {
+				side := r.outboxInflightEvents[sessionID]
+				blocked = side != "" && side != frame.GetBatchId()
+			}
+		}
+	}
 	if !blocked {
 		r.outboxPending[frame.GetBatchId()] = struct{}{}
+		if metadataKind {
+			if r.outboxInflightMetadata == nil {
+				r.outboxInflightMetadata = map[string]string{}
+			}
+			r.outboxInflightMetadata[kind] = frame.GetBatchId()
+		}
+		if isEvent && sessionID != "" {
+			if r.outboxInflightEvents == nil {
+				r.outboxInflightEvents = map[string]string{}
+			}
+			r.outboxInflightEvents[sessionID] = frame.GetBatchId()
+		}
 	} else if sessionID != "" {
 		r.outboxBacklog[sessionID] = true
 	}
 	r.mu.Unlock()
-	if peer != nil && !blocked {
+	if !blocked {
 		peer.enqueue(frame)
 	}
 	return nil
+}
+
+func (r *Runtime) clearOutboxInflightLocked(batchID string) {
+	for sessionID, inflight := range r.outboxInflightEvents {
+		if inflight == batchID {
+			delete(r.outboxInflightEvents, sessionID)
+		}
+	}
+}
+
+// signalOutboxFlush wakes the per-connection outbox loop after an ack resolves
+// the current session head; the next durable batch can then be sent promptly.
+func (r *Runtime) signalOutboxFlush() {
+	if r == nil || r.outboxWake == nil {
+		return
+	}
+	select {
+	case r.outboxWake <- struct{}{}:
+	default:
+	}
 }
 
 // outboxRetryEntry tracks one durable outbox record rejected with a retryable
 // code. Attempts drives the exponential backoff.
 type outboxRetryEntry struct {
 	SessionID string
+	Kind      string
 	Attempts  int
 	NextAt    time.Time
+}
+
+func outboxMetadataKind(kind string) bool {
+	return kind == "harnesses" || kind == "sessions"
+}
+
+func (r *Runtime) outboxMetadataBlockedLocked(kind string) bool {
+	for _, entry := range r.outboxRetries {
+		if entry.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) clearOutboxInflightMetadataLocked(batchID string) {
+	for kind, pending := range r.outboxInflightMetadata {
+		if pending == batchID {
+			delete(r.outboxInflightMetadata, kind)
+		}
+	}
 }
 
 var (
@@ -898,11 +1154,20 @@ func outboxRetryDelay(attempt int) time.Duration {
 // keep the record out of rotation.
 func outboxRetryableAckCode(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "server_busy", "retryable", "unavailable", "overloaded", "timeout", "deadline_exceeded":
+	case "server_busy", "retryable", "internal", "unavailable", "overloaded", "timeout", "deadline_exceeded", "upsert_failed":
 		return true
 	default:
 		return false
 	}
+}
+
+func (r *Runtime) outboxHasResyncBatchLocked(sessionID string) bool {
+	for _, pendingSession := range r.outboxResyncBatches {
+		if pendingSession == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 // outboxSessionBlockedLocked reports whether any batch of the session is in
@@ -940,6 +1205,36 @@ func (r *Runtime) pruneStaleOutboxRetries() {
 		r.mu.Lock()
 		delete(r.outboxRetries, id)
 		delete(r.outboxPending, id)
+		r.clearOutboxInflightLocked(id)
+		r.mu.Unlock()
+	}
+}
+
+// pruneOrphanOutboxInflight drops in-flight markers whose durable row no
+// longer exists (for example after outbox trim evicted an unacked row). Without
+// this an orphan marker would wedge every later event batch for the session.
+func (r *Runtime) pruneOrphanOutboxInflight() {
+	if r == nil || r.index == nil {
+		return
+	}
+	r.mu.Lock()
+	if len(r.outboxInflightEvents) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(r.outboxInflightEvents))
+	for _, id := range r.outboxInflightEvents {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		_, exists, err := r.index.OutboxSession(id)
+		if err != nil || exists {
+			continue
+		}
+		r.mu.Lock()
+		r.clearOutboxInflightLocked(id)
+		delete(r.outboxPending, id)
 		r.mu.Unlock()
 	}
 }
@@ -960,22 +1255,61 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 	state := strings.ToLower(strings.TrimSpace(ack.GetState()))
 	switch state {
 	case "accepted":
+		var completedResyncSessions []string
 		r.mu.Lock()
 		delete(r.outboxPending, batchID)
 		delete(r.outboxRetries, batchID)
+		r.clearOutboxInflightLocked(batchID)
+		r.clearOutboxInflightMetadataLocked(batchID)
+		if resyncSession, wasResync := r.outboxResyncBatches[batchID]; wasResync {
+			delete(r.outboxResyncBatches, batchID)
+			if !r.outboxHasResyncBatchLocked(resyncSession) && r.outboxResyncReplayed[resyncSession] {
+				delete(r.outboxResyncReplayed, resyncSession)
+				delete(r.outboxResyncPending, resyncSession)
+				completedResyncSessions = append(completedResyncSessions, resyncSession)
+			}
+		}
 		r.mu.Unlock()
 		if err := r.index.DeleteOutbox(batchID); err != nil {
 			r.logger.Warn("delete acked v2 outbox record", "batchId", batchID, "error", err)
 		}
+		if len(completedResyncSessions) > 0 {
+			if err := r.index.ClearResyncSessions(completedResyncSessions); err != nil {
+				r.logger.Warn("clear completed v2 resync sessions", "sessions", completedResyncSessions, "error", err)
+			}
+		}
+		r.signalOutboxFlush()
 	case "rejected":
 		errorCode := strings.TrimSpace(ack.GetErrorCode())
 		if outboxRetryableAckCode(errorCode) {
 			r.scheduleOutboxRetry(batchID, ack)
 			return
 		}
-		r.logger.Warn("v2 outbox batch rejected permanently; keeping it out of rotation for replay after reconnect",
+		r.logger.Warn("v2 outbox batch rejected permanently; quarantining it so later session frames can proceed",
 			"batchId", batchID, "errorCode", errorCode,
 			"error", ack.GetErrorMessage(), "highestSeq", ack.GetHighestSeq())
+		sessionID, kind, exists, infoErr := r.index.OutboxRecordInfo(batchID)
+		r.mu.Lock()
+		delete(r.outboxPending, batchID)
+		delete(r.outboxRetries, batchID)
+		r.clearOutboxInflightLocked(batchID)
+		r.clearOutboxInflightMetadataLocked(batchID)
+		if infoErr == nil && exists && sessionID != "" && (kind == "event_batch" || kind == "timeline") {
+			delete(r.outboxResyncBatches, batchID)
+			r.outboxResyncPending[sessionID] = true
+			delete(r.outboxResyncReplayed, sessionID)
+			r.outboxBacklog[sessionID] = true
+		}
+		r.mu.Unlock()
+		if err := r.index.QuarantineOutbox(batchID); err != nil {
+			r.logger.Warn("quarantine permanently rejected v2 outbox record", "batchId", batchID, "error", err)
+		}
+		if infoErr == nil && exists && (kind == "event_batch" || kind == "timeline") && sessionID != "" {
+			if err := r.index.MarkOutboxResync(sessionID); err != nil {
+				r.logger.Warn("mark resync after quarantined event batch", "session", sessionID, "error", err)
+			}
+		}
+		r.signalOutboxFlush()
 	case "":
 		// An ack without a state is not proof of delivery. Keep the durable
 		// record and the in-flight marker so it replays on the next connection.
@@ -992,24 +1326,31 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 // and back into rotation after an exponential backoff. The durable row is never
 // deleted and the original batch_id is reused, so the server can deduplicate.
 func (r *Runtime) scheduleOutboxRetry(batchID string, ack *waystationv2.ConnectorAckFrame) {
-	sessionID, exists, lookupErr := r.index.OutboxSession(batchID)
+	sessionID, kind, exists, lookupErr := r.index.OutboxRecordInfo(batchID)
 	if lookupErr == nil && !exists {
 		// The record was already accepted/removed under a concurrent ack; do
 		// not leave a retry entry that can never be delivered.
 		r.mu.Lock()
 		delete(r.outboxPending, batchID)
 		delete(r.outboxRetries, batchID)
+		r.clearOutboxInflightLocked(batchID)
+		r.clearOutboxInflightMetadataLocked(batchID)
 		r.mu.Unlock()
 		return
 	}
 	r.mu.Lock()
 	delete(r.outboxPending, batchID)
+	r.clearOutboxInflightLocked(batchID)
+	r.clearOutboxInflightMetadataLocked(batchID)
 	if r.outboxRetries == nil {
 		r.outboxRetries = map[string]outboxRetryEntry{}
 	}
 	entry := r.outboxRetries[batchID]
 	if entry.SessionID == "" {
 		entry.SessionID = sessionID
+	}
+	if entry.Kind == "" {
+		entry.Kind = kind
 	}
 	if entry.SessionID != "" {
 		r.outboxBacklog[entry.SessionID] = true
@@ -1030,6 +1371,8 @@ func (r *Runtime) scheduleOutboxRetry(batchID string, ack *waystationv2.Connecto
 // enqueueWait preserves the per-session order.
 func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 	r.pruneStaleOutboxRetries()
+	r.pruneOutboxResyncState()
+	r.pruneOrphanOutboxInflight()
 	records, err := r.index.PendingOutbox(1000)
 	if err != nil {
 		r.logger.Error("load connector v2 outbox", "error", err)
@@ -1039,6 +1382,8 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 	// later batch delivered first. This map is recomputed for every pass in
 	// outbox sequence order.
 	blockedSessions := map[string]bool{}
+	blockedEventSessions := map[string]bool{}
+	blockedMetadataKinds := map[string]bool{}
 	skippedSessions := map[string]bool{}
 	loadedBySession := map[string]int{}
 	now := time.Now()
@@ -1051,15 +1396,55 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 			skippedSessions[sessionID] = true
 			continue
 		}
+		metadataKind := outboxMetadataKind(record.Kind)
+		if metadataKind && blockedMetadataKinds[record.Kind] {
+			continue
+		}
+		isEvent := record.Kind == "event_batch"
+		if isEvent && sessionID != "" && blockedEventSessions[sessionID] {
+			skippedSessions[sessionID] = true
+			continue
+		}
 		r.mu.Lock()
 		_, queued := r.outboxPending[record.ID]
 		retry, hasRetry := r.outboxRetries[record.ID]
+		inflightEvent := ""
+		inflightMetadata := ""
+		resyncPending := false
+		resyncReplayed := false
+		if sessionID != "" {
+			inflightEvent = r.outboxInflightEvents[sessionID]
+			resyncPending = r.outboxResyncPending[sessionID]
+			resyncReplayed = r.outboxResyncReplayed[sessionID]
+		}
+		if metadataKind {
+			inflightMetadata = r.outboxInflightMetadata[record.Kind]
+		}
 		r.mu.Unlock()
+		if metadataKind {
+			// Metadata snapshots of one kind are globally ordered: a newer
+			// snapshot stays behind an unacked or retrying older snapshot.
+			blockedMetadataKinds[record.Kind] = true
+			if hasRetry && (now.Before(retry.NextAt) || queued) {
+				continue
+			}
+			if queued || (inflightMetadata != "" && inflightMetadata != record.ID) {
+				continue
+			}
+		}
+		if isEvent && sessionID != "" && inflightEvent != "" && inflightEvent != record.ID {
+			blockedEventSessions[sessionID] = true
+			skippedSessions[sessionID] = true
+			continue
+		}
 		if hasRetry && sessionID != "" {
 			// A retried head is not resolved yet (whether waiting for its
 			// backoff, already sent, or just rescheduled); no later batch of
 			// this session may overtake it.
 			blockedSessions[sessionID] = true
+			if isEvent {
+				blockedEventSessions[sessionID] = true
+			}
 		}
 		if hasRetry && now.Before(retry.NextAt) {
 			continue
@@ -1081,6 +1466,15 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 			_ = r.index.DeleteOutbox(record.ID)
 			continue
 		}
+		if resyncPending && sessionID != "" && record.Kind == "event_batch" {
+			materialization := frame.GetEvents() != nil && frame.GetEvents().GetMaterialization()
+			if !resyncReplayed || !materialization {
+				// Hold later event frames for this session behind the full-window
+				// resync replay (and while it awaits acks).
+				skippedSessions[sessionID] = true
+				continue
+			}
+		}
 		if frameKind := frameKind(&frame); record.Kind != "" && frameKind != record.Kind {
 			// The decoded body is authoritative for the wire, but a mismatch
 			// means the row was written by a different build; surface it.
@@ -1090,12 +1484,44 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 		if frame.GetBatchId() == "" {
 			frame.BatchId = record.ID
 		}
-		if err := peer.enqueueWait(ctx, &frame); err != nil {
-			return
-		}
+		// Mark pending/in-flight BEFORE handing the frame to the writer. A fast
+		// accepted ack can otherwise clear the maps and delete the row while
+		// enqueueWait is returning; a later write would resurrect a stale head
+		// marker that no ack can ever clear.
 		r.mu.Lock()
 		r.outboxPending[record.ID] = struct{}{}
+		if metadataKind {
+			if r.outboxInflightMetadata == nil {
+				r.outboxInflightMetadata = map[string]string{}
+			}
+			r.outboxInflightMetadata[record.Kind] = record.ID
+		}
+		if isEvent && sessionID != "" {
+			if r.outboxInflightEvents == nil {
+				r.outboxInflightEvents = map[string]string{}
+			}
+			r.outboxInflightEvents[sessionID] = record.ID
+		}
+		hook := r.outboxOnEnqueued
 		r.mu.Unlock()
+		if err := peer.enqueueWait(ctx, &frame); err != nil {
+			r.mu.Lock()
+			delete(r.outboxPending, record.ID)
+			if metadataKind {
+				r.clearOutboxInflightMetadataLocked(record.ID)
+			}
+			if isEvent && sessionID != "" && r.outboxInflightEvents[sessionID] == record.ID {
+				delete(r.outboxInflightEvents, sessionID)
+			}
+			r.mu.Unlock()
+			return
+		}
+		if isEvent && sessionID != "" {
+			blockedEventSessions[sessionID] = true
+		}
+		if hook != nil {
+			hook(record.ID)
+		}
 	}
 	// A session's backlog barrier is only released when the pass saw every
 	// durable row of that session and nothing was skipped behind a blocked
@@ -1109,6 +1535,12 @@ func (r *Runtime) flushOutbox(ctx context.Context, peer *wsPeer) {
 	}
 	r.mu.Unlock()
 	for _, sessionID := range backlogSessions {
+		r.mu.Lock()
+		stillInflight := r.outboxInflightEvents[sessionID] != "" || r.outboxSessionBlockedLocked(sessionID)
+		r.mu.Unlock()
+		if stillInflight {
+			continue
+		}
 		total, err := r.index.CountOutboxForSession(sessionID)
 		if err != nil || total > loadedBySession[sessionID] {
 			continue
@@ -1138,35 +1570,265 @@ func frameKind(frame *waystationv2.ConnectorFrame) string {
 	}
 }
 
-// replayResyncSessions republishes a full native snapshot for sessions whose
-// durable event batches were evicted by the bounded outbox (FR-C1: 超限时按会话
-// 保留，丢最旧 + 记录 resync 需求). The Server de-duplicates by event_id, so
-// replaying the whole native session is safe and closes the gap the dropped
-// batches left. A marker for a session this connector cannot see yet is kept,
-// so a later connection can still recover it.
+// drainOutbox runs one coalesced recovery pass: repair any pending resync
+// markers first, then replay durable frames in sequence, then refresh status.
+func (r *Runtime) drainOutbox(ctx context.Context, peer *wsPeer) {
+	r.replayResyncSessions(ctx, peer)
+	r.flushOutbox(ctx, peer)
+	r.refreshOutboxStatus()
+}
+
+// pruneOutboxResyncState reconciles the in-memory resync hold with durable
+// state after trim/quarantine/ack races. A resync row whose durable batch
+// vanished must invalidate Replayed so a fresh full-window replay can run;
+// durable resync markers are kept until the replay batch is actually accepted.
+func (r *Runtime) pruneOutboxResyncState() {
+	if r == nil || r.index == nil {
+		return
+	}
+	r.mu.Lock()
+	if len(r.outboxResyncPending) == 0 && len(r.outboxResyncReplayed) == 0 && len(r.outboxResyncBatches) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	batchIDs := make([]string, 0, len(r.outboxResyncBatches))
+	for id := range r.outboxResyncBatches {
+		batchIDs = append(batchIDs, id)
+	}
+	r.mu.Unlock()
+
+	var vanished []string
+	for _, id := range batchIDs {
+		_, exists, err := r.index.OutboxSession(id)
+		if err == nil && !exists {
+			vanished = append(vanished, id)
+		}
+	}
+	changed := false
+	resetSessions := map[string]bool{}
+	var rowDeletes []string
+	r.mu.Lock()
+	if len(vanished) > 0 {
+		vanishedSet := map[string]bool{}
+		for _, id := range vanished {
+			vanishedSet[id] = true
+		}
+		missingSessions := map[string]bool{}
+		for id, sessionID := range r.outboxResyncBatches {
+			if vanishedSet[id] {
+				missingSessions[sessionID] = true
+			}
+		}
+		if len(missingSessions) > 0 {
+			for id, sessionID := range r.outboxResyncBatches {
+				if !missingSessions[sessionID] {
+					continue
+				}
+				delete(r.outboxResyncBatches, id)
+				delete(r.outboxPending, id)
+				r.clearOutboxInflightLocked(id)
+				rowDeletes = append(rowDeletes, id)
+			}
+			for sessionID := range missingSessions {
+				// If any chunk of the full-window replay vanished, discard all
+				// remaining tracked chunks of that replay and replay a fresh
+				// complete snapshot; durable marker must exist.
+				r.outboxResyncPending[sessionID] = true
+				delete(r.outboxResyncReplayed, sessionID)
+				resetSessions[sessionID] = true
+				changed = true
+			}
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range rowDeletes {
+		if err := r.index.DeleteOutbox(id); err != nil && r.logger != nil {
+			r.logger.Warn("discard stale resync outbox row", "batchId", id, "error", err)
+		}
+	}
+	for sessionID := range resetSessions {
+		if err := r.index.MarkOutboxResync(sessionID); err != nil && r.logger != nil {
+			r.logger.Warn("ensure resync marker after vanished resync row", "session", sessionID, "error", err)
+		}
+	}
+
+	markers, err := r.index.ResyncSessions(1000)
+	if err != nil {
+		if changed {
+			r.signalOutboxFlush()
+		}
+		return
+	}
+	markerSet := make(map[string]bool, len(markers))
+	for _, sessionID := range markers {
+		markerSet[sessionID] = true
+	}
+	var ensureMarkers []string
+	r.mu.Lock()
+	trackingSessions := map[string]bool{}
+	for _, sessionID := range r.outboxResyncBatches {
+		trackingSessions[sessionID] = true
+	}
+	union := map[string]bool{}
+	for sessionID := range r.outboxResyncPending {
+		union[sessionID] = true
+	}
+	for sessionID := range r.outboxResyncReplayed {
+		union[sessionID] = true
+	}
+	for sessionID := range markerSet {
+		union[sessionID] = true
+	}
+	for sessionID := range union {
+		if trackingSessions[sessionID] {
+			if !r.outboxResyncPending[sessionID] {
+				r.outboxResyncPending[sessionID] = true
+				changed = true
+			}
+			if !markerSet[sessionID] {
+				ensureMarkers = append(ensureMarkers, sessionID)
+			}
+			continue
+		}
+		if markerSet[sessionID] {
+			if !r.outboxResyncPending[sessionID] || r.outboxResyncReplayed[sessionID] {
+				r.outboxResyncPending[sessionID] = true
+				delete(r.outboxResyncReplayed, sessionID)
+				changed = true
+			}
+		} else if r.outboxResyncPending[sessionID] || r.outboxResyncReplayed[sessionID] {
+			delete(r.outboxResyncPending, sessionID)
+			delete(r.outboxResyncReplayed, sessionID)
+			changed = true
+		}
+	}
+	r.mu.Unlock()
+	for _, sessionID := range ensureMarkers {
+		if err := r.index.MarkOutboxResync(sessionID); err != nil && r.logger != nil {
+			r.logger.Warn("ensure resync marker for tracked batch", "session", sessionID, "error", err)
+		}
+	}
+	if changed {
+		r.signalOutboxFlush()
+	}
+}
+
+// rebuildOutboxResyncState resets the per-connection resync hold from durable
+// markers and durable event rows. It is called before replaying the outbox on a
+// new connection, so stale in-memory Replayed state from a trimmed replay row
+// can never wedge a session across reconnects.
+func (r *Runtime) rebuildOutboxResyncState() {
+	if r == nil || r.index == nil {
+		return
+	}
+	markers, err := r.index.ResyncSessions(1000)
+	if err != nil {
+		return
+	}
+	markerSet := make(map[string]bool, len(markers))
+	pending := make(map[string]bool, len(markers))
+	for _, sessionID := range markers {
+		markerSet[sessionID] = true
+		pending[sessionID] = true
+	}
+	replayed := map[string]bool{}
+	batches := map[string]string{}
+	if records, loadErr := r.index.PendingOutbox(defaultOutboxMaxRows); loadErr == nil {
+		for _, record := range records {
+			if record.Kind != "event_batch" || record.SessionID == "" || !markerSet[record.SessionID] {
+				continue
+			}
+			var frame waystationv2.ConnectorFrame
+			if proto.Unmarshal(record.Payload, &frame) != nil {
+				continue
+			}
+			batch := frame.GetEvents()
+			if batch == nil || !batch.GetMaterialization() {
+				continue
+			}
+			batches[record.ID] = record.SessionID
+			replayed[record.SessionID] = true
+		}
+	}
+	r.mu.Lock()
+	r.outboxResyncPending = pending
+	r.outboxResyncReplayed = replayed
+	r.outboxResyncBatches = batches
+	r.mu.Unlock()
+}
+
+// replayResyncSessions republishes a full-window materialization snapshot for
+// sessions whose durable event batches were quarantined or evicted. The durable
+// marker is retained until all replay materialization batches are accepted, so
+// trim/reconnect cannot lose the requirement; the marker is cleared only when
+// the replay (or its empty final marker) was durably enqueued and acknowledged.
 func (r *Runtime) replayResyncSessions(ctx context.Context, peer *wsPeer) {
+	if r == nil || r.index == nil {
+		return
+	}
+	r.resyncMu.Lock()
+	defer r.resyncMu.Unlock()
+	r.pruneOutboxResyncState()
 	ids, err := r.index.ResyncSessions(1000)
 	if err != nil {
 		r.logger.Error("load v2 outbox resync sessions", "error", err)
 		return
 	}
-	cleared := make([]string, 0, len(ids))
+	var clearMarkers []string
+	replayedAny := false
 	for _, sessionID := range ids {
 		r.mu.Lock()
 		_, known := r.scan.ByID[sessionID]
+		alreadyReplayed := r.outboxResyncPending[sessionID] && r.outboxResyncReplayed[sessionID]
+		if known && !alreadyReplayed {
+			if r.outboxResyncPending == nil {
+				r.outboxResyncPending = map[string]bool{}
+			}
+			r.outboxResyncPending[sessionID] = true
+			delete(r.outboxResyncReplayed, sessionID)
+		}
 		r.mu.Unlock()
-		if !known {
+		if !known || alreadyReplayed {
 			continue
 		}
-		r.publishSessionEvents(ctx, peer, sessionID, publishOptions{
-			Backfill: true, ClaimNativeStart: true, Final: true,
+		published, batches := r.publishSessionEventsResult(ctx, peer, sessionID, publishOptions{
+			Backfill: true, ClaimNativeStart: true, Materialization: true, Final: true, Source: "resync",
 		})
-		cleared = append(cleared, sessionID)
-	}
-	if len(cleared) > 0 {
-		if err := r.index.ClearResyncSessions(cleared); err != nil {
-			r.logger.Error("clear v2 outbox resync sessions", "error", err)
+		replayed := false
+		if batches > 0 {
+			replayed = published
+		} else if !published {
+			if markerErr := r.emitMaterializationMarker(peer, sessionID); markerErr == nil {
+				replayed = true
+			}
 		}
+		if !replayed {
+			// Leave the durable marker (and pending hold) in place so the next
+			// outbox pass retries instead of silently dropping events.
+			continue
+		}
+		r.mu.Lock()
+		if r.outboxResyncPending[sessionID] {
+			if r.outboxHasResyncBatchLocked(sessionID) {
+				r.outboxResyncReplayed[sessionID] = true
+				replayedAny = true
+			} else {
+				// The single materialization frame may already have been accepted
+				// before we marked the replay complete; clear its marker now.
+				delete(r.outboxResyncPending, sessionID)
+				delete(r.outboxResyncReplayed, sessionID)
+				clearMarkers = append(clearMarkers, sessionID)
+			}
+		}
+		r.mu.Unlock()
+	}
+	if len(clearMarkers) > 0 {
+		if err := r.index.ClearResyncSessions(clearMarkers); err != nil {
+			r.logger.Error("clear accepted v2 outbox resync sessions", "sessions", clearMarkers, "error", err)
+		}
+	}
+	if replayedAny {
+		r.signalOutboxFlush()
 	}
 }
 

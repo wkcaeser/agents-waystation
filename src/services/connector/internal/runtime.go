@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
@@ -178,6 +179,17 @@ type activeRun struct {
 	bridgeOpenSeen      bool
 	bridgeStartedAtMS   int64
 	bridgeTimer         *time.Timer
+	// bridgeStartDone closes once StartTurn has either been accepted (and the
+	// pending run persisted) or failed. A Stop arriving during StartTurn waits
+	// on it before calling interruptSession, so it cannot report success while
+	// an accepted bridge turn keeps running.
+	bridgeStartDone chan struct{}
+	bridgeAccepted  bool
+	// bridgeStartTurnCalled is true once StartTurn has actually been invoked.
+	// A Stop before that cancels the pending send immediately instead of waiting
+	// for staging/baseline refresh.
+	bridgeStartTurnCalled bool
+	bridgePreStartStop    bool
 }
 
 // stopRequest records a Stop command's receive ordering so it can cancel only
@@ -209,6 +221,8 @@ type Runtime struct {
 
 	mu     sync.Mutex
 	scanMu sync.Mutex
+	// resyncMu serializes resync publication from outboxLoop/connection setup.
+	resyncMu sync.Mutex
 	// baseCtx is cancelled by Close so detached command work (send/create
 	// survives a reconnect, not process shutdown) and background tasks exit.
 	baseCtx    context.Context
@@ -238,8 +252,11 @@ type Runtime struct {
 	claudeScanner *ClaudeScanner
 	claudeProbeFn claudeProbeFunc
 	dshScanner    *DSHScanner
-	dshProbeFn    dshProbeFunc
-	scan          ScanResult
+	// bridgeBaselineRefresh overrides the production DSH file refresh used to
+	// capture a bridge baseline before StartTurn (tests inject it).
+	bridgeBaselineRefresh func(context.Context, *ParsedSession) *ParsedSession
+	dshProbeFn            dshProbeFunc
+	scan                  ScanResult
 	// claudeFileSessions maps a native session id to the Claude Code file parser
 	// projection. ACP sessions are Claude wrappers; their event history comes from
 	// this map (ordered, complete) while the ACP adapter remains the control plane.
@@ -310,6 +327,27 @@ type Runtime struct {
 	// New live frames for such a session stay durable until flushOutbox drains
 	// the backlog in order.
 	outboxBacklog map[string]bool
+	// outboxInflightEvents tracks the one unacked event batch per session. Later
+	// event batches (including chunks from the same publish) stay durable until
+	// this head is accepted, preventing a server_busy rejection from letting an
+	// already-sent later chunk overtake it.
+	outboxInflightEvents map[string]string
+	// outboxInflightMetadata serializes metadata snapshots per kind
+	// (harnesses/sessions) so an older rejected snapshot cannot retry after a
+	// newer one was already accepted.
+	outboxInflightMetadata map[string]string
+	// outboxResyncPending holds later event frames for a session while a
+	// quarantined/evicted gap is being repaired. outboxResyncReplayed becomes
+	// true once the full materialization replay has been durably enqueued; the
+	// session stays held until those replay batches are accepted.
+	outboxResyncPending  map[string]bool
+	outboxResyncReplayed map[string]bool
+	outboxResyncBatches  map[string]string
+	// outboxWake wakes outboxLoop immediately after an ack opens a session.
+	outboxWake chan struct{}
+	// outboxOnEnqueued is an optional test hook invoked immediately after a
+	// durable frame is handed to the peer writer.
+	outboxOnEnqueued func(batchID string)
 	// publishedIDs caches the connector-local de-duplication index per session.
 	publishedIDs map[string]map[string]struct{}
 	// activeEventSessions are sessions the server asked to keep streaming
@@ -372,35 +410,41 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 		baseCtx: baseCtx, baseCancel: baseCancel,
 		materialized: map[string]bool{},
 		running:      map[string]*activeRun{}, inflight: map[string]bool{},
-		lastRuntime:           map[string]string{},
-		outboxPending:         map[string]struct{}{},
-		outboxRetries:         map[string]outboxRetryEntry{},
-		outboxBacklog:         map[string]bool{},
-		publishedIDs:          map[string]map[string]struct{}{},
-		pendingReply:          map[string]time.Time{},
-		pendingCommandCancel:  map[string]context.CancelFunc{},
-		stopRequested:         map[string]stopRequest{},
-		claudeFileSessions:    map[string]*ParsedSession{},
-		codexHistory:          map[string]codexHistoryEntry{},
-		activeEventSessions:   map[string]bool{},
-		lastTurnID:            map[string]string{},
-		interrupted:           map[string]bool{},
-		claudeTurnClosedAt:    map[string]int64{},
-		interruptTarget:       map[string]int{},
-		lastPublishedTS:       map[string]int64{},
-		pendingClientMessages: map[string][]pendingClientMessage{},
-		streamedSentText:      map[string]string{},
-		streamedPublishedAt:   map[string]time.Time{},
-		notices:               NewNoticeManager(),
-		lastPruneAt:           time.Now(),
-		hostMetrics:           newRuntimeHostMetricsCollector(cfg),
-		claudeControls:        map[string]claudeControlSelection{},
-		selectionOverrides:    map[string]SessionSelection{},
-		dshWeb:                newDSHWebClient(cfg),
-		claudeProbeFn:         probeClaudeCLI,
-		attachments:           newAttachmentMaterializer(cfg),
-		assetUploader:         newAssetUploader(cfg, state),
-		reconnect:             defaultReconnectPolicy(),
+		lastRuntime:            map[string]string{},
+		outboxPending:          map[string]struct{}{},
+		outboxRetries:          map[string]outboxRetryEntry{},
+		outboxBacklog:          map[string]bool{},
+		outboxInflightEvents:   map[string]string{},
+		outboxInflightMetadata: map[string]string{},
+		outboxResyncPending:    map[string]bool{},
+		outboxResyncReplayed:   map[string]bool{},
+		outboxResyncBatches:    map[string]string{},
+		outboxWake:             make(chan struct{}, 1),
+		publishedIDs:           map[string]map[string]struct{}{},
+		pendingReply:           map[string]time.Time{},
+		pendingCommandCancel:   map[string]context.CancelFunc{},
+		stopRequested:          map[string]stopRequest{},
+		claudeFileSessions:     map[string]*ParsedSession{},
+		codexHistory:           map[string]codexHistoryEntry{},
+		activeEventSessions:    map[string]bool{},
+		lastTurnID:             map[string]string{},
+		interrupted:            map[string]bool{},
+		claudeTurnClosedAt:     map[string]int64{},
+		interruptTarget:        map[string]int{},
+		lastPublishedTS:        map[string]int64{},
+		pendingClientMessages:  map[string][]pendingClientMessage{},
+		streamedSentText:       map[string]string{},
+		streamedPublishedAt:    map[string]time.Time{},
+		notices:                NewNoticeManager(),
+		lastPruneAt:            time.Now(),
+		hostMetrics:            newRuntimeHostMetricsCollector(cfg),
+		claudeControls:         map[string]claudeControlSelection{},
+		selectionOverrides:     map[string]SessionSelection{},
+		dshWeb:                 newDSHWebClient(cfg),
+		claudeProbeFn:          probeClaudeCLI,
+		attachments:            newAttachmentMaterializer(cfg),
+		assetUploader:          newAssetUploader(cfg, state),
+		reconnect:              defaultReconnectPolicy(),
 		networkWatcher: func(ctx context.Context) <-chan struct{} {
 			return watchNetworkChanges(ctx, 3*time.Second, localNetworkSignature)
 		},
@@ -645,9 +689,10 @@ func (r *Runtime) outboxLoop(ctx context.Context, peer *wsPeer) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.outboxWake:
+			r.drainOutbox(ctx, peer)
 		case <-ticker.C:
-			r.flushOutbox(ctx, peer)
-			r.refreshOutboxStatus()
+			r.drainOutbox(ctx, peer)
 		}
 	}
 }
@@ -855,12 +900,16 @@ func (r *Runtime) acpSessionUpdated(session *ParsedSession) {
 		r.mu.Lock()
 		active := r.running[session.SessionID] != nil
 		r.mu.Unlock()
+		durablePublished := r.publishSessionEvents(context.Background(), peer, session.SessionID, publishOptions{Final: true, Source: "acp-update"})
 		if active {
-			if itemID, text, revision, ok := acpStreamingAssistant(updated); ok {
+			// Stream only after the durable turn/user batch for this update has
+			// been enqueued, otherwise a delta could anchor to a previous or
+			// phantom turn before turn/start exists.
+			if itemID, text, revision, ok := acpStreamingAssistant(updated); ok &&
+				(durablePublished || len(r.publishedEventIDs(session.SessionID)) > 0) {
 				r.publishStreamingAssistantRevision(session.SessionID, itemID, text, revision)
 			}
 		}
-		r.publishSessionEvents(context.Background(), peer, session.SessionID, publishOptions{Final: true, Source: "acp-update"})
 	}
 }
 
@@ -1020,7 +1069,11 @@ func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessi
 		fileSession = r.claudeFileSessions[session.NativeSessionID]
 	}
 	r.mu.Unlock()
+	materialization := materializationRequestedFromContext(ctx)
 	if session == nil {
+		if materialization {
+			r.emitMaterializationMarker(peer, sessionID)
+		}
 		return
 	}
 	adapter := r.acpAdapterForSession(session)
@@ -1066,7 +1119,37 @@ func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessi
 	r.mu.Unlock()
 	// A full materialization replays the native history from its start; the
 	// server de-duplicates by event_id and can complete the backfill.
-	r.publishSessionEvents(ctx, peer, sessionID, publishOptions{Final: true, Backfill: true, ClaimNativeStart: true, Source: "backfill"})
+	opts := publishOptions{Final: true, Backfill: true, ClaimNativeStart: true, Source: "backfill"}
+	if materialization {
+		opts.Materialization = true
+		opts.Source = "materialization"
+	}
+	_, batches := r.publishSessionEventsResult(ctx, peer, sessionID, opts)
+	if materialization && batches == 0 {
+		// An empty ACP session still has to release the server's priming gate.
+		r.emitMaterializationMarker(peer, sessionID)
+	}
+}
+
+// emitMaterializationMarker queues the terminal empty materialization frame
+// through the durable outbox (preserving reconnect ordering and ack tracking).
+func (r *Runtime) emitMaterializationMarker(peer *wsPeer, sessionID string) error {
+	if r == nil || strings.TrimSpace(sessionID) == "" {
+		return errors.New("invalid materialization marker target")
+	}
+	frame := &waystationv2.ConnectorFrame{
+		BatchId: uuid.Must(uuid.NewV7()).String(),
+		Body: &waystationv2.ConnectorFrame_Events{Events: &waystationv2.EventBatch{
+			SessionId: sessionID, Materialization: true, AtNativeStart: true, Final: true,
+		}},
+	}
+	if err := r.enqueueDurable(peer, "event_batch", sessionID, frame); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("enqueue materialization final marker", "session", sessionID, "error", err)
+		}
+		return err
+	}
+	return nil
 }
 
 // emitNotice is the NoticeManager sink. Open/resolve/expire/cancel transitions
@@ -1743,6 +1826,10 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		return adapter.Create(ctx, r, cmd, payload, attachments)
 	case "session.interrupt":
+		stopSequence := commandSequenceFromContext(ctx)
+		if stopSequence == 0 {
+			stopSequence = r.nextCommandSequence()
+		}
 		r.mu.Lock()
 		session := r.scan.ByID[cmd.GetSessionId()]
 		r.mu.Unlock()
@@ -1759,7 +1846,7 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		if run != nil && run.interruptFailClosed {
 			interrupt := run.interrupt
 			r.mu.Unlock()
-			return r.interruptBridgeRun(cmd.GetSessionId(), run, interrupt)
+			return r.interruptBridgeRun(cmd.GetSessionId(), run, interrupt, stopSequence)
 		}
 		var interrupt func(context.Context) error
 		if run != nil {
@@ -1775,10 +1862,6 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 			r.mu.Lock()
 			r.scan = scan
 			r.mu.Unlock()
-		}
-		stopSequence := commandSequenceFromContext(ctx)
-		if stopSequence == 0 {
-			stopSequence = r.nextCommandSequence()
 		}
 		r.mu.Lock()
 		r.interrupted[cmd.GetSessionId()] = true

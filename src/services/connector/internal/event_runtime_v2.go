@@ -57,10 +57,23 @@ func (r *Runtime) runConnection(ctx context.Context, networkChanges <-chan struc
 	r.mu.Lock()
 	r.peer = peer
 	r.outboxPending = map[string]struct{}{}
-	r.outboxRetries = map[string]outboxRetryEntry{}
+	// Preserve metadata retry ordering across reconnects; session frame
+	// retries reset so durable rows replay immediately on the new connection.
+	retainedRetries := map[string]outboxRetryEntry{}
+	for id, entry := range r.outboxRetries {
+		if outboxMetadataKind(entry.Kind) {
+			retainedRetries[id] = entry
+		}
+	}
+	r.outboxRetries = retainedRetries
 	r.outboxBacklog = map[string]bool{}
+	r.outboxInflightEvents = map[string]string{}
+	r.outboxInflightMetadata = map[string]string{}
 	r.lastRuntime = map[string]string{}
 	r.mu.Unlock()
+	// Load durable resync markers before replaying the outbox so later event
+	// batches cannot overtake a pending full-window repair on reconnect.
+	r.rebuildOutboxResyncState()
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer func() {
@@ -117,8 +130,11 @@ func (r *Runtime) sendHello(peer *wsPeer) {
 	peer.enqueue(&waystationv2.ConnectorFrame{Body: &waystationv2.ConnectorFrame_Hello{Hello: &waystationv2.ConnectorHello{
 		ConnectorId: r.state.DeviceID, DeviceId: r.state.DeviceID, Hostname: r.state.Hostname,
 		Platform: hostPlatform(), Version: ConnectorVersion,
-		HostEpoch:    fmt.Sprintf("%d", time.Now().UnixNano()),
-		Capabilities: append([]string{"steer", "conversation.v2", "history.relay.v1", "uninstall.v1", capabilityHostFile}, r.hostMetricsCapabilities()...),
+		HostEpoch: fmt.Sprintf("%d", time.Now().UnixNano()),
+		Capabilities: append([]string{
+			"steer", "conversation.v2", "history.relay.v1", "uninstall.v1",
+			capabilityHostFile, capabilityMaterializationFinal,
+		}, r.hostMetricsCapabilities()...),
 	}}})
 }
 
@@ -510,7 +526,11 @@ func (r *Runtime) handleBackfill(ctx context.Context, peer *wsPeer, request *way
 	// file-backed snapshot. The adapter publishes the v2 snapshot/backfill for
 	// this connection through its Materialize hook.
 	if materialize := r.adapterMaterializer(sessionID); materialize != nil {
-		materialize(ctx, r, peer, sessionID)
+		materializeCtx := ctx
+		if request.GetMaterialization() {
+			materializeCtx = context.WithValue(ctx, materializationRequestKey{}, true)
+		}
+		materialize(materializeCtx, r, peer, sessionID)
 	} else if request.GetMaterialization() {
 		// Windowed log: an empty server window is materialized with the newest
 		// complete turns plus the open turn. The batch is persisted but not
@@ -519,22 +539,18 @@ func (r *Runtime) handleBackfill(ctx context.Context, peer *wsPeer, request *way
 		if targetTurns <= 0 {
 			targetTurns = 2
 		}
-		if !r.publishSessionEvents(ctx, peer, sessionID, publishOptions{
+		published, batches := r.publishSessionEventsResult(ctx, peer, sessionID, publishOptions{
 			Source:           "materialization",
 			Backfill:         true,
 			TargetTurns:      targetTurns,
 			ClaimNativeStart: true,
 			Materialization:  true,
 			Final:            true,
-		}) {
+		})
+		if batches == 0 && !published {
 			// An empty native session still has to answer: the server waits for
 			// the materialization marker to clear its pending window.
-			peer.enqueue(&waystationv2.ConnectorFrame{
-				BatchId: uuid.Must(uuid.NewV7()).String(),
-				Body: &waystationv2.ConnectorFrame_Events{Events: &waystationv2.EventBatch{
-					SessionId: sessionID, Materialization: true, AtNativeStart: true, Final: true,
-				}},
-			})
+			r.emitMaterializationMarker(peer, sessionID)
 		}
 	} else {
 		// A full request (empty server log: new materialization after retention/
@@ -574,6 +590,21 @@ func (r *Runtime) handleBackfill(ctx context.Context, peer *wsPeer, request *way
 		state, reason = "running", "session_active"
 	}
 	r.reportRuntimeForSession(peer, sessionID, state, reason)
+}
+
+type materializationRequestKey struct{}
+
+// capabilityMaterializationFinal advertises that this Connector sends Final=true
+// on the last chunk of every window materialization (file-backed and ACP). The
+// server uses its absence to tolerate legacy Connectors that never set Final.
+const capabilityMaterializationFinal = "events.materialization.final"
+
+func materializationRequestedFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	requested, _ := ctx.Value(materializationRequestKey{}).(bool)
+	return requested
 }
 
 // adapterMaterializer resolves the adapter-owned materialization hook for one

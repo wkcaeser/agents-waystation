@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -195,3 +196,101 @@ func TestStatusDataCarriesRuntimeStatusFields(t *testing.T) {
 
 func boolPointer(value bool) *bool { return &value }
 func intPointer(value int) *int    { return &value }
+
+func TestOutboxQuarantineVisibleInStatsDoctorAndStatus(t *testing.T) {
+	stateDir := t.TempDir()
+	index, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"event":"bad"}`)
+	if err := index.EnqueueOutbox(OutboxRecord{
+		ID: "quarantine-visible", Kind: "event_batch", SessionID: "session-q", Payload: payload, CreatedAtMS: nowMS(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.QuarantineOutbox("quarantine-visible"); err != nil {
+		t.Fatal(err)
+	}
+	index.SetOutboxLimits(1, 1<<20)
+	if err := index.EnqueueOutbox(OutboxRecord{
+		ID: "active-visible", Kind: "command_result", SessionID: "session-q", Payload: []byte("x"), CreatedAtMS: nowMS(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	active, quarantined, _, err := index.OutboxCounts()
+	if err != nil || active != 1 || quarantined != 1 {
+		t.Fatalf("OutboxCounts = %d/%d err=%v, want 1/1", active, quarantined, err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	active, quarantined, _, ok := outboxStatsReadOnly(stateDir)
+	if !ok || active != 1 || quarantined != 1 {
+		t.Fatalf("outboxStatsReadOnly = %d/%d ok=%v", active, quarantined, ok)
+	}
+	active, quarantined, ok = readOutboxCounts(stateDir)
+	if !ok || active != 1 || quarantined != 1 {
+		t.Fatalf("readOutboxCounts = %d/%d ok=%v", active, quarantined, ok)
+	}
+	check := doctorOutboxAgeCheck(stateDir)
+	if check.Status != doctorWarn || check.Code != "outbox_quarantined" || !strings.Contains(check.Message, "1 quarantined") {
+		t.Fatalf("doctor outbox check = %+v", check)
+	}
+	// Runtime status exposes the quarantined count too.
+	index, err = OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := NewRuntime(Config{StateDir: stateDir}, State{DeviceID: "dev-q"}, index, faultLogger())
+	runtime.refreshOutboxStatus()
+	status, ok := readStatusFile(stateDir)
+	if !ok || status.OutboxQuarantined == nil || *status.OutboxQuarantined != 1 {
+		t.Fatalf("status outbox quarantined = %+v ok=%v", status.OutboxQuarantined, ok)
+	}
+}
+
+func TestReadOnlyOutboxHandlesOldIndexWithoutQuarantinedColumn(t *testing.T) {
+	stateDir := t.TempDir()
+	index, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.EnqueueOutbox(OutboxRecord{
+		ID: "legacy-row", Kind: "event_batch", SessionID: "legacy-session",
+		Payload: []byte(`{"legacy":true}`), CreatedAtMS: nowMS(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(stateDir, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE outbox DROP COLUMN quarantined`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	active, quarantined, ok := readOutboxCounts(stateDir)
+	if !ok || active != 1 || quarantined != 0 {
+		t.Fatalf("readOutboxCounts old schema = %d/%d ok=%v, want 1/0", active, quarantined, ok)
+	}
+	count, quarantined, oldestMS, ok := outboxStatsReadOnly(stateDir)
+	if !ok || count != 1 || quarantined != 0 || oldestMS <= 0 {
+		t.Fatalf("outboxStatsReadOnly old schema = count:%d quar:%d oldest:%d ok=%v", count, quarantined, oldestMS, ok)
+	}
+	check := doctorOutboxAgeCheck(stateDir)
+	if check.Status != doctorPass || strings.Contains(check.Message, "not initialized") || !strings.Contains(check.Message, "1 pending frame") {
+		t.Fatalf("doctor old schema outbox check = %+v", check)
+	}
+	outboxCount, warnings, err := indexReadOnlyCheck(stateDir)
+	if err != nil || outboxCount != 1 || len(warnings) == 0 {
+		t.Fatalf("indexReadOnlyCheck old schema = count:%d warnings:%v err=%v", outboxCount, warnings, err)
+	}
+}

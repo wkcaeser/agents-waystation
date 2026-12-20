@@ -678,6 +678,7 @@ func (a *ACPAdapter) SendWithAttachments(ctx context.Context, nativeSessionID, t
 		timedOut = true
 	}
 	a.mu.Lock()
+	userItemID = prompt.userItemID
 	delete(a.activePrompts, nativeSessionID)
 	a.mu.Unlock()
 	a.expirePendingForSession(nativeSessionID)

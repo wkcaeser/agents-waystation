@@ -14,19 +14,20 @@ import (
 const statusOnlineTimeout = 5 * time.Second
 
 type statusFile struct {
-	Version         string            `json:"version"`
-	State           string            `json:"state"`
-	Paired          *bool             `json:"paired"`
-	DeviceID        string            `json:"deviceId"`
-	ServerURL       string            `json:"serverUrl"`
-	HostKind        string            `json:"hostKind"`
-	LastConnectedAt string            `json:"lastConnectedAt"`
-	OutboxPending   *int              `json:"outboxPending"`
-	OutboxOldestAt  string            `json:"outboxOldestAt,omitempty"`
-	LastScanAt      string            `json:"lastScanAt,omitempty"`
-	Watchers        map[string]string `json:"watchers,omitempty"`
-	LastError       string            `json:"lastError"`
-	Running         *bool             `json:"running"`
+	Version           string            `json:"version"`
+	State             string            `json:"state"`
+	Paired            *bool             `json:"paired"`
+	DeviceID          string            `json:"deviceId"`
+	ServerURL         string            `json:"serverUrl"`
+	HostKind          string            `json:"hostKind"`
+	LastConnectedAt   string            `json:"lastConnectedAt"`
+	OutboxPending     *int              `json:"outboxPending"`
+	OutboxQuarantined *int              `json:"outboxQuarantined,omitempty"`
+	OutboxOldestAt    string            `json:"outboxOldestAt,omitempty"`
+	LastScanAt        string            `json:"lastScanAt,omitempty"`
+	Watchers          map[string]string `json:"watchers,omitempty"`
+	LastError         string            `json:"lastError"`
+	Running           *bool             `json:"running"`
 }
 
 type statusOnline struct {
@@ -36,22 +37,23 @@ type statusOnline struct {
 }
 
 type statusData struct {
-	Version         string            `json:"version"`
-	StateDir        string            `json:"stateDir"`
-	State           string            `json:"state"`
-	Paired          bool              `json:"paired"`
-	DeviceID        string            `json:"deviceId"`
-	ServerURL       string            `json:"serverUrl"`
-	HostKind        string            `json:"hostKind"`
-	Hostname        string            `json:"hostname"`
-	OutboxPending   *int              `json:"outboxPending"`
-	OutboxOldestAt  string            `json:"outboxOldestAt,omitempty"`
-	LastScanAt      string            `json:"lastScanAt,omitempty"`
-	Watchers        map[string]string `json:"watchers,omitempty"`
-	Running         *bool             `json:"running"`
-	LastConnectedAt string            `json:"lastConnectedAt"`
-	LastError       string            `json:"lastError"`
-	Online          *statusOnline     `json:"online,omitempty"`
+	Version           string            `json:"version"`
+	StateDir          string            `json:"stateDir"`
+	State             string            `json:"state"`
+	Paired            bool              `json:"paired"`
+	DeviceID          string            `json:"deviceId"`
+	ServerURL         string            `json:"serverUrl"`
+	HostKind          string            `json:"hostKind"`
+	Hostname          string            `json:"hostname"`
+	OutboxPending     *int              `json:"outboxPending"`
+	OutboxQuarantined *int              `json:"outboxQuarantined,omitempty"`
+	OutboxOldestAt    string            `json:"outboxOldestAt,omitempty"`
+	LastScanAt        string            `json:"lastScanAt,omitempty"`
+	Watchers          map[string]string `json:"watchers,omitempty"`
+	Running           *bool             `json:"running"`
+	LastConnectedAt   string            `json:"lastConnectedAt"`
+	LastError         string            `json:"lastError"`
+	Online            *statusOnline     `json:"online,omitempty"`
 }
 
 func (c *CLI) runStatus(ctx context.Context, args []string) int {
@@ -116,14 +118,17 @@ func (c *CLI) collectStatus(ctx context.Context, cfg Config, online bool) (statu
 		data.Running = status.Running
 		data.LastScanAt = status.LastScanAt
 		data.OutboxOldestAt = status.OutboxOldestAt
+		data.OutboxQuarantined = status.OutboxQuarantined
 		data.Watchers = status.Watchers
 	} else if _, statErr := os.Stat(filepath.Join(cfg.StateDir, "status.json")); statErr == nil {
 		warnings = append(warnings, "status.json is not valid JSON")
 	}
-	if count, ok := readOutboxCount(cfg.StateDir); ok {
+	if count, quarantined, ok := readOutboxCounts(cfg.StateDir); ok {
 		data.OutboxPending = &count
+		data.OutboxQuarantined = &quarantined
 	} else if statusOK {
 		data.OutboxPending = status.OutboxPending
+		data.OutboxQuarantined = status.OutboxQuarantined
 	}
 	if online {
 		status := c.statusOnlineCheck(ctx, cfg)
@@ -174,6 +179,9 @@ func (c *CLI) printStatus(data statusData) {
 		fmt.Fprintf(c.out(), "outbox pending: %d\n", *data.OutboxPending)
 	} else {
 		fmt.Fprintln(c.out(), "outbox pending: unknown (index.db not found)")
+	}
+	if data.OutboxQuarantined != nil {
+		fmt.Fprintf(c.out(), "outbox quarantined: %d\n", *data.OutboxQuarantined)
 	}
 	if data.Running != nil {
 		fmt.Fprintf(c.out(), "running: %t\n", *data.Running)

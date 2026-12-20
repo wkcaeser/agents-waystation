@@ -388,6 +388,47 @@ func TestACPStreamingMessageIDAppearsMidStreamDoesNotSplit(t *testing.T) {
 	if len(state.items) != 1 {
 		t.Fatalf("items = %d, want one logical message", len(state.items))
 	}
+	if _, _, _, ok := acpStreamingAssistant(state.snapshot()); !ok {
+		t.Fatal("a message locked by a later messageId (with no prior durable publication) should stream")
+	}
+	locked := newACPTestState(t, "locked-stream")
+	_, emitted := applyACPTestUpdate(t, locked, acpTestMessageChunkWithID("agent_message_chunk", "m-1", "hello"), 1000)
+	if len(emitted) != 1 {
+		t.Fatalf("locked chunk emitted %d items", len(emitted))
+	}
+	if _, _, _, ok := acpStreamingAssistant(locked.snapshot()); !ok {
+		t.Fatal("a message with a native id from its first chunk must be streamable")
+	}
+}
+
+func TestACPMessageIDAfterToolSegmentAdoptsPositionalSegment(t *testing.T) {
+	state := newACPTestState(t, "after-tool")
+	applyACPTestUpdate(t, state, acpTestTextChunk("agent_message_chunk", "before "), 1000)
+	if _, _, _, ok := acpStreamingAssistant(state.snapshot()); ok {
+		t.Fatal("a positional message without messageId must not stream")
+	}
+	applyACPTestUpdate(t, state, map[string]any{
+		"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "shell", "status": "pending",
+	}, 1001)
+	_, adopted := applyACPTestUpdate(t, state, acpTestMessageChunkWithID("agent_message_chunk", "m-after-tool", "after"), 1002)
+	if len(adopted) != 1 || adopted[0].ItemID != "acp:after-tool:assistant:msg:m-after-tool" {
+		t.Fatalf("adopted item = %+v", adopted)
+	}
+	if got := acpTestMessageText(t, adopted[0]); got != "before after" {
+		t.Fatalf("adopted text = %q, want before after", got)
+	}
+	assistantItems := 0
+	for _, item := range state.items {
+		if item.Kind == "message" && acpTestPayloadMap(t, item)["role"] == "assistant" {
+			assistantItems++
+		}
+	}
+	if assistantItems != 1 {
+		t.Fatalf("assistant message items = %d, want one merged item", assistantItems)
+	}
+	if _, _, _, ok := acpStreamingAssistant(state.snapshot()); !ok {
+		t.Fatal("message locked after tool segment should stream")
+	}
 }
 
 func TestACPOptimisticUserEchoAdoptsNativeMessageID(t *testing.T) {

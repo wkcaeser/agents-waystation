@@ -14,7 +14,11 @@ import (
 )
 
 type Config struct {
-	ServerURL               string
+	ServerURL string
+	// ServerURLExplicit records whether --server or WAYSTATION_SERVER_URL
+	// supplied the URL for this run (as opposed to falling back to state.json or
+	// the built-in default). It is runtime-only and never persisted.
+	ServerURLExplicit       bool
 	Token                   string
 	PairCode                string
 	StateDir                string
@@ -56,6 +60,8 @@ type Config struct {
 	NoticeMaxWait time.Duration
 }
 
+const defaultConnectorServerURL = "http://127.0.0.1:8080"
+
 // configFlags owns the flag values shared by run and the finite CLI
 // subcommands. Keeping one definition guarantees that a flag accepted by one
 // command has the same env/default precedence everywhere.
@@ -88,7 +94,7 @@ func newConfigFlagSet(name string, output io.Writer) (*flag.FlagSet, *configFlag
 	}
 	values := &configFlags{}
 	cfg := &values.cfg
-	cfg.ServerURL = envOr("WAYSTATION_SERVER_URL", "http://127.0.0.1:8080")
+	cfg.ServerURL = envOr("WAYSTATION_SERVER_URL", defaultConnectorServerURL)
 	if strings.TrimSpace(os.Getenv("WAYSTATION_SERVER_URL")) != "" {
 		values.serverURLSet = true
 	}
@@ -154,6 +160,7 @@ func (v *configFlags) finalize() (Config, error) {
 			cfg.ServerURL = state.ServerURL
 		}
 	}
+	cfg.ServerURLExplicit = v.serverURLSet
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if cfg.ServerURL == "" {
 		return cfg, errors.New("server URL is required")

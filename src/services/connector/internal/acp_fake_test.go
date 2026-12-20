@@ -335,6 +335,33 @@ func (f *fakeACP) startPermission(prompt fakeACPPrompt) {
 }
 
 func (f *fakeACP) sendNormalUpdates(prompt fakeACPPrompt) {
+	if f.scenario == "message_id" {
+		f.notify("session/update", map[string]any{
+			"sessionId": prompt.sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "user_message_chunk",
+				"messageId":     "user-1",
+				"content":       map[string]any{"type": "text", "text": prompt.text},
+			},
+		})
+		f.notify("session/update", map[string]any{
+			"sessionId": prompt.sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"messageId":     "assistant-1",
+				"content":       map[string]any{"type": "text", "text": "Hi "},
+			},
+		})
+		f.notify("session/update", map[string]any{
+			"sessionId": prompt.sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"messageId":     "assistant-1",
+				"content":       map[string]any{"type": "text", "text": "there"},
+			},
+		})
+		return
+	}
 	f.notify("session/update", map[string]any{
 		"sessionId": prompt.sessionID,
 		"update": map[string]any{

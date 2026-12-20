@@ -280,11 +280,19 @@ func (c *CLI) doctorTokenCheck(cfg Config) (doctorCheck, string) {
 	token := cfg.Token
 	source := "flag/env"
 	if token == "" {
-		if strings.TrimSpace(state.Token) != "" && strings.TrimSpace(state.ServerURL) != "" &&
-			normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
-			return doctorCheck{Name: "token", Status: doctorFail, Code: "token_origin_mismatch",
-				Message: fmt.Sprintf("stored connector token belongs to %s; refusing to use it with server %s; re-pair with --pair-code or pass --token",
-					state.ServerURL, cfg.ServerURL)}, ""
+		if strings.TrimSpace(state.Token) != "" {
+			origin := strings.TrimSpace(state.ServerURL)
+			if origin == "" {
+				if configServerURLExplicit(cfg) {
+					return doctorCheck{Name: "token", Status: doctorFail, Code: "token_origin_mismatch",
+						Message: fmt.Sprintf("state.json has no serverUrl; the stored connector token's origin is unknown; refusing to use it with explicitly configured server %s; re-pair with --pair-code or pass --token",
+							cfg.ServerURL)}, ""
+				}
+			} else if normalizedServerURL(origin) != normalizedServerURL(cfg.ServerURL) {
+				return doctorCheck{Name: "token", Status: doctorFail, Code: "token_origin_mismatch",
+					Message: fmt.Sprintf("stored connector token belongs to %s; refusing to use it with server %s; re-pair with --pair-code or pass --token",
+						origin, cfg.ServerURL)}, ""
+			}
 		}
 		token = state.Token
 		source = "state.json"
@@ -539,9 +547,13 @@ func doctorWatcherCheck(stateDir string) doctorCheck {
 }
 
 func doctorOutboxAgeCheck(stateDir string) doctorCheck {
-	count, oldestMS, ok := outboxStatsReadOnly(stateDir)
+	count, quarantined, oldestMS, ok := outboxStatsReadOnly(stateDir)
 	if !ok {
 		return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok", Message: "outbox not initialized yet"}
+	}
+	if quarantined > 0 {
+		return doctorCheck{Name: "outbox_age", Status: doctorWarn, Code: "outbox_quarantined",
+			Message: fmt.Sprintf("outbox has %d quarantined permanently rejected frame(s) and %d active pending frame(s)", quarantined, count)}
 	}
 	if count == 0 {
 		return doctorCheck{Name: "outbox_age", Status: doctorPass, Code: "ok", Message: "outbox is empty"}

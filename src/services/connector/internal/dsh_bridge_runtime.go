@@ -38,6 +38,8 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	platformID := dshBridgePlatformSessionID(dshBridgeNamespace(r.state.DeviceID), session.NativeSessionID)
+	startDone := make(chan struct{})
 
 	r.mu.Lock()
 	if existing := r.running[session.SessionID]; existing != nil {
@@ -45,36 +47,111 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 		return codexRunResult{}, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
 	}
 	run := &activeRun{cancel: cancel}
+	run.bridgePlatformID = platformID
+	run.bridgeNativeID = session.NativeSessionID
+	run.bridgeStartDone = startDone
+	run.interruptFailClosed = true
+	run.interrupt = func(interruptCtx context.Context) error {
+		r.mu.Lock()
+		if !run.bridgeStartTurnCalled {
+			// Stop before StartTurn: cancel the pending send immediately. It is
+			// re-checked after staging/baseline and before StartTurn, so a slow
+			// attachment stage cannot let the turn launch after Stop timed out.
+			run.bridgePreStartStop = true
+			cancel := run.cancel
+			r.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return nil
+		}
+		r.mu.Unlock()
+		select {
+		case <-startDone:
+		case <-interruptCtx.Done():
+			return interruptCtx.Err()
+		}
+		r.mu.Lock()
+		accepted := run.bridgeAccepted
+		nativeID := run.bridgeNativeID
+		platformID := run.bridgePlatformID
+		bridge := r.dshBridge
+		r.mu.Unlock()
+		if !accepted {
+			return nil
+		}
+		if bridge == nil {
+			return &dshBridgeRPCError{Code: "unsupported_capability", Message: "the DSH Desktop Bridge is not configured"}
+		}
+		return bridge.Interrupt(interruptCtx, dshBridgeInterruptRequest{
+			PlatformSessionID: platformID,
+			NativeSessionID:   nativeID,
+		})
+	}
 	r.running[session.SessionID] = run
 	r.mu.Unlock()
 	accepted := false
 	defer func() {
-		if accepted {
-			return
-		}
 		r.mu.Lock()
-		if r.running[session.SessionID] == run {
+		if run.bridgeStartDone != nil {
+			run.bridgeStartDone = nil
+			close(startDone)
+		}
+		if !accepted && r.running[session.SessionID] == run {
 			delete(r.running, session.SessionID)
 		}
 		r.mu.Unlock()
 	}()
-	baselineUpdatedAtMS := session.UpdatedAtMS
-	baselineMsgID := session.LatestNativeMsgID
-
 	result := codexRunResult{
 		NativeSessionID: session.NativeSessionID, SessionID: session.SessionID,
 		Runtime: "dsh_bridge",
 	}
 	staged, cleanup, err := r.dshBridge.StageAttachments(runCtx, commandID, descriptors)
 	if err != nil {
+		r.mu.Lock()
+		stopped := run.bridgePreStartStop || run.interrupted
+		r.mu.Unlock()
+		if stopped || runCtx.Err() != nil {
+			result.Status = "interrupted"
+			return result, nil
+		}
 		return result, commandErrorFromBridge(err)
 	}
 	if cleanup == nil {
 		cleanup = func() {}
 	}
 	defer cleanup()
+	// Capture the baseline from the freshest native snapshot immediately before
+	// StartTurn. A stale r.scan snapshot could already differ from the file by
+	// the time the bridge turn starts, making earlier native progress look like
+	// this turn's completion.
+	r.mu.Lock()
+	stopped := run.bridgePreStartStop || run.interrupted
+	r.mu.Unlock()
+	if stopped || runCtx.Err() != nil {
+		result.Status = "interrupted"
+		return result, nil
+	}
+	baselineSession := r.freshBridgeBaselineSession(runCtx, session)
+	baselineUpdatedAtMS := session.UpdatedAtMS
+	baselineMsgID := session.LatestNativeMsgID
+	if baselineSession != nil {
+		baselineUpdatedAtMS = baselineSession.UpdatedAtMS
+		baselineMsgID = baselineSession.LatestNativeMsgID
+	}
+	r.mu.Lock()
+	stopped = run.bridgePreStartStop || run.interrupted
+	if !stopped && runCtx.Err() == nil {
+		run.bridgeStartTurnCalled = true
+	} else {
+		run.bridgePreStartStop = true
+	}
+	r.mu.Unlock()
+	if stopped || runCtx.Err() != nil {
+		result.Status = "interrupted"
+		return result, nil
+	}
 
-	platformID := dshBridgePlatformSessionID(dshBridgeNamespace(r.state.DeviceID), session.NativeSessionID)
 	turn, err := r.dshBridge.StartTurn(runCtx, dshBridgeTurnRequest{
 		PlatformSessionID: platformID,
 		NativeSessionID:   session.NativeSessionID,
@@ -95,17 +172,51 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 	}
 	result.NativeSessionID = turn.NativeSessionID
 	result.Status = "sent"
+	r.mu.Lock()
+	run.bridgeAccepted = true
+	if nativeID := strings.TrimSpace(turn.NativeSessionID); nativeID != "" {
+		run.bridgeNativeID = nativeID
+	}
+	run.bridgePlatformID = platformID
+	r.mu.Unlock()
 	// The plugin accepted the turn, but the Bridge has no completion/status
 	// subscription RPC. Keep the run active so Stop/status stay truthful and a
 	// second prompt cannot race the running turn; Stop uses interruptSession,
 	// while the native scan (or the scoped timeout) releases it when the turn
 	// actually settles.
 	if !r.retainBridgePendingRun(session.SessionID, run, baselineUpdatedAtMS, baselineMsgID, platformID, turn.NativeSessionID) {
+		r.mu.Lock()
+		run.bridgeAccepted = false
+		r.mu.Unlock()
 		return result, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
 	}
 	r.persistBridgePendingRun(session.SessionID, run)
 	accepted = true
 	return result, nil
+}
+
+func (r *Runtime) freshBridgeBaselineSession(ctx context.Context, session *ParsedSession) *ParsedSession {
+	if r == nil || session == nil {
+		return session
+	}
+	if r.bridgeBaselineRefresh != nil {
+		if fresh := r.bridgeBaselineRefresh(ctx, session); fresh != nil {
+			return fresh
+		}
+		return session
+	}
+	r.mu.Lock()
+	scanner := r.dshScanner
+	r.mu.Unlock()
+	if scanner == nil || strings.TrimSpace(session.Path) == "" {
+		return session
+	}
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	if fresh := scanner.RefreshSession(ctx, session); fresh != nil {
+		return fresh
+	}
+	return session
 }
 
 // retainBridgePendingRun marks an accepted Bridge turn as pending until the
@@ -246,7 +357,7 @@ func (r *Runtime) restoreBridgePendingRuns() {
 // stop/reply markers stay untouched so the session keeps reporting active and
 // Stop can be retried. Only a successful RPC releases the run and publishes the
 // interrupted state like the normal stop path.
-func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt func(context.Context) error) (string, []byte, error) {
+func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt func(context.Context) error, stopSequence int64) (string, []byte, error) {
 	if interrupt == nil {
 		return "failed", nil, &commandError{Code: "unsupported_capability", Err: errors.New("the DSH Desktop Bridge cannot interrupt this turn")}
 	}
@@ -270,6 +381,11 @@ func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt
 		run.interrupted = true
 	}
 	r.interrupted[sessionID] = true
+	// Preserve the Stop ordering for sends that were already received. A later
+	// independent send has a higher sequence and clears this marker without
+	// being cancelled; an earlier in-flight send must not start a new turn after
+	// this successful interrupt released the bridge run.
+	r.stopRequested[sessionID] = stopRequest{At: time.Now(), Sequence: stopSequence}
 	delete(r.pendingReply, sessionID)
 	pendingCancel := r.pendingCommandCancel[sessionID]
 	r.mu.Unlock()

@@ -52,6 +52,11 @@ type acpEventMessagePayload struct {
 	Blocks    []acpEventPayloadBlock `json:"blocks"`
 	CreatedAt string                 `json:"createdAt"`
 	MessageID string                 `json:"messageId,omitempty"`
+	// IdentityLocked is set when the native messageId was present from the
+	// message's first chunk. Only such a message has a stable message/step id
+	// for live delta streaming; a message that acquires its id mid-stream keeps
+	// its durable settlement deferred until completion.
+	IdentityLocked bool `json:"identityLocked,omitempty"`
 }
 
 type acpEventReasoningPayload struct {
@@ -263,28 +268,40 @@ func acpStreamingAssistant(session *ParsedSession) (itemID, text string, revisio
 	if session == nil || len(session.Items) == 0 {
 		return "", "", 0, false
 	}
-	item := session.Items[len(session.Items)-1]
-	if item.Kind != "message" {
-		return "", "", 0, false
-	}
-	var payload acpEventMessagePayload
-	if json.Unmarshal(item.PayloadJSON, &payload) != nil ||
-		!strings.EqualFold(strings.TrimSpace(payload.Role), "assistant") {
-		return "", "", 0, false
-	}
-	parts := make([]string, 0, len(payload.Blocks))
-	for _, block := range payload.Blocks {
-		switch strings.ToLower(strings.TrimSpace(block.Type)) {
-		case "text", "markdown":
-			if block.Text != "" {
-				parts = append(parts, block.Text)
+	// Tool-call/update items can sit after the assistant message item in ordinal
+	// order while the same native message keeps streaming. Walk back to the
+	// nearest message item, stopping at a user turn boundary.
+	for index := len(session.Items) - 1; index >= 0; index-- {
+		item := session.Items[index]
+		if item.Kind != "message" {
+			continue
+		}
+		var payload acpEventMessagePayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(payload.Role))
+		if role == "user" {
+			return "", "", 0, false
+		}
+		if role != "assistant" || !payload.IdentityLocked {
+			return "", "", 0, false
+		}
+		parts := make([]string, 0, len(payload.Blocks))
+		for _, block := range payload.Blocks {
+			switch strings.ToLower(strings.TrimSpace(block.Type)) {
+			case "text", "markdown":
+				if block.Text != "" {
+					parts = append(parts, block.Text)
+				}
 			}
 		}
+		if len(parts) == 0 {
+			return "", "", 0, false
+		}
+		return item.ItemID, strings.Join(parts, "\n\n"), item.Revision, true
 	}
-	if len(parts) == 0 {
-		return "", "", 0, false
-	}
-	return item.ItemID, strings.Join(parts, "\n\n"), item.Revision, true
+	return "", "", 0, false
 }
 
 // acpEventBlocks maps parsed message blocks to wire blocks and records local

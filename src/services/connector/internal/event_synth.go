@@ -272,7 +272,7 @@ func (b *conversationBuilder) beginStepWithKey(ts int64, ordinal, nativeStepKey 
 		if nativeStepKey == "" || nativeStepKey == b.nativeStepKey {
 			return
 		}
-		b.closeStep(ts, ordinal)
+		b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
 	}
 	b.stepIndex++
 	if nativeStepKey != "" {
@@ -315,11 +315,15 @@ func (b *conversationBuilder) flushAssistant() {
 	}
 	for index, chunk := range chunks {
 		partKey := messageKey
+		messageIdentityKey := messageKey
 		if len(chunks) > 1 {
 			partKey = fmt.Sprintf("%s:part%d", messageKey, index)
+			if index != 0 {
+				messageIdentityKey = partKey
+			}
 		}
-		b.appendEventWithAssets(NewAssistantMessageEvent(
-			b.harnessKind, b.sessionID, partKey, b.turnKey, b.stepKey, "",
+		b.appendEventWithAssets(NewAssistantMessagePartEvent(
+			b.harnessKind, b.sessionID, partKey, messageIdentityKey, b.turnKey, b.stepKey, "",
 			chunk, nil, false, "", b.ord(b.assistantOrd, 30+index), ts,
 		), b.ord(b.assistantOrd, 30+index), assets)
 		assets = nil // assets belong to the first settlement only
@@ -336,7 +340,7 @@ func (b *conversationBuilder) closeStep(ts int64, ordinal string) {
 	if !b.stepOpen {
 		return
 	}
-	b.appendEvent(NewStepEndEvent(b.harnessKind, b.sessionID, b.turnKey, b.stepKey, uint32(b.turnIndex), uint32(b.stepIndex), b.time(ts)), b.ord(ordinal, 50))
+	b.appendEvent(NewStepEndEvent(b.harnessKind, b.sessionID, b.turnKey, b.stepKey, uint32(b.turnIndex), uint32(b.stepIndex), b.time(ts)), b.ord(ordinal, 85))
 	b.stepOpen = false
 	b.nativeStepKey = ""
 }
@@ -410,9 +414,11 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthAssistantText:
+		continueSameMessage := b.suppressRunningAssistant && item.MessageKey != "" &&
+			item.MessageKey == b.assistantMessageKey
 		b.beginStepWithKey(ts, ordinal, item.StepKey)
-		if b.stepTools {
-			b.closeStep(ts, ordinal)
+		if b.stepTools && !continueSameMessage {
+			b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
 			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
@@ -425,7 +431,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 	case SynthAssistantReasoning:
 		b.beginStepWithKey(ts, ordinal, item.StepKey)
 		if b.stepTools {
-			b.closeStep(ts, ordinal)
+			b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
 			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
@@ -436,8 +442,18 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthToolCall:
-		b.beginStepWithKey(ts, ordinal, item.StepKey)
-		b.flushAssistant()
+		toolStepKey := item.StepKey
+		if b.suppressRunningAssistant && len(b.assistantBlocks) > 0 &&
+			strings.TrimSpace(toolStepKey) != "" && strings.TrimSpace(toolStepKey) != b.nativeStepKey {
+			// ACP can attach messageId to a tool_call before the assistant text
+			// chunks carry it. Keep the pending assistant step open across that
+			// tool boundary instead of closing/flushing the partial answer.
+			toolStepKey = ""
+		}
+		b.beginStepWithKey(ts, ordinal, toolStepKey)
+		if !b.suppressRunningAssistant {
+			b.flushAssistant()
+		}
 		call := item.ToolCall
 		callID := strings.TrimSpace(call.CallID)
 		if callID == "" {

@@ -81,7 +81,8 @@ func OpenIndex(stateDir string) (*Index, error) {
 			kind TEXT NOT NULL,
 			session_id TEXT NOT NULL DEFAULT '',
 			payload BLOB NOT NULL,
-			created_at_ms INTEGER NOT NULL
+			created_at_ms INTEGER NOT NULL,
+			quarantined INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS outbox_resync (
 			session_id TEXT PRIMARY KEY,
@@ -196,6 +197,10 @@ func OpenIndex(stateDir string) (*Index, error) {
 		return nil, err
 	}
 	if _, err := db.Exec(`ALTER TABLE session_selections ADD COLUMN web_owned INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`ALTER TABLE outbox ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		_ = db.Close()
 		return nil, err
 	}
@@ -731,18 +736,18 @@ func (i *Index) SetOutboxLimits(maxRows int, maxBytes int64) {
 func (i *Index) trimOutbox(tx *sql.Tx) error {
 	var rows int
 	var bytes int64
-	if err := tx.QueryRow(`SELECT count(*),COALESCE(sum(length(payload)),0) FROM outbox`).Scan(&rows, &bytes); err != nil {
+	if err := tx.QueryRow(`SELECT count(*),COALESCE(sum(length(payload)),0) FROM outbox WHERE quarantined=0`).Scan(&rows, &bytes); err != nil {
 		return err
 	}
 	if rows <= i.outboxMaxRows && bytes <= i.outboxMaxBytes {
 		return nil
 	}
 	// Keep only the newest metadata snapshot per kind.
-	if _, err := tx.Exec(`DELETE FROM outbox WHERE kind IN ('harnesses','sessions')
-		AND seq NOT IN (SELECT max(seq) FROM outbox WHERE kind IN ('harnesses','sessions') GROUP BY kind)`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM outbox WHERE quarantined=0 AND kind IN ('harnesses','sessions')
+		AND seq NOT IN (SELECT max(seq) FROM outbox WHERE quarantined=0 AND kind IN ('harnesses','sessions') GROUP BY kind)`); err != nil {
 		return err
 	}
-	if err := tx.QueryRow(`SELECT count(*),COALESCE(sum(length(payload)),0) FROM outbox`).Scan(&rows, &bytes); err != nil {
+	if err := tx.QueryRow(`SELECT count(*),COALESCE(sum(length(payload)),0) FROM outbox WHERE quarantined=0`).Scan(&rows, &bytes); err != nil {
 		return err
 	}
 	for rows > i.outboxMaxRows || bytes > i.outboxMaxBytes {
@@ -750,7 +755,7 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 		var sessionID string
 		var size int64
 		err := tx.QueryRow(`SELECT seq,session_id,length(payload) FROM outbox
-			WHERE kind IN ('timeline','event_batch') ORDER BY seq ASC LIMIT 1`).Scan(&seq, &sessionID, &size)
+			WHERE quarantined=0 AND kind IN ('timeline','event_batch') ORDER BY seq ASC LIMIT 1`).Scan(&seq, &sessionID, &size)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -775,7 +780,7 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 		var seq int64
 		var kind, sessionID string
 		var size int64
-		err := tx.QueryRow(`SELECT seq,kind,session_id,length(payload) FROM outbox ORDER BY seq ASC LIMIT 1`).Scan(&seq, &kind, &sessionID, &size)
+		err := tx.QueryRow(`SELECT seq,kind,session_id,length(payload) FROM outbox WHERE quarantined=0 ORDER BY seq ASC LIMIT 1`).Scan(&seq, &kind, &sessionID, &size)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -844,7 +849,7 @@ func (i *Index) PendingOutbox(limit int) ([]OutboxRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 1000
 	}
-	rows, err := i.db.Query(`SELECT id,kind,session_id,payload,created_at_ms FROM outbox ORDER BY seq ASC LIMIT ?`, limit)
+	rows, err := i.db.Query(`SELECT id,kind,session_id,payload,created_at_ms FROM outbox WHERE quarantined=0 ORDER BY seq ASC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -876,15 +881,68 @@ func (i *Index) CountOutboxForSession(sessionID string) (int, error) {
 		return 0, nil
 	}
 	var count int
-	err := i.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE session_id=?`, sessionID).Scan(&count)
+	err := i.db.QueryRow(`SELECT COUNT(*) FROM outbox WHERE session_id=? AND quarantined=0`, sessionID).Scan(&count)
 	return count, err
 }
 
-// OutboxStats returns the number of durable outbox rows and the timestamp of
-// the oldest one (0 when the outbox is empty). Used by the status file and
-// doctor to surface a stuck outbox without loading payloads.
+// OutboxRecordInfo returns the session and kind for a durable row.
+func (i *Index) OutboxRecordInfo(outboxID string) (sessionID, kind string, exists bool, err error) {
+	if strings.TrimSpace(outboxID) == "" {
+		return "", "", false, nil
+	}
+	err = i.db.QueryRow(`SELECT session_id,kind FROM outbox WHERE id=?`, outboxID).Scan(&sessionID, &kind)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return sessionID, kind, true, nil
+}
+
+// MarkOutboxResync records that a session needs a full re-materialization
+// because a durable event frame was quarantined/dropped.
+func (i *Index) MarkOutboxResync(sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	_, err := i.db.Exec(`INSERT INTO outbox_resync(session_id,created_at_ms) VALUES(?,?)
+		ON CONFLICT(session_id) DO UPDATE SET created_at_ms=excluded.created_at_ms`, sessionID, nowMS())
+	return err
+}
+
+// QuarantineOutbox keeps a permanently rejected durable frame for diagnostics
+// and manual recovery while removing it from the active ordering queue, so one
+// bad head cannot wedge every later frame for the session.
+func (i *Index) QuarantineOutbox(outboxID string) error {
+	if strings.TrimSpace(outboxID) == "" {
+		return nil
+	}
+	if _, err := i.db.Exec(`UPDATE outbox SET quarantined=1 WHERE id=?`, outboxID); err != nil {
+		return err
+	}
+	// Quarantined rows are excluded from the active queue and its trim budget,
+	// but keep a bounded diagnostic history so they cannot grow without limit.
+	_, err := i.db.Exec(`DELETE FROM outbox WHERE quarantined=1 AND seq NOT IN (
+		SELECT seq FROM outbox WHERE quarantined=1 ORDER BY seq DESC LIMIT 1000)`)
+	return err
+}
+
+// OutboxCounts returns active and quarantined row counts plus the oldest active
+// timestamp (0 when the active queue is empty).
+func (i *Index) OutboxCounts() (active, quarantined int, oldestCreatedAtMS int64, err error) {
+	err = i.db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN quarantined=0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN quarantined=1 THEN 1 ELSE 0 END),0),
+		COALESCE(MIN(CASE WHEN quarantined=0 THEN created_at_ms END),0)
+		FROM outbox`).Scan(&active, &quarantined, &oldestCreatedAtMS)
+	return active, quarantined, oldestCreatedAtMS, err
+}
+
+// OutboxStats returns the active outbox row count and the timestamp of the
+// oldest one. Kept for callers that only need the active queue.
 func (i *Index) OutboxStats() (count int, oldestCreatedAtMS int64, err error) {
-	err = i.db.QueryRow(`SELECT COUNT(*), COALESCE(MIN(created_at_ms),0) FROM outbox`).Scan(&count, &oldestCreatedAtMS)
+	count, _, oldestCreatedAtMS, err = i.OutboxCounts()
 	return count, oldestCreatedAtMS, err
 }
 

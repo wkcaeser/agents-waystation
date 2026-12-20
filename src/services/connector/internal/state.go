@@ -28,23 +28,43 @@ func LoadOrCreateState(cfg Config) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	rawOrigin := strings.TrimSpace(state.ServerURL)
+	pairing := strings.TrimSpace(cfg.PairCode) != ""
 	state = stateWithDefaults(cfg, state)
 	// A stored token is bound to the server that issued the pairing. Refuse to
 	// present it to a different explicitly configured server unless the operator
 	// supplies a replacement token or a new pair code.
-	if strings.TrimSpace(cfg.PairCode) == "" {
+	skipSave := false
+	if !pairing {
 		if strings.TrimSpace(cfg.Token) != "" {
 			state.Token = cfg.Token
 			state.ServerURL = normalizedServerURL(cfg.ServerURL)
 		} else if strings.TrimSpace(state.Token) != "" {
-			if normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
+			if rawOrigin == "" {
+				if configServerURLExplicit(cfg) {
+					return State{}, fmt.Errorf(
+						"state.json has no serverUrl; the stored connector token's origin is unknown; refusing to use it with explicitly configured server %s; re-pair with --pair-code or pass --token",
+						cfg.ServerURL)
+				}
+				// Legacy state without an origin may keep using the default for
+				// an unpinned run, but do not record a guessed origin.
+				skipSave = true
+			} else if normalizedServerURL(rawOrigin) != normalizedServerURL(cfg.ServerURL) {
 				return State{}, fmt.Errorf(
 					"stored connector token belongs to %s; refusing to use it with server %s; re-pair with --pair-code or pass --token",
-					state.ServerURL, cfg.ServerURL)
+					rawOrigin, cfg.ServerURL)
 			}
 		} else if normalizedServerURL(state.ServerURL) != normalizedServerURL(cfg.ServerURL) {
 			state.ServerURL = normalizedServerURL(cfg.ServerURL)
 		}
+	}
+	if pairing {
+		// Pair() will update origin+token and its caller persists the result; no
+		// pre-pair rewrite may claim the old token belongs to the new server.
+		return state, nil
+	}
+	if skipSave {
+		return state, nil
 	}
 	if err := saveState(filepath.Join(cfg.StateDir, "state.json"), state); err != nil {
 		return State{}, err
@@ -54,6 +74,15 @@ func LoadOrCreateState(cfg Config) (State, error) {
 
 func normalizedServerURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func configServerURLExplicit(cfg Config) bool {
+	if cfg.ServerURLExplicit {
+		return true
+	}
+	// Direct Config users (embedders/tests) do not set the runtime-only flag;
+	// a non-default server is still an explicit origin choice.
+	return normalizedServerURL(cfg.ServerURL) != normalizedServerURL(defaultConnectorServerURL)
 }
 
 // readStateFile reads state.json without creating the state directory or

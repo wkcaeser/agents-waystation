@@ -371,7 +371,7 @@ func TestRuntimeDSHBridgeInterruptStopsPendingTurn(t *testing.T) {
 	if pending != nil {
 		t.Fatalf("successful interrupt left the pending bridge run behind: %+v", pending)
 	}
-	if !interrupted || pendingReply || stopRequested {
+	if !interrupted || pendingReply || !stopRequested {
 		t.Fatalf("successful interrupt bookkeeping: interrupted=%v pendingReply=%v stopRequested=%v",
 			interrupted, pendingReply, stopRequested)
 	}
@@ -758,4 +758,244 @@ func TestRuntimeDSHBridgePendingRunRestoredAfterRestartCanStop(t *testing.T) {
 		t.Fatalf("pending bridge records after stop = %+v err=%v", records, err)
 	}
 	restarted.Close()
+}
+
+func TestRuntimeDSHBridgeStopCancelsEarlierQueuedSend(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime.index = index
+	runtime.dshBridge = &fakeRuntimeBridge{}
+	session := &ParsedSession{SessionID: "sid-stop-earlier", NativeSessionID: "native-stop-earlier", HarnessKind: "dsh", Cwd: root}
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	stopCtx := context.WithValue(context.Background(), commandSequenceKey{}, int64(2))
+	if state, _, err := runtime.executeCommand(stopCtx, &Command{
+		CommandId: "cmd-stop-earlier", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	}); state != "succeeded" || err != nil {
+		t.Fatalf("stop = %q err=%v", state, err)
+	}
+	observed := make(chan error, 1)
+	runtime.execute = func(ctx context.Context, _ *Command) (string, []byte, error) {
+		observed <- ctx.Err()
+		return "failed", nil, nil
+	}
+	send := &Command{CommandId: "cmd-before-stop", SessionId: session.SessionID, Kind: "session.send", PayloadJson: `{"text":"earlier"}`}
+	runtime.handleCommandSeq(context.Background(), nil, send, 1)
+	if err := <-observed; !errors.Is(err, context.Canceled) {
+		t.Fatalf("send received before Stop ctx error = %v, want context.Canceled", err)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeResumeRefreshesBaselineBeforeStart(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime.index = index
+	runtime.dshBridge = &fakeRuntimeBridge{}
+	stale := &ParsedSession{
+		SessionID: "sid-stale", NativeSessionID: "native-stale", HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 100, LatestNativeMsgID: "old-progress",
+	}
+	fresh := &ParsedSession{
+		SessionID: "sid-stale", NativeSessionID: "native-stale", HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 200, LatestNativeMsgID: "pre-existing-progress",
+	}
+	runtime.bridgeBaselineRefresh = func(context.Context, *ParsedSession) *ParsedSession { return fresh }
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", stale, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	run := runtime.running[stale.SessionID]
+	runtime.mu.Unlock()
+	if run == nil || run.bridgeBaselineMS != 200 || run.bridgeBaselineMsgID != "pre-existing-progress" {
+		t.Fatalf("bridge baseline = %+v", run)
+	}
+	records, err := index.LoadBridgePendingRuns()
+	if err != nil || len(records) != 1 || records[0].BaselineUpdatedAtMS != 200 || records[0].BaselineNativeMsgID != "pre-existing-progress" {
+		t.Fatalf("persisted baseline = %+v err=%v", records, err)
+	}
+	// A scan showing the pre-existing progress must not settle the new turn.
+	progress := &ParsedSession{
+		SessionID: stale.SessionID, NativeSessionID: stale.NativeSessionID, HarnessKind: "dsh",
+		Cwd: root, UpdatedAtMS: 200, LatestNativeMsgID: "pre-existing-progress",
+	}
+	runtime.reconcileBridgeRuns(ScanResult{ByID: map[string]*ParsedSession{stale.SessionID: progress}})
+	runtime.mu.Lock()
+	stillPending := runtime.running[stale.SessionID]
+	runtime.mu.Unlock()
+	if stillPending == nil {
+		t.Fatal("stale baseline released the bridge turn before its own progress")
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeStopDuringStartTurnInterruptsAcceptedTurn(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime.index = index
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fake := &fakeRuntimeBridge{
+		start: func(_ context.Context, request dshBridgeTurnRequest) (dshBridgeTurnResult, error) {
+			close(started)
+			<-release
+			return dshBridgeTurnResult{Accepted: true, NativeSessionID: request.NativeSessionID}, nil
+		},
+	}
+	runtime.dshBridge = fake
+	session := &ParsedSession{
+		SessionID: "sid-stop-during-start", NativeSessionID: "native-stop-during-start",
+		HarnessKind: "dsh", Cwd: root,
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		_, runErr := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil)
+		sendDone <- runErr
+	}()
+	<-started
+	type stopResult struct {
+		state string
+		err   error
+	}
+	stopDone := make(chan stopResult, 1)
+	go func() {
+		state, _, stopErr := runtime.executeCommand(context.Background(), &Command{
+			CommandId: "cmd-stop-during-start", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+		})
+		stopDone <- stopResult{state: state, err: stopErr}
+	}()
+	select {
+	case result := <-stopDone:
+		close(release)
+		t.Fatalf("Stop reported %q before StartTurn completed", result.state)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("send after release: %v", err)
+	}
+	select {
+	case result := <-stopDone:
+		if result.state != "succeeded" || result.err != nil {
+			t.Fatalf("Stop result = %q err=%v", result.state, result.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not complete after StartTurn was accepted")
+	}
+	fake.mu.Lock()
+	interrupts := append([]dshBridgeInterruptRequest(nil), fake.interrupts...)
+	fake.mu.Unlock()
+	if len(interrupts) != 1 || interrupts[0].NativeSessionID != session.NativeSessionID {
+		t.Fatalf("interruptSession calls = %+v, want one for accepted turn", interrupts)
+	}
+	runtime.mu.Lock()
+	pending := runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil {
+		t.Fatalf("accepted bridge run survived Stop: %+v", pending)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeStopDuringStagingAbortsBeforeStart(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime.index = index
+	stagingStarted := make(chan struct{})
+	releaseStaging := make(chan struct{})
+	fake := &fakeRuntimeBridge{
+		stage: func(context.Context, string, []attachmentDescriptor) ([]dshBridgeAttachment, func(), error) {
+			close(stagingStarted)
+			<-releaseStaging
+			return nil, func() {}, nil
+		},
+	}
+	runtime.dshBridge = fake
+	session := &ParsedSession{
+		SessionID: "sid-stop-staging", NativeSessionID: "native-stop-staging",
+		HarnessKind: "dsh", Cwd: root,
+	}
+	type sendResult struct {
+		result codexRunResult
+		err    error
+	}
+	sendDone := make(chan sendResult, 1)
+	go func() {
+		result, runErr := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil)
+		sendDone <- sendResult{result: result, err: runErr}
+	}()
+	<-stagingStarted
+	stopDone := make(chan struct {
+		state string
+		err   error
+	}, 1)
+	go func() {
+		state, _, stopErr := runtime.executeCommand(context.Background(), &Command{
+			CommandId: "cmd-stop-staging", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+		})
+		stopDone <- struct {
+			state string
+			err   error
+		}{state: state, err: stopErr}
+	}()
+	select {
+	case stop := <-stopDone:
+		if stop.state != "succeeded" || stop.err != nil {
+			close(releaseStaging)
+			t.Fatalf("Stop during staging = %q err=%v", stop.state, stop.err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseStaging)
+		t.Fatal("Stop blocked on slow staging instead of cancelling the pending send")
+	}
+	close(releaseStaging)
+	select {
+	case send := <-sendDone:
+		if send.err != nil {
+			t.Fatalf("send after cancelled staging = %v", send.err)
+		}
+		if send.result.Status != "interrupted" {
+			t.Fatalf("send status after cancelled staging = %q, want interrupted", send.result.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("send did not return after staging completed")
+	}
+	fake.mu.Lock()
+	starts := len(fake.starts)
+	interrupts := len(fake.interrupts)
+	fake.mu.Unlock()
+	if starts != 0 {
+		t.Fatalf("StartTurn called %d times after pre-start Stop, want 0", starts)
+	}
+	if interrupts != 0 {
+		t.Fatalf("interruptSession called %d times for unstarted turn, want 0", interrupts)
+	}
+	runtime.mu.Lock()
+	pending := runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil {
+		t.Fatalf("cancelled staging turn left a pending run: %+v", pending)
+	}
+	runtime.Close()
 }

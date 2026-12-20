@@ -146,12 +146,13 @@ func (r *Runtime) refreshOutboxStatus() {
 	if r == nil || r.index == nil {
 		return
 	}
-	count, oldest, err := r.index.OutboxStats()
+	count, quarantined, oldest, err := r.index.OutboxCounts()
 	if err != nil {
 		return
 	}
 	r.updateStatus(func(status *statusFile) {
 		status.OutboxPending = &count
+		status.OutboxQuarantined = &quarantined
 		if oldest > 0 {
 			status.OutboxOldestAt = formatStatusTime(time.UnixMilli(oldest))
 		} else {
