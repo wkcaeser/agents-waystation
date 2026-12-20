@@ -157,10 +157,11 @@ viewer/controller only.
   known-but-unsupported DSH session formats.
 - DSH uses one writer at a time. Once DSH Web owns a session, that ownership is
   persisted and a Web outage fails the send closed instead of falling back to
-  the CLI or Desktop Bridge. The Desktop Bridge has no cancel RPC, so DSH does
-  not advertise `interrupt` while a bridge is configured; an accepted bridge
-  turn stays pending until the native session settles or a 30-minute timeout,
-  and Stop returns a truthful unsupported error.
+  the CLI or Desktop Bridge. The Desktop Bridge 2.x `interruptSession` RPC backs
+  Stop for bridge-owned turns; an accepted bridge turn stays pending until the
+  native session settles or a successful Stop, with a 30-minute timeout
+  fallback, and a failed interrupt is reported truthfully without clearing the
+  pending turn.
 
 ### Web client (`src/apps/client`)
 
@@ -343,14 +344,22 @@ DSH Web is temporarily unavailable instead of falling back to the CLI or
 bridge. When configured, the opt-in DSH Desktop bridge owns DSH prompts for
 sessions not already owned by DSH Web instead of the CLI; a configured bridge
 that fails does not silently fall back to a second writer. The bridge uses the
-stable client message id as the dedupe key
-where available, has no cancel RPC (so DSH does not advertise `interrupt` while
-the bridge is configured, and an accepted bridge turn stays pending until the
-native session settles or a 30-minute timeout), and Stop returns a truthful
-unsupported error.
+stable client message id as the dedupe key where available, supports Stop
+through the protocol-2.x `interruptSession` RPC with the platform and native
+session identities, and keeps an accepted turn pending until the native
+session settles or a 30-minute timeout expires.
 
 DSH event ids derive from the native turn and item identity, so a rescan or a
 reordered cache does not change the identity of an already-published event.
+Claude Code uses the same approach: user turns anchor to transcript item ids,
+and steps anchor to native `message.id` values; ACP uses optional `messageId`
+values on session updates, `toolCallId` for tools and content-addressed raw
+item ids. ACP agents that omit message ids keep the session-scoped positional
+fallback. Source ordinals and numeric turn/step indexes are unchanged. When a
+connector changes its identity scheme, the Server ignores a replayed event
+whose `(type, source_ordinal)` already exists under a different `event_id`, so
+the retained row stays authoritative instead of appending duplicate
+boundaries or messages; genuinely new native positions still append.
 The scanner recognizes `session.vN.jsonl` and `session.vN.jsonl.zstd`; known
 versions it cannot parse (for example a future v5) are reported by `doctor`
 instead of being treated as missing, and scan/walk errors keep the previous
@@ -607,8 +616,11 @@ is no separate audit retention or export job.
   directories, native session ids and harness/host metadata only.
 - Audit-log retention, export or an administrator-wide audit view; there is no
   audit retention job.
-- A cancellation RPC for the DSH Desktop Bridge, so Stop is unsupported for a
-  bridge-owned DSH turn.
+- A completion/status subscription RPC for the DSH Desktop Bridge; Stop calls
+  `interruptSession`, while turn completion still relies on the native session
+  scan or the 30-minute pending timeout.
+- Native message identities for ACP session updates that omit message ids;
+  those items keep session-scoped positional ids.
 - A session-scoped working directory on the host-file batch stat request; the
   request carries no session id and stays bounded to workspace roots (downloads
   still honor the selected session's working directory).

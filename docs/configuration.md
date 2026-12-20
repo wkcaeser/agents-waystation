@@ -291,12 +291,13 @@ unless an explicit flag enables it.
 | `--dsh-bridge-request-timeout` | — | `30s` | Bounded timeout for one bridge start/create RPC (at most `5m`) |
 
 `waystation-connector dsh-bridge release` hands the DSH Desktop rendezvous back
-to its previous owner. The bridge has no cancel RPC: while a bridge owns DSH
-prompts the Harness does not advertise `interrupt`, an accepted bridge turn
-stays active until the native session settles or a 30-minute timeout, and Stop
-returns an unsupported error. DSH Web-owned sessions persist their ownership
-and fail closed when DSH Web is unavailable instead of falling back to the CLI
-or bridge.
+to its previous owner. The bridge supports Stop through the protocol-2.x
+`interruptSession` RPC, so the Harness advertises `interrupt` when the probed
+bridge does; an accepted bridge turn stays active until the native session
+settles or a 30-minute timeout expires, and a failed interrupt returns a
+mapped error without clearing the pending turn. DSH Web-owned sessions persist
+their ownership and fail closed when DSH Web is unavailable instead of falling
+back to the CLI or bridge.
 
 ### Server URL precedence
 

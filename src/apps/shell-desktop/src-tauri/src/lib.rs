@@ -5,15 +5,15 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
-use tauri_plugin_opener::OpenerExt;
 
 mod trust;
 use trust::{
     decide_connector_start, is_login_path, navigation_allowed, normalize_server_origin,
-    pairing_matches_server, trusted_content_origin, ConnectorBlockReason,
-    ConnectorStartDecision, ConnectorStartMode,
+    pairing_matches_server, trusted_content_origin, ConnectorBlockReason, ConnectorStartDecision,
+    ConnectorStartMode,
 };
 
 #[cfg(desktop)]
@@ -207,8 +207,13 @@ async fn show_app_menu(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
             .get_window("main")
             .ok_or_else(|| "main window unavailable".to_string())?;
         let state = app.state::<AppMenuState>();
-        let guard = state.0.lock().map_err(|_| "app menu state poisoned".to_string())?;
-        let menu = guard.as_ref().ok_or_else(|| "app menu unavailable".to_string())?;
+        let guard = state
+            .0
+            .lock()
+            .map_err(|_| "app menu state poisoned".to_string())?;
+        let menu = guard
+            .as_ref()
+            .ok_or_else(|| "app menu unavailable".to_string())?;
         menu.popup_at(window, LogicalPosition::new(x, y))
             .map_err(|error| error.to_string())
     }
@@ -299,7 +304,6 @@ mod launch_entries {
         }
         Ok(())
     }
-
 }
 
 fn apply_settings(settings: &Settings) -> Result<(), String> {
@@ -509,8 +513,7 @@ async fn open_connect(app: AppHandle) -> Result<(), String> {
             content_webview(&app).ok_or_else(|| "content webview unavailable".to_string())?;
         // Remember the workspace so the Connect screen can offer a way back.
         if let Ok(url) = content.url() {
-            if matches!(url.scheme(), "http" | "https")
-                && url.host_str() != Some("tauri.localhost")
+            if matches!(url.scheme(), "http" | "https") && url.host_str() != Some("tauri.localhost")
             {
                 if let Ok(mut previous) = app.state::<PreviousServerState>().0.lock() {
                     *previous = Some(url.to_string());
@@ -612,17 +615,15 @@ async fn start_connector(
     server_url: String,
     pair_code: String,
 ) -> Result<(), String> {
-    let server = normalize_server_origin(&server_url)
-        .ok_or_else(|| "invalid server url".to_string())?;
+    let server =
+        normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
     if configured_server_origin(&app).as_deref() != Some(server.as_str()) {
         return Err("server is not the configured server".to_string());
     }
     if pair_code.trim().is_empty()
         && !pairing_matches_server(load_paired_server(&app).as_deref(), &server)
     {
-        return Err(
-            "connector pairing belongs to another server; re-pair required".to_string(),
-        );
+        return Err("connector pairing belongs to another server; re-pair required".to_string());
     }
     if !pair_code.trim().is_empty() {
         save_paired_server(&app, &server)?;
@@ -735,7 +736,6 @@ async fn start_connector_impl(
     Ok(())
 }
 
-
 fn connector_state_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(
@@ -822,9 +822,7 @@ struct ConnectorPairing {
 fn connector_pairing_info(app: &AppHandle) -> ConnectorPairing {
     let configured = configured_server_origin(app);
     let stored_pairing = load_paired_server(app);
-    let paired_server = stored_pairing
-        .as_deref()
-        .and_then(normalize_server_origin);
+    let paired_server = stored_pairing.as_deref().and_then(normalize_server_origin);
     let has_token = connector_token_present();
     let pairing_matches = configured
         .as_deref()
@@ -896,13 +894,19 @@ fn cookie_header_for(app: &AppHandle, server: &str) -> Option<String> {
 
 #[cfg(desktop)]
 fn create_pairing_code(server: &str, cookie: &str) -> Result<String, String> {
-    let url = format!("{}/api/v1/devices/pairing-code", server.trim_end_matches('/'));
+    let url = format!(
+        "{}/api/v1/devices/pairing-code",
+        server.trim_end_matches('/')
+    );
     let response = ureq::post(&url)
         .set("Cookie", cookie)
         .call()
         .map_err(|error| match error {
             ureq::Error::Status(code, response) => {
-                format!("pairing code request failed: HTTP {code} {}", response.status_text())
+                format!(
+                    "pairing code request failed: HTTP {code} {}",
+                    response.status_text()
+                )
             }
             other => format!("pairing code request failed: {other}"),
         })?;
@@ -946,9 +950,7 @@ fn fail_connector(shared: &Arc<Mutex<Connector>>, message: String) -> String {
 fn connector_block_message(reason: ConnectorBlockReason) -> &'static str {
     match reason {
         ConnectorBlockReason::NoConfiguredServer => "no server configured",
-        ConnectorBlockReason::ContentOriginNotTrusted => {
-            "content is not on the configured server"
-        }
+        ConnectorBlockReason::ContentOriginNotTrusted => "content is not on the configured server",
         ConnectorBlockReason::PairingNeedsExplicitRepair => {
             "connector pairing belongs to another server; re-pair required"
         }
@@ -1061,18 +1063,15 @@ fn spawn_connector_monitor(app: AppHandle) {
                         && last_attempt.elapsed() > std::time::Duration::from_secs(12)
                     {
                         last_attempt = std::time::Instant::now();
-                        if let Err(error) =
-                            tauri::async_runtime::block_on(ensure_connector_running(&app, &server, false))
-                        {
+                        if let Err(error) = tauri::async_runtime::block_on(
+                            ensure_connector_running(&app, &server, false),
+                        ) {
                             eprintln!("[connector] monitor: {error}");
                         }
                     }
                 }
                 None => {
-                    if matches!(
-                        phase,
-                        ConnectorPhase::Running | ConnectorPhase::Starting
-                    ) {
+                    if matches!(phase, ConnectorPhase::Running | ConnectorPhase::Starting) {
                         stop_connector_now(&app);
                     }
                 }
@@ -1115,8 +1114,7 @@ async fn connector_harnesses(app: tauri::AppHandle) -> Result<serde_json::Value,
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("parse harness list: {error}"))
+    serde_json::from_slice(&output.stdout).map_err(|error| format!("parse harness list: {error}"))
 }
 
 #[tauri::command]
@@ -1299,7 +1297,10 @@ async fn cancel_server_change(app: AppHandle) -> Result<(), String> {
     {
         let previous = {
             let state = app.state::<PreviousServerState>();
-            let guard = state.0.lock().map_err(|_| "server state poisoned".to_string())?;
+            let guard = state
+                .0
+                .lock()
+                .map_err(|_| "server state poisoned".to_string())?;
             guard.clone()
         };
         let target = previous.ok_or_else(|| "没有可以返回的服务器".to_string())?;
@@ -1368,8 +1369,8 @@ fn remember_server(
 fn authorize_navigation(app: AppHandle, server_url: String) -> Result<(), String> {
     let origin =
         normalize_server_origin(&server_url).ok_or_else(|| "invalid server url".to_string())?;
-    let mut trusted = app
-        .state::<NavigationTrustState>()
+    let navigation_trust = app.state::<NavigationTrustState>();
+    let mut trusted = navigation_trust
         .0
         .lock()
         .map_err(|_| "navigation trust state poisoned")?;
@@ -1448,7 +1449,10 @@ fn persist_current_server(app: &AppHandle) {
     let url: Option<tauri::Url> = None;
     let url = match url {
         Some(url) => url,
-        None => match app.get_webview("main").and_then(|webview| webview.url().ok()) {
+        None => match app
+            .get_webview("main")
+            .and_then(|webview| webview.url().ok())
+        {
             Some(url) => url,
             None => return,
         },

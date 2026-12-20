@@ -51,12 +51,14 @@ type acpEventMessagePayload struct {
 	Role      string                 `json:"role"`
 	Blocks    []acpEventPayloadBlock `json:"blocks"`
 	CreatedAt string                 `json:"createdAt"`
+	MessageID string                 `json:"messageId,omitempty"`
 }
 
 type acpEventReasoningPayload struct {
 	Text      string `json:"text"`
 	Summary   bool   `json:"summary"`
 	CreatedAt string `json:"createdAt"`
+	MessageID string `json:"messageId,omitempty"`
 }
 
 type acpEventToolCallPayload struct {
@@ -70,6 +72,7 @@ type acpEventToolCallPayload struct {
 	IsError   bool            `json:"isError"`
 	Truncated bool            `json:"truncated"`
 	CreatedAt string          `json:"createdAt"`
+	MessageID string          `json:"messageId,omitempty"`
 }
 
 // acpEventTimedPayload carries the synthesized createdAt the ACP normalize
@@ -134,11 +137,17 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		role := strings.ToLower(strings.TrimSpace(payload.Role))
 		switch role {
 		case "user":
-			return &SynthItem{Kind: SynthUser, TS: ts, Ordinal: ordinal, Blocks: blocks, LocalAssets: assets}, ts
+			return &SynthItem{
+				Kind: SynthUser, TS: ts, Ordinal: ordinal,
+				Blocks: blocks, LocalAssets: assets,
+				NativeIdentity: strings.TrimSpace(item.ItemID),
+				TurnKey:        acpTurnKey(item.ItemID),
+			}, ts
 		case "assistant":
 			return &SynthItem{
 				Kind: SynthAssistantText, TS: ts, Ordinal: ordinal,
 				Blocks: blocks, LocalAssets: assets, MessageKey: item.ItemID,
+				StepKey: acpMessageStepKey(payload.MessageID),
 			}, ts
 		default:
 			// A role this adapter does not model must not become a fabricated
@@ -158,6 +167,7 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		return &SynthItem{
 			Kind: SynthAssistantReasoning, TS: ts, Ordinal: ordinal,
 			Blocks: []*waystationv2.ContentBlock{block}, MessageKey: item.ItemID,
+			StepKey: acpMessageStepKey(payload.MessageID),
 		}, ts
 	case "tool_call":
 		var payload acpEventToolCallPayload
@@ -169,6 +179,7 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		name, title := acpToolCallIdentity(payload)
 		return &SynthItem{
 			Kind: SynthToolCall, TS: ts, Ordinal: ordinal,
+			StepKey: acpMessageStepKey(payload.MessageID),
 			ToolCall: SynthToolCallInfo{
 				CallID:    strings.TrimSpace(payload.CallID),
 				Name:      name,
@@ -218,8 +229,28 @@ func acpUnknownSynthItem(item ParsedItem, nativeType string, ts int64) *SynthIte
 	}
 	return &SynthItem{
 		Kind: SynthUnknown, TS: ts, Ordinal: stableOrdinal(int64(item.Ordinal)),
-		NativeType: nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
+		NativeIdentity: strings.TrimSpace(item.ItemID),
+		NativeType:     nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
 	}
+}
+
+// acpTurnKey anchors a user-opened turn to the native user message item id.
+func acpTurnKey(itemID string) string {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return ""
+	}
+	return "acp_turn:" + itemID
+}
+
+// acpMessageStepKey groups the reasoning/text/tool items of one native ACP
+// message (shared messageId) in one step. Empty keeps positional grouping.
+func acpMessageStepKey(messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return ""
+	}
+	return "acp_msg:" + messageID
 }
 
 // acpEventBlocks maps parsed message blocks to wire blocks and records local

@@ -65,14 +65,25 @@ authentication and client reliability without changing the WTP v2 wire shape.
 - **Connector DSH and delivery correctness.** DSH Web ownership is persisted
   before a prompt and a Web-owned session now fails closed instead of falling
   back to the headless CLI or Desktop Bridge when Web is temporarily
-  unavailable. Because the Desktop Bridge has no cancel RPC, DSH no longer
-  advertises `interrupt` while a bridge owns prompts; an accepted bridge turn
-  stays pending until the native session settles or a 30-minute timeout, and
-  Stop returns a truthful unsupported error. Non-UUID DSH Web request ids map
-  deterministically to UUIDv5, the Bridge prefers the stable client message id,
-  and the outbox retries retryable rejections with bounded exponential backoff
-  while preserving per-session order. Child agent processes inherit a filtered
-  environment with every `WAYSTATION_*` variable removed.
+  unavailable. The Desktop Bridge 2.x `interruptSession` RPC backs Stop for
+  bridge-owned turns with the platform and native session ids: success
+  releases the pending run, while failure leaves the pending turn/timer
+  intact and returns a mapped error. An accepted bridge turn stays pending
+  until the native session settles or a 30-minute timeout. Non-UUID DSH Web
+  request ids map deterministically to UUIDv5, the Bridge prefers the stable
+  client message id, and the outbox retries retryable rejections with bounded
+  exponential backoff while preserving per-session order. Child agent
+  processes inherit a filtered environment with every `WAYSTATION_*` variable
+  removed.
+- **Stable event identity for Claude Code and ACP.** Claude user turns anchor
+  to transcript item ids and assistant/tool steps anchor to native `message.id`
+  values; ACP uses optional `messageId`/`message_id` on session updates,
+  `toolCallId` for tools and content-addressed raw item ids. Agents that omit
+  message ids keep the session-scoped positional fallback. Source ordinals and
+  numeric turn/step indexes are unchanged. The Server ignores a replayed
+  native event whose `(type, source_ordinal)` already exists under a different
+  `event_id`, so a connector identity-scheme migration does not append
+  duplicate boundaries or messages into an existing retained window.
 - **Connector files, lifecycle and caching.** Host file open/stat go through
   `os.OpenRoot` containment, so symlink and traversal escapes are rejected;
   the batch stat uses workspace roots only because its protocol request carries

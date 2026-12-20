@@ -85,11 +85,19 @@ type SynthItem struct {
 	// from it instead of the positional ordinal, so inserting an earlier
 	// native item does not shift later event ids. Ordinal still controls order.
 	NativeIdentity string
-	// TurnKey names the native turn for SynthTurnStart/SynthTurnEnd (for
-	// example the DSH native turn number). When set, turn/step ids are derived
+	// TurnKey names the native turn (for example the DSH native turn number or
+	// a Claude/ACP user item id). On SynthTurnStart/SynthTurnEnd it anchors the
+	// explicit turn boundary; on SynthUser it anchors the turn that message
+	// opens when no explicit turn is active. When set, turn/step ids derive
 	// from it instead of the positional turn counter, so inserting an earlier
-	// turn leaves later turn/step ids stable.
-	TurnKey  string
+	// turn leaves later turn/step ids stable. Empty preserves positional ids.
+	TurnKey string
+	// StepKey is the stable native step identity for assistant content and
+	// tool calls (for example the native model response id). Consecutive
+	// reasoning/text/tool items with the same non-empty StepKey share one step;
+	// a different key closes the current step and opens a new one. Empty
+	// preserves the positional `<turnKey>.step:<n>` behavior.
+	StepKey  string
 	ToolCall SynthToolCallInfo
 	// TurnReason / TurnError carry a native turn/end outcome for SynthTurnEnd.
 	TurnReason string
@@ -141,9 +149,15 @@ type conversationBuilder struct {
 	stepIndex int
 	turnKey   string
 	stepKey   string
-	turnOpen  bool
-	stepOpen  bool
-	stepTools bool
+	// nativeStepKey is the native StepKey of the currently open step (empty
+	// for positional steps). usedStepKeys tracks native step keys already
+	// opened in the current turn so a step reopened by a tool->assistant
+	// transition never repeats a step event id.
+	nativeStepKey string
+	usedStepKeys  map[string]struct{}
+	turnOpen      bool
+	stepOpen      bool
+	stepTools     bool
 	// explicitTurn marks a turn opened by SynthTurnStart: a following user
 	// message belongs to that same turn instead of starting another one.
 	explicitTurn bool
@@ -205,7 +219,11 @@ func (b *conversationBuilder) currentAssistantKey() string {
 		return b.assistantMessageKey
 	}
 	if b.assistantKey == "" {
-		b.assistantKey = fmt.Sprintf("turn:%d.step:%d.assistant", b.turnIndex, b.stepIndex)
+		stepKey := b.stepKey
+		if stepKey == "" {
+			stepKey = fmt.Sprintf("turn:%d.step:%d", b.turnIndex, b.stepIndex)
+		}
+		b.assistantKey = stepKey + ".assistant"
 	}
 	return b.assistantKey
 }
@@ -218,6 +236,7 @@ func (b *conversationBuilder) beginTurnWithKey(ts int64, ordinal, nativeTurnKey 
 	b.closeTurn(TurnReasonCompleted, "", b.lastOrdinal)
 	b.turnIndex++
 	b.stepIndex = 0
+	b.usedStepKeys = nil
 	if key := strings.TrimSpace(nativeTurnKey); key != "" {
 		b.turnKey = key
 	} else {
@@ -230,14 +249,42 @@ func (b *conversationBuilder) beginTurnWithKey(ts int64, ordinal, nativeTurnKey 
 }
 
 func (b *conversationBuilder) beginStep(ts int64, ordinal string) {
+	b.beginStepWithKey(ts, ordinal, "")
+}
+
+// beginStepWithKey opens or keeps the current step. A non-empty nativeStepKey
+// that differs from the open step's native key closes the current step and
+// opens a new one under that key; empty or equal keys keep the current step
+// (or open a positional step when none is open), preserving legacy behavior.
+func (b *conversationBuilder) beginStepWithKey(ts int64, ordinal, nativeStepKey string) {
+	nativeStepKey = strings.TrimSpace(nativeStepKey)
 	if !b.turnOpen {
 		b.beginTurn(ts, ordinal)
 	}
 	if b.stepOpen {
-		return
+		if nativeStepKey == "" || nativeStepKey == b.nativeStepKey {
+			return
+		}
+		b.closeStep(ts, ordinal)
 	}
 	b.stepIndex++
-	b.stepKey = fmt.Sprintf("%s.step:%d", b.turnKey, b.stepIndex)
+	if nativeStepKey != "" {
+		if _, used := b.usedStepKeys[nativeStepKey]; !used {
+			b.stepKey = nativeStepKey
+		} else {
+			// A tool->assistant transition reopens a step; never repeat an
+			// already used native step id within the same turn.
+			b.stepKey = fmt.Sprintf("%s.step:%d", nativeStepKey, b.stepIndex)
+		}
+		if b.usedStepKeys == nil {
+			b.usedStepKeys = map[string]struct{}{}
+		}
+		b.usedStepKeys[nativeStepKey] = struct{}{}
+		b.nativeStepKey = nativeStepKey
+	} else {
+		b.nativeStepKey = ""
+		b.stepKey = fmt.Sprintf("%s.step:%d", b.turnKey, b.stepIndex)
+	}
 	b.stepOpen = true
 	b.stepTools = false
 	b.assistantKey = fmt.Sprintf("%s.assistant", b.stepKey)
@@ -280,6 +327,7 @@ func (b *conversationBuilder) closeStep(ts int64, ordinal string) {
 	}
 	b.appendEvent(NewStepEndEvent(b.harnessKind, b.sessionID, b.turnKey, b.stepKey, uint32(b.turnIndex), uint32(b.stepIndex), b.time(ts)), b.ord(ordinal, 50))
 	b.stepOpen = false
+	b.nativeStepKey = ""
 }
 
 func (b *conversationBuilder) closeTurn(reason, errorMessage string, ordinal string) {
@@ -291,6 +339,7 @@ func (b *conversationBuilder) closeTurn(reason, errorMessage string, ordinal str
 	b.appendEvent(NewTurnEndEvent(b.harnessKind, b.sessionID, b.turnKey, uint32(b.turnIndex), reason, errorMessage, ts), b.ord(ordinal, 90))
 	b.turnOpen = false
 	b.explicitTurn = false
+	b.nativeStepKey = ""
 }
 
 func (b *conversationBuilder) consume(item SynthItem) {
@@ -322,7 +371,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastTS = ts
 	case SynthUser:
 		if !b.turnOpen || !b.explicitTurn {
-			b.beginTurn(ts, ordinal)
+			b.beginTurnWithKey(ts, ordinal, item.TurnKey)
 		}
 		b.explicitTurn = false
 		blocks := compactBlocks(item.Blocks...)
@@ -350,10 +399,10 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthAssistantText:
-		b.beginStep(ts, ordinal)
+		b.beginStepWithKey(ts, ordinal, item.StepKey)
 		if b.stepTools {
 			b.closeStep(ts, ordinal)
-			b.beginStep(ts, ordinal)
+			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
 			b.assistantTS = ts
@@ -363,10 +412,10 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthAssistantReasoning:
-		b.beginStep(ts, ordinal)
+		b.beginStepWithKey(ts, ordinal, item.StepKey)
 		if b.stepTools {
 			b.closeStep(ts, ordinal)
-			b.beginStep(ts, ordinal)
+			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
 			b.assistantTS = ts
@@ -376,7 +425,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthToolCall:
-		b.beginStep(ts, ordinal)
+		b.beginStepWithKey(ts, ordinal, item.StepKey)
 		b.flushAssistant()
 		call := item.ToolCall
 		callID := strings.TrimSpace(call.CallID)

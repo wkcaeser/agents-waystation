@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,16 +56,21 @@ type fakeBridgeResponse struct {
 		Default string `json:"default,omitempty"`
 	} `json:"configField,omitempty"`
 	Accepted          bool   `json:"accepted,omitempty"`
+	OK                *bool  `json:"ok,omitempty"`
+	Code              string `json:"code,omitempty"`
+	Message           string `json:"message,omitempty"`
 	SessionID         string `json:"sessionId,omitempty"`
 	ExternalSessionID string `json:"externalSessionId,omitempty"`
 }
 
 type fakeDSHBridge struct {
-	mu          sync.Mutex
-	methods     []string
-	requests    map[string]fakeBridgeRequest
-	attachments bool
-	reject      string
+	mu                sync.Mutex
+	methods           []string
+	requests          map[string]fakeBridgeRequest
+	attachments       bool
+	reject            string
+	interruptDisabled bool
+	interruptResponse *fakeBridgeResponse
 }
 
 func (f *fakeDSHBridge) service() *meshcall.Service {
@@ -117,6 +123,22 @@ func (f *fakeDSHBridge) service() *meshcall.Service {
 		native := dshBridgeNativeSessionID("waystation:test", request.SessionID)
 		return fakeBridgeResponse{Accepted: true, SessionID: request.SessionID, ExternalSessionID: native}, nil
 	}, meshcall.Doc("Create one fake session."))
+	if !f.interruptDisabled {
+		meshcall.HandleUnary(svc, "interruptSession", func(_ *meshcall.Context, request fakeBridgeRequest) (fakeBridgeResponse, error) {
+			f.record("interruptSession", request)
+			f.mu.Lock()
+			response := f.interruptResponse
+			reject := f.reject
+			f.mu.Unlock()
+			if response != nil {
+				return *response, nil
+			}
+			if reject != "" {
+				return fakeBridgeResponse{}, &meshcall.Error{Code: reject, Message: "fake rejection"}
+			}
+			return fakeBridgeResponse{Accepted: true, SessionID: request.SessionID, ExternalSessionID: request.ExternalSessionID}, nil
+		}, meshcall.Doc("Interrupt one fake turn."))
+	}
 	return svc
 }
 
@@ -136,6 +158,11 @@ func (f *fakeDSHBridge) request(method string) fakeBridgeRequest {
 func startFakeDSHBridge(t *testing.T) (*fakeDSHBridge, string) {
 	t.Helper()
 	fake := &fakeDSHBridge{requests: map[string]fakeBridgeRequest{}, attachments: true}
+	return fake, serveFakeDSHBridge(t, fake)
+}
+
+func serveFakeDSHBridge(t *testing.T, fake *fakeDSHBridge) string {
+	t.Helper()
 	server, err := meshcall.NewServer(meshcall.ServerOptions{Services: []*meshcall.Service{fake.service()}})
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +171,7 @@ func startFakeDSHBridge(t *testing.T) (*fakeDSHBridge, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
-	return fake, "ws://" + server.Addr().String()
+	return "ws://" + server.Addr().String()
 }
 
 func newBridgeIntegrationTransport(t *testing.T, endpoint, staging string) dshBridge {
@@ -167,7 +194,7 @@ func TestDSHBridgeFakeServerProbeAndStartTurn(t *testing.T) {
 	transport := newBridgeIntegrationTransport(t, endpoint, t.TempDir())
 
 	capabilities := transport.Probe(t.Context(), true)
-	if !capabilities.Available || !capabilities.Send || !capabilities.Attachments {
+	if !capabilities.Available || !capabilities.Send || !capabilities.Interrupt || !capabilities.Attachments {
 		t.Fatalf("capabilities = %+v", capabilities)
 	}
 	if len(capabilities.AllowedMIMEs) != 4 {
@@ -288,6 +315,145 @@ func TestDSHBridgeFakeServerCreateAndCapabilityGating(t *testing.T) {
 		PlatformSessionID: "sess", NativeSessionID: "native", Content: "x", ClientMessageID: "cmd-2",
 	}); err == nil || dshBridgeCommandError(err).(*commandError).Code != "session_not_found" {
 		t.Fatalf("rejected turn error = %v", err)
+	}
+}
+
+func TestDSHBridgeFakeServerInterruptSession(t *testing.T) {
+	fake, endpoint := startFakeDSHBridge(t)
+	transport := newBridgeIntegrationTransport(t, endpoint, t.TempDir())
+	commandCode := func(err error) string {
+		if err == nil {
+			return ""
+		}
+		var commandErr *commandError
+		if errors.As(dshBridgeCommandError(err), &commandErr) {
+			return commandErr.Code
+		}
+		return ""
+	}
+	request := dshBridgeInterruptRequest{PlatformSessionID: "sess_1", NativeSessionID: "native-1"}
+	if err := transport.Interrupt(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	sent := fake.request("interruptSession")
+	if sent.SessionID != "sess_1" || sent.ExternalSessionID != "native-1" {
+		t.Fatalf("interruptSession params = %+v", sent)
+	}
+	// Both identities are required; a malformed request never reaches the RPC.
+	if got := commandCode(transport.Interrupt(t.Context(), dshBridgeInterruptRequest{})); got != "invalid_payload" {
+		t.Fatalf("empty interrupt identity code = %q, want invalid_payload", got)
+	}
+	if got := commandCode(transport.Interrupt(t.Context(), dshBridgeInterruptRequest{PlatformSessionID: "sess_1"})); got != "invalid_payload" {
+		t.Fatalf("missing native interrupt identity code = %q, want invalid_payload", got)
+	}
+	// Omitting returned identities is allowed; a matching pair succeeds too.
+	falseValue := false
+	for _, tc := range []struct {
+		name     string
+		response *fakeBridgeResponse
+		wantCode string
+	}{
+		{name: "accepted without identities", response: &fakeBridgeResponse{Accepted: true}},
+		{name: "accepted false", response: &fakeBridgeResponse{Accepted: false}, wantCode: "dsh_bridge_rejected"},
+		{
+			name:     "application session not found",
+			response: &fakeBridgeResponse{OK: &falseValue, Code: "SESSION_NOT_FOUND", Message: "gone"},
+			wantCode: "session_not_found",
+		},
+		{
+			name:     "application unsupported operation",
+			response: &fakeBridgeResponse{OK: &falseValue, Code: "UNSUPPORTED_OPERATION", Message: "not supported"},
+			wantCode: "unsupported_capability",
+		},
+		{
+			name:     "application lowercase method not found",
+			response: &fakeBridgeResponse{OK: &falseValue, Code: "method_not_found", Message: "missing"},
+			wantCode: "unsupported_capability",
+		},
+		{
+			name:     "returned platform identity mismatch",
+			response: &fakeBridgeResponse{Accepted: true, SessionID: "other", ExternalSessionID: "native-1"},
+			wantCode: "dsh_bridge_protocol_error",
+		},
+		{
+			name:     "returned native identity mismatch",
+			response: &fakeBridgeResponse{Accepted: true, SessionID: "sess_1", ExternalSessionID: "other"},
+			wantCode: "dsh_bridge_protocol_error",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.mu.Lock()
+			fake.interruptResponse = tc.response
+			fake.mu.Unlock()
+			defer func() {
+				fake.mu.Lock()
+				fake.interruptResponse = nil
+				fake.mu.Unlock()
+			}()
+			err := transport.Interrupt(t.Context(), request)
+			if got := commandCode(err); got != tc.wantCode {
+				t.Fatalf("Interrupt error = %v (code %q), want %q", err, got, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestDSHBridgeFakeServerMissingInterruptMapsUnsupported(t *testing.T) {
+	fake := &fakeDSHBridge{requests: map[string]fakeBridgeRequest{}, attachments: true, interruptDisabled: true}
+	endpoint := serveFakeDSHBridge(t, fake)
+	transport := newBridgeIntegrationTransport(t, endpoint, t.TempDir())
+	err := transport.Interrupt(t.Context(), dshBridgeInterruptRequest{PlatformSessionID: "sess_1", NativeSessionID: "native-1"})
+	if err == nil {
+		t.Fatal("transport without interruptSession accepted an interrupt")
+	}
+	var commandErr *commandError
+	if !errors.As(dshBridgeCommandError(err), &commandErr) || commandErr.Code != "unsupported_capability" {
+		t.Fatalf("missing method error = %v, want unsupported_capability", err)
+	}
+}
+
+func TestDSHScannerAdvertisesInterruptOnlyWhenBridgeCanInterrupt(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{DSHHome: home, WorkspaceRoots: []string{home}}
+	probe := func(context.Context, Config) dshProbe {
+		return dshProbe{Available: true, Version: "headless", Control: true, SupportsSessionID: true}
+	}
+	for _, tc := range []struct {
+		name          string
+		bridge        dshBridgeCapabilities
+		wantInterrupt bool
+		wantSteer     bool
+	}{
+		{"no bridge", dshBridgeCapabilities{}, true, true},
+		{"configured unavailable", dshBridgeCapabilities{Configured: true, Reason: "unavailable"}, false, false},
+		{"configured cannot interrupt", dshBridgeCapabilities{Configured: true, Available: true, Send: true}, false, false},
+		{"configured can interrupt", dshBridgeCapabilities{Configured: true, Available: true, Send: true, Interrupt: true}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scanner, err := NewDSHScanner(cfg, State{DeviceID: "dev-1"}, nil, probe, func(context.Context) dshBridgeCapabilities {
+				return tc.bridge
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := scanner.Scan(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			harness := harnessByKind(result, "dsh")
+			if harness == nil {
+				t.Fatal("dsh harness missing")
+			}
+			requireCapability(t, harness, "interrupt", tc.wantInterrupt)
+			requireCapability(t, harness, "steer", tc.wantSteer)
+			catalog := harnessCatalogForTest(t, harness)
+			requireCatalogCapability(t, catalog, "interrupt", tc.wantInterrupt)
+			requireCatalogCapability(t, catalog, "steer", tc.wantSteer)
+			assertCatalogOnlyConfirmsDescriptor(t, harness)
+		})
 	}
 }
 

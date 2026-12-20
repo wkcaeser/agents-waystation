@@ -69,9 +69,10 @@ type capabilitySet struct {
 	steer       bool
 	selection   bool
 	// interruptDisabled decouples interrupt from control for a Harness whose
-	// active execution transport has no cancellation channel (for example the
-	// DSH Desktop Bridge). create/send can still be true while Stop is not
-	// advertised, instead of advertising interrupt that would lie.
+	// active execution transport cannot cancel a turn (a configured DSH
+	// Desktop Bridge whose capabilities do not include interrupt). create/send
+	// can still be true while Stop is not advertised, instead of advertising
+	// interrupt that would lie.
 	interruptDisabled bool
 }
 

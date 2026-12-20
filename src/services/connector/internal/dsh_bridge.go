@@ -25,7 +25,9 @@ const (
 // dshBridgeCapabilities is the only capability surface another package sees.
 // Attachments is true only when the plugin identified itself as a 2.x DSH
 // bridge, answered getRuntimeCapabilities, and reported runtime.attachment and
-// session.send_message as supported, available and allowed.
+// session.send_message as supported, available and allowed. Interrupt is true
+// once the same 2.x handshake succeeds and sending is available: the 2.0 Bridge
+// contract always includes interruptSession.
 type dshBridgeCapabilities struct {
 	// Configured means a bridge was requested. For an explicit request the
 	// headless CLI is not a fallback; for an auto-detected bridge Optional is
@@ -34,6 +36,7 @@ type dshBridgeCapabilities struct {
 	Optional     bool
 	Available    bool
 	Send         bool
+	Interrupt    bool
 	Attachments  bool
 	AllowedMIMEs []string
 	Reason       string
@@ -55,6 +58,14 @@ type dshBridgeCreateRequest struct {
 	Cwd               string
 	Permission        string
 	Attachments       []dshBridgeAttachment
+}
+
+// dshBridgeInterruptRequest identifies one accepted Bridge turn to stop. The
+// Bridge resolves it by externalSessionId plus the matching sessionId, or by
+// sessionId alone.
+type dshBridgeInterruptRequest struct {
+	PlatformSessionID string
+	NativeSessionID   string
 }
 
 type dshBridgeTurnResult struct {
@@ -93,6 +104,7 @@ type dshBridge interface {
 	Probe(ctx context.Context, force bool) dshBridgeCapabilities
 	StartTurn(ctx context.Context, request dshBridgeTurnRequest) (dshBridgeTurnResult, error)
 	CreateAndStart(ctx context.Context, request dshBridgeCreateRequest) (dshBridgeTurnResult, error)
+	Interrupt(ctx context.Context, request dshBridgeInterruptRequest) error
 	StageAttachments(ctx context.Context, commandID string, descriptors []attachmentDescriptor) ([]dshBridgeAttachment, func(), error)
 }
 
@@ -232,9 +244,9 @@ func (t *dshBridgeTransport) probeLocked(ctx context.Context) dshBridgeCapabilit
 	// initialize.features.attachments is the plugin's own admission check; a
 	// stale/partial capability table must not advertise attachments alone.
 	if !initialized.Features.Attachments || !attachments || strings.TrimSpace(t.options.stagingDirOrEmpty()) == "" {
-		return dshBridgeCapabilities{Configured: true, Available: true, Send: true, Reason: "DSH Desktop Bridge attachments are unavailable"}
+		return dshBridgeCapabilities{Configured: true, Available: true, Send: true, Interrupt: true, Reason: "DSH Desktop Bridge attachments are unavailable"}
 	}
-	return dshBridgeCapabilities{Configured: true, Available: true, Send: true, Attachments: true, AllowedMIMEs: allowed}
+	return dshBridgeCapabilities{Configured: true, Available: true, Send: true, Interrupt: true, Attachments: true, AllowedMIMEs: allowed}
 }
 
 func (t *dshBridgeTransport) logProbeTransitionLocked(result dshBridgeCapabilities) {
@@ -375,6 +387,48 @@ func (t *dshBridgeTransport) CreateAndStart(ctx context.Context, request dshBrid
 		return dshBridgeTurnResult{}, &dshBridgeRPCError{Code: "dsh_bridge_protocol_error", Message: "the DSH Desktop Bridge returned a different session identity"}
 	}
 	return dshBridgeTurnResult{Accepted: true, PlatformSessionID: request.PlatformSessionID, NativeSessionID: nativeID}, nil
+}
+
+// Interrupt asks the plugin to stop the currently running turn for one
+// accepted Bridge session. The Bridge contract has no turn-status subscription,
+// only this unary interrupt RPC; an application error (ok:false) or a MeshCall
+// rejection is surfaced with the same mapping as startTurn so callers can tell
+// "the turn is gone" from "the bridge cannot cancel".
+func (t *dshBridgeTransport) Interrupt(ctx context.Context, request dshBridgeInterruptRequest) error {
+	if strings.TrimSpace(request.PlatformSessionID) == "" || strings.TrimSpace(request.NativeSessionID) == "" {
+		return &dshBridgeRPCError{Code: "invalid_payload", Message: "DSH session identity is missing"}
+	}
+	raw, err := t.callBounded(ctx, "interruptSession", map[string]any{
+		"sessionId":         request.PlatformSessionID,
+		"externalSessionId": request.NativeSessionID,
+	})
+	if err != nil {
+		return err
+	}
+	var payload struct {
+		Accepted          bool   `json:"accepted"`
+		OK                *bool  `json:"ok"`
+		Code              string `json:"code"`
+		Message           string `json:"message"`
+		SessionID         string `json:"sessionId"`
+		ExternalSessionID string `json:"externalSessionId"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return &dshBridgeRPCError{Code: "dsh_bridge_protocol_error", Message: "DSH Desktop Bridge returned an invalid response"}
+	}
+	if payload.OK != nil && !*payload.OK {
+		return dshBridgeApplicationError(payload.Code, payload.Message)
+	}
+	if !payload.Accepted {
+		return &dshBridgeRPCError{Code: "dsh_bridge_rejected", Message: "the DSH Desktop Bridge did not interrupt the turn"}
+	}
+	if platform := strings.TrimSpace(payload.SessionID); platform != "" && platform != request.PlatformSessionID {
+		return &dshBridgeRPCError{Code: "dsh_bridge_protocol_error", Message: "the DSH Desktop Bridge returned a different session identity"}
+	}
+	if native := strings.TrimSpace(payload.ExternalSessionID); native != "" && native != request.NativeSessionID {
+		return &dshBridgeRPCError{Code: "dsh_bridge_protocol_error", Message: "the DSH Desktop Bridge returned a different native session id"}
+	}
+	return nil
 }
 
 // defaultAgentPreset mirrors Agents Anywhere: 2.x requires an explicit Agent
@@ -629,9 +683,9 @@ func (o dshBridgeOptions) stagingDirOrEmpty() string {
 }
 
 func dshBridgeApplicationError(code, message string) error {
-	normalized := strings.TrimSpace(code)
+	normalized := strings.ToUpper(strings.TrimSpace(code))
 	switch normalized {
-	case "SESSION_NOT_FOUND", "session_unavailable":
+	case "SESSION_NOT_FOUND", "SESSION_UNAVAILABLE":
 		normalized = "session_not_found"
 	case "INVALID_PARAMS", "INVALID_REQUEST":
 		normalized = "invalid_payload"
@@ -639,12 +693,12 @@ func dshBridgeApplicationError(code, message string) error {
 		normalized = "unsupported_capability"
 	case "SESSION_ARCHIVED":
 		normalized = "session_archived"
-	case "REQUEST_TIMEOUT", "deadline_exceeded":
+	case "REQUEST_TIMEOUT", "DEADLINE_EXCEEDED":
 		normalized = "dsh_bridge_timeout"
 	case "":
 		normalized = "dsh_bridge_rejected"
 	default:
-		normalized = strings.ToLower(normalized)
+		normalized = strings.ToLower(strings.TrimSpace(code))
 	}
 	message = strings.TrimSpace(message)
 	if message == "" {

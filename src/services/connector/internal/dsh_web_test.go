@@ -355,6 +355,22 @@ func TestDSHWebResumePromptsAndWaits(t *testing.T) {
 	}
 }
 
+// With a configured Desktop Bridge owning DSH prompts, Web enrichment must
+// restore interrupt (the Bridge interruptSession RPC) while still withholding
+// steer, which has no Bridge RPC.
+func TestDSHWebCatalogAdvertisesBridgeInterruptWithoutSteer(t *testing.T) {
+	_, _, cfg := newDSHWebFake(t)
+	runtime := dshWebTestRuntime(t, cfg)
+	runtime.dshBridge = &fakeRuntimeBridge{}
+	runtime.enrichDSHWebCatalog(context.Background(), &runtime.scan)
+	harness := runtime.scan.Harness
+	requireCapability(t, harness, "interrupt", true)
+	requireCapability(t, harness, "steer", false)
+	catalog := harnessCatalogForTest(t, harness)
+	requireCatalogCapability(t, catalog, "interrupt", true)
+	requireCatalogCapability(t, catalog, "steer", false)
+}
+
 // Queue retries get a fresh command id for the same client message. DSH Web
 // deduplicates prompts by requestId, so the stable client message id must be
 // the prompt requestId; using the command id (or a random one) queues the same

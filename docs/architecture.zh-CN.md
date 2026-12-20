@@ -120,8 +120,9 @@ Android 应用仅用于查看和控制。
 - 写入运行时自有的 `status.json`（权限 0600），记录连接、扫描、监视器和发件箱健康状态供 `status` 和 `doctor` 读取。
   `doctor` 还检查 DSH Web、Desktop Bridge、ACP 配置、监视器状态、发件箱年龄和已知但不受支持的 DSH 会话格式。
 - DSH 同一时间只有一个写入方。一旦 DSH Web 拥有某个会话，其所有权会被持久化；DSH Web 暂时不可用时发送会失败关闭，
-  不会回退到 CLI 或 Desktop Bridge。Desktop Bridge 没有取消 RPC，因此配置桥接时 DSH 不公布 `interrupt`；
-  已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时，Stop 会返回真实的“不支持”错误。
+  不会回退到 CLI 或 Desktop Bridge。Desktop Bridge 2.x 的 `interruptSession` RPC 为桥接拥有的回合提供 Stop；
+  已接受的桥接回合保持进行中，直到原生会话稳定或 Stop 成功（并有 30 分钟超时兜底），
+  中断失败会如实报告且不会清除挂起的回合状态。
 
 <a name="web-client-srcappsclient"></a>
 
@@ -227,12 +228,17 @@ Remote 读取模型目录（较旧主机回退到 `session/modelCatalog` 端点�
 UUID 形式的请求 ID 原样使用；其他稳定 ID（例如队列的 `req_...`）确定性地映射为 UUIDv5，而不是新的随机 UUID。
 发送提示词前会持久化 DSH Web 所有权；当 DSH Web 暂时不可用时，已归 Web 所有的会话会失败关闭，不回退到 CLI 或桥接。
 主动配置 DSH Desktop 桥接后，对于尚未归 DSH Web 所有的会话，由桥接而非 CLI 负责 DSH 提示词；如果已配置的桥接失败，不会静默回退到另一个写入方。
-桥接优先使用稳定的客户端消息 ID 作为去重键；桥接没有取消 RPC，因此配置桥接时 DSH 不公布 `interrupt`，
-已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时；Stop 会返回真实的“不支持”错误。
+桥接优先使用稳定的客户端消息 ID 作为去重键；它通过协议 2.x 的 `interruptSession` RPC（携带平台会话 ID 和原生会话 ID）支持 Stop，
+已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时。
 
 DSH 事件 ID 由原生回合和条目身份派生，因此重新扫描或缓存重排不会改变已发布事件的标识。扫描器识别
 `session.vN.jsonl` 和 `session.vN.jsonl.zstd`；已知但无法解析的版本（例如未来的 v5）由 `doctor` 报告，
 而不是被当作缺失会话；扫描或遍历错误会保留之前的会话状态，不再伪造缺失行。
+Claude Code 采用同样的方式：用户回合锚定到对话记录条目 ID，步骤锚定到原生 `message.id`；
+ACP 使用会话更新中可选的 `messageId`、工具的 `toolCallId` 和按内容寻址的 raw 条目 ID。
+省略消息 ID 的 ACP 智能体保留会话范围内的位置回退方案。源顺序号和数字回合/步骤索引保持不变。
+当 Connector 更换事件 ID 方案时，如果某个重放事件的 `(type, source_ordinal)` 已以另一个 `event_id` 存在，
+Server 会忽略该重放事件，以保留的行为准，不会追加重复的边界或消息；真正新的原生位置仍会追加。
 
 会话身份由规范 Harness ID 和原生会话 ID 确定，两者相同即为同一会话。没有按会话协调执行方竞争的表，也没有重复的侧边栏条目。
 同一个归并机制也处理 CLI 和 Web 的关系：以 CLI 或文件为后端的 Harness 仍是唯一的 Harness，ACP 或 Web 通道作为驱动补充能力，
@@ -403,7 +409,8 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - Server 多副本部署。
 - 对话记录全文搜索：会话搜索只覆盖标题、工作目录、原生会话 ID 和 Harness/主机元数据。
 - 审计日志的保留、导出或管理员全局审计视图；目前没有审计清理任务。
-- DSH Desktop Bridge 的取消 RPC，因此桥接拥有的 DSH 回合不支持 Stop。
+- DSH Desktop Bridge 的完成/状态订阅 RPC；Stop 调用 `interruptSession`，而回合完成仍依赖原生会话扫描或 30 分钟挂起超时。
+- 省略消息 ID 的 ACP 会话更新的原生消息身份；这些条目保留会话范围内的位置 ID。
 - 主机文件批量 stat 请求上的会话工作目录；该请求不带会话 ID，范围仅限工作区根目录（下载仍允许所选会话的工作目录）。
 
 <a name="related-documentation"></a>

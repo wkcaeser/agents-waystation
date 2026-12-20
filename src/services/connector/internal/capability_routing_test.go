@@ -50,19 +50,34 @@ func TestMergedACPDriverDoesNotEnableNativeClaudeCapabilities(t *testing.T) {
 	}
 }
 
-func TestDSHBridgeCatalogDoesNotAdvertiseInterrupt(t *testing.T) {
+func TestDSHBridgeCatalogAdvertisesInterruptOnlyWhenBridgeCanInterrupt(t *testing.T) {
 	probe := dshProbe{Available: true, Control: true, SupportsSessionID: true}
-	withBridge, _ := buildDSHCatalog(Config{WorkspaceRoots: []string{t.TempDir()}}, probe,
-		dshBridgeCapabilities{Configured: true, Available: true, Send: true})
+	interruptible, _ := buildDSHCatalog(Config{WorkspaceRoots: []string{t.TempDir()}}, probe,
+		dshBridgeCapabilities{Configured: true, Available: true, Send: true, Interrupt: true})
 	var bridged harnessCatalog
-	if err := json.Unmarshal([]byte(withBridge), &bridged); err != nil {
+	if err := json.Unmarshal([]byte(interruptible), &bridged); err != nil {
 		t.Fatal(err)
 	}
-	if bridged.Capabilities["interrupt"] {
-		t.Fatal("DSH bridge catalog advertised interrupt")
+	if !bridged.Capabilities["interrupt"] {
+		t.Fatal("DSH bridge catalog did not advertise interrupt")
 	}
 	if !bridged.Capabilities["create"] || !bridged.Capabilities["send"] {
 		t.Fatalf("DSH bridge catalog lost create/send: %+v", bridged.Capabilities)
+	}
+	if bridged.Capabilities["steer"] {
+		t.Fatal("DSH bridge catalog advertised steer while the bridge owns prompts")
+	}
+	nonInterruptible, _ := buildDSHCatalog(Config{WorkspaceRoots: []string{t.TempDir()}}, probe,
+		dshBridgeCapabilities{Configured: true, Available: true, Send: true})
+	var blocked harnessCatalog
+	if err := json.Unmarshal([]byte(nonInterruptible), &blocked); err != nil {
+		t.Fatal(err)
+	}
+	if blocked.Capabilities["interrupt"] {
+		t.Fatal("DSH bridge catalog advertised interrupt when the bridge cannot interrupt")
+	}
+	if !blocked.Capabilities["create"] || !blocked.Capabilities["send"] {
+		t.Fatalf("DSH bridge catalog lost create/send: %+v", blocked.Capabilities)
 	}
 	headless, _ := buildDSHCatalog(Config{WorkspaceRoots: []string{t.TempDir()}}, probe)
 	var plain harnessCatalog

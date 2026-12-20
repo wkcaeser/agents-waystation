@@ -133,10 +133,9 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 	capabilities := capabilitySet{
 		catalog: catalogRevision != "", control: control, resume: resume,
 		steer: control && !bridge.Configured,
-		// The Desktop Bridge has no cancel/turn-interrupt RPC, so Stop cannot
-		// be honored for a bridge-owned session. Do not advertise interrupt
-		// while the bridge owns DSH prompts.
-		interruptDisabled: bridge.Configured,
+		// A 2.0 Desktop Bridge can stop a turn through interruptSession; do not
+		// advertise interrupt only when the configured Bridge cannot.
+		interruptDisabled: bridge.Configured && !bridge.Interrupt,
 		// Only a probed Bridge attachment capability may advertise this. A
 		// text-only bridge must never make the UI offer an image send.
 		attachments: (bridge.Configured && bridge.Send && bridge.Attachments) || s.webAttachments,

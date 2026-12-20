@@ -154,14 +154,21 @@ type activeRun struct {
 	// so the durable event correlates with the queue row. Attachments are
 	// resolved by the generic command path; text-only harnesses reject them.
 	steer func(context.Context, string, string, string, []attachmentDescriptor) error
-	// interruptUnsupported, when non-empty, means this run's transport has no
-	// cancellation channel (the DSH Desktop Bridge). Stop must fail truthfully
-	// instead of reporting "interrupted" or "already_stopped".
-	interruptUnsupported string
+	// interruptFailClosed marks a run whose transport honors Stop only through
+	// its interrupt hook (the DSH Desktop Bridge's interruptSession RPC). When
+	// that RPC fails, Stop must fail truthfully and leave the pending run
+	// intact instead of reporting "interrupted" or "already_stopped".
+	interruptFailClosed bool
+	// bridgePlatformID and bridgeNativeID are the identities stored when the
+	// Bridge accepted a turn, so Stop works even before the session is in the
+	// native scan (for example immediately after bridge create).
+	bridgePlatformID string
+	bridgeNativeID   string
 	// bridgePending marks a DSH Desktop Bridge turn accepted by the plugin.
-	// Because the Bridge exposes no turn-status/cancel RPC, the run stays
-	// active (keeping the session busy and reported running) until the native
-	// scan observes the turn settle or the scoped timeout expires.
+	// Because the Bridge exposes no turn-status/completion RPC, the run stays
+	// active (keeping the session busy and reported running) until Stop calls
+	// interruptSession, the native scan observes the turn settle, or the
+	// scoped timeout expires.
 	bridgePending    bool
 	bridgeBaselineMS int64
 	bridgeTimer      *time.Timer
@@ -1395,7 +1402,11 @@ func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command)
 	}
 	if state != "succeeded" {
 		r.mu.Lock()
-		delete(r.pendingReply, cmd.GetSessionId())
+		// A failed Stop must not arm the turn to settle as completed: the
+		// pending reply stays until the run actually ends.
+		if cmd.GetKind() != "session.interrupt" {
+			delete(r.pendingReply, cmd.GetSessionId())
+		}
 		r.mu.Unlock()
 	}
 	if err := r.index.SaveCommandResult(commandID, CommandResultRecord{
@@ -1675,13 +1686,10 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		r.mu.Lock()
 		run := r.running[cmd.GetSessionId()]
-		if run != nil && run.interruptUnsupported != "" {
-			message := run.interruptUnsupported
+		if run != nil && run.interruptFailClosed {
+			interrupt := run.interrupt
 			r.mu.Unlock()
-			// There is no cancellation channel for this transport. Do not
-			// pretend the turn was stopped or mark it interrupted: the native
-			// DSH turn is still running under its own controller.
-			return "failed", nil, &commandError{Code: "unsupported_capability", Err: errors.New(message)}
+			return r.interruptBridgeRun(cmd.GetSessionId(), run, interrupt)
 		}
 		var interrupt func(context.Context) error
 		if run != nil {

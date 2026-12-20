@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -17,15 +18,17 @@ type fakeRuntimeBridge struct {
 	stage        func(context.Context, string, []attachmentDescriptor) ([]dshBridgeAttachment, func(), error)
 	start        func(context.Context, dshBridgeTurnRequest) (dshBridgeTurnResult, error)
 	create       func(context.Context, dshBridgeCreateRequest) (dshBridgeTurnResult, error)
+	interrupt    func(context.Context, dshBridgeInterruptRequest) error
 	starts       []dshBridgeTurnRequest
 	creates      []dshBridgeCreateRequest
+	interrupts   []dshBridgeInterruptRequest
 }
 
 func (f *fakeRuntimeBridge) Probe(context.Context, bool) dshBridgeCapabilities {
 	if f.capabilities.Available || f.capabilities.Reason != "" {
 		return f.capabilities
 	}
-	return dshBridgeCapabilities{Available: true, Send: true, Attachments: true}
+	return dshBridgeCapabilities{Available: true, Send: true, Interrupt: true, Attachments: true}
 }
 
 func (f *fakeRuntimeBridge) StageAttachments(ctx context.Context, commandID string, descriptors []attachmentDescriptor) ([]dshBridgeAttachment, func(), error) {
@@ -56,13 +59,36 @@ func (f *fakeRuntimeBridge) CreateAndStart(ctx context.Context, request dshBridg
 		NativeSessionID: dshBridgeNativeSessionID("waystation:dev-1", request.PlatformSessionID)}, nil
 }
 
+func (f *fakeRuntimeBridge) Interrupt(ctx context.Context, request dshBridgeInterruptRequest) error {
+	f.mu.Lock()
+	f.interrupts = append(f.interrupts, request)
+	interrupt := f.interrupt
+	f.mu.Unlock()
+	if interrupt != nil {
+		return interrupt(ctx, request)
+	}
+	return nil
+}
+
 func newDSHBridgeRuntimeForTest(t *testing.T, root string) *Runtime {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return &Runtime{
-		cfg:   Config{WorkspaceRoots: []string{root}, DSHHome: filepath.Join(root, ".dsh")},
+		cfg: Config{
+			WorkspaceRoots: []string{root},
+			DSHHome:        filepath.Join(root, ".dsh"),
+			CodexHome:      filepath.Join(root, ".codex"),
+			ClaudeHome:     filepath.Join(root, ".claude"),
+		},
 		state: State{DeviceID: "dev-1"}, logger: logger,
 		running: map[string]*activeRun{}, dshBridge: nil,
+		dshProbeFn:           dshTestProbe,
+		interrupted:          map[string]bool{},
+		interruptTarget:      map[string]int{},
+		pendingReply:         map[string]time.Time{},
+		stopRequested:        map[string]time.Time{},
+		pendingCommandCancel: map[string]context.CancelFunc{},
+		scan:                 ScanResult{ByID: map[string]*ParsedSession{}},
 	}
 }
 
@@ -85,13 +111,20 @@ func TestRuntimeDSHBridgeResumeUsesBridgeAndStableIdentity(t *testing.T) {
 	if request.PlatformSessionID != wantPlatform || request.NativeSessionID != "native-1" || request.ClientMessageID != "req-1" {
 		t.Fatalf("start request = %+v", request)
 	}
-	// The Bridge accepted the turn but exposes no cancel/status RPC, so the
-	// run stays pending until the native session settles.
+	// The Bridge accepted the turn but exposes no completion/status RPC, so the
+	// run stays pending until Stop, the native session settles, or the scoped
+	// timeout expires.
 	runtime.mu.Lock()
 	pending := runtime.running[session.SessionID]
 	runtime.mu.Unlock()
 	if pending == nil || !pending.bridgePending {
 		t.Fatal("accepted bridge turn must stay pending until it settles")
+	}
+	if !pending.interruptFailClosed || pending.interrupt == nil {
+		t.Fatalf("bridge run is not interruptible through interruptSession: %+v", pending)
+	}
+	if pending.bridgePlatformID != wantPlatform || pending.bridgeNativeID != "native-1" {
+		t.Fatalf("bridge identities = %q %q, want %q native-1", pending.bridgePlatformID, pending.bridgeNativeID, wantPlatform)
 	}
 	// A native snapshot that advanced past the baseline and has no open turn
 	// releases the pending run.
@@ -241,8 +274,9 @@ func TestRuntimeDSHBridgeCreateComputesScannerSessionID(t *testing.T) {
 	runtime.mu.Lock()
 	pending := runtime.running[result.SessionID]
 	runtime.mu.Unlock()
-	if pending == nil || !pending.bridgePending || pending.interruptUnsupported == "" {
-		t.Fatalf("bridge create did not retain a pending non-cancellable run: %+v", pending)
+	if pending == nil || !pending.bridgePending || !pending.interruptFailClosed || pending.interrupt == nil ||
+		pending.bridgePlatformID != created.PlatformSessionID || pending.bridgeNativeID != native {
+		t.Fatalf("bridge create did not retain an interruptible pending run: %+v", pending)
 	}
 	runtime.Close()
 }
@@ -290,7 +324,7 @@ func TestRuntimeDSHBridgeCreateRejectsUnexpectedNamespace(t *testing.T) {
 	}
 }
 
-func TestRuntimeDSHBridgeStopWhilePendingIsTruthful(t *testing.T) {
+func TestRuntimeDSHBridgeInterruptStopsPendingTurn(t *testing.T) {
 	root := t.TempDir()
 	runtime := newDSHBridgeRuntimeForTest(t, root)
 	fake := &fakeRuntimeBridge{}
@@ -300,24 +334,232 @@ func TestRuntimeDSHBridgeStopWhilePendingIsTruthful(t *testing.T) {
 	if err != nil || result.Status != "sent" {
 		t.Fatalf("resume = %+v err=%v", result, err)
 	}
+	runtime.mu.Lock()
+	run := runtime.running[session.SessionID]
+	runtime.pendingReply[session.SessionID] = time.Now()
+	runtime.mu.Unlock()
+	if run == nil {
+		t.Fatal("accepted bridge turn has no active run")
+	}
 	state, raw, err := runtime.executeCommand(context.Background(), &Command{
 		CommandId: "cmd-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
 	})
-	if state != "failed" || err == nil || commandFailureCode(err) != "unsupported_capability" {
+	if state != "succeeded" || err != nil || string(raw) != `{"status":"interrupted"}` {
 		t.Fatalf("stop on pending bridge turn = state %q raw=%s err=%v", state, raw, err)
+	}
+	wantPlatform := dshBridgePlatformSessionID("waystation:dev-1", "native-stop")
+	fake.mu.Lock()
+	interrupts := append([]dshBridgeInterruptRequest(nil), fake.interrupts...)
+	fake.mu.Unlock()
+	if len(interrupts) != 1 {
+		t.Fatalf("bridge interrupt calls = %+v, want 1", interrupts)
+	}
+	if interrupts[0].PlatformSessionID != wantPlatform || interrupts[0].NativeSessionID != "native-stop" {
+		t.Fatalf("interrupt request = %+v, want platform %q native native-stop", interrupts[0], wantPlatform)
+	}
+	runtime.mu.Lock()
+	pending := runtime.running[session.SessionID]
+	interrupted := runtime.interrupted[session.SessionID]
+	_, pendingReply := runtime.pendingReply[session.SessionID]
+	_, stopRequested := runtime.stopRequested[session.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil {
+		t.Fatalf("successful interrupt left the pending bridge run behind: %+v", pending)
+	}
+	if !interrupted || pendingReply || !stopRequested {
+		t.Fatalf("successful interrupt bookkeeping: interrupted=%v pendingReply=%v stopRequested=%v",
+			interrupted, pendingReply, stopRequested)
+	}
+	runtime.mu.Lock()
+	timerCleared := run.bridgeTimer == nil
+	runInterrupted := run.interrupted
+	runtime.mu.Unlock()
+	if !timerCleared || !runInterrupted {
+		t.Fatalf("successful interrupt run state: timerCleared=%v runInterrupted=%v", timerCleared, runInterrupted)
+	}
+	// The successful stop releases the session: a new bridge turn is accepted.
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send-2", "req-send-2", session, "second", nil); err != nil {
+		t.Fatalf("send after interrupt = %v, want accepted", err)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeInterruptFailureKeepsPendingRun(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	fake := &fakeRuntimeBridge{
+		interrupt: func(context.Context, dshBridgeInterruptRequest) error {
+			return &dshBridgeRPCError{Code: "dsh_bridge_unavailable", Message: "bridge down", Retryable: true}
+		},
+	}
+	runtime.dshBridge = fake
+	session := &ParsedSession{SessionID: "sid-fail", NativeSessionID: "native-fail", HarnessKind: "dsh", Cwd: root}
+	result, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil)
+	if err != nil || result.Status != "sent" {
+		t.Fatalf("resume = %+v err=%v", result, err)
 	}
 	runtime.mu.Lock()
 	run := runtime.running[session.SessionID]
-	interrupted := runtime.interrupted[session.SessionID]
+	runtime.pendingReply[session.SessionID] = time.Now()
 	runtime.mu.Unlock()
-	if run == nil || interrupted {
-		t.Fatalf("truthful failed stop mutated run state: run=%v interrupted=%v", run, interrupted)
+	if run == nil {
+		t.Fatal("accepted bridge turn has no active run")
 	}
-	// While the bridge turn is pending, another send is rejected as busy
+	state, raw, err := runtime.executeCommand(context.Background(), &Command{
+		CommandId: "cmd-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	})
+	if state != "failed" || raw != nil || err == nil || commandFailureCode(err) != "dsh_bridge_unavailable" {
+		t.Fatalf("failed bridge interrupt = state %q raw=%s err=%v", state, raw, err)
+	}
+	var commandErr *commandError
+	if !errors.As(err, &commandErr) {
+		t.Fatalf("failed bridge interrupt error type = %T, want *commandError", err)
+	}
+	runtime.mu.Lock()
+	pending := runtime.running[session.SessionID]
+	interrupted := runtime.interrupted[session.SessionID]
+	_, pendingReply := runtime.pendingReply[session.SessionID]
+	_, stopRequested := runtime.stopRequested[session.SessionID]
+	runInterrupted := run.interrupted
+	timerArmed := run.bridgeTimer != nil
+	runtime.mu.Unlock()
+	if pending != run || !pending.bridgePending || !timerArmed {
+		t.Fatalf("failed bridge interrupt mutated the pending run/timer: run=%+v timer=%v", pending, timerArmed)
+	}
+	if interrupted || runInterrupted || !pendingReply || stopRequested {
+		t.Fatalf("failed bridge interrupt mutated stop markers: interrupted=%v runInterrupted=%v pendingReply=%v stopRequested=%v",
+			interrupted, runInterrupted, pendingReply, stopRequested)
+	}
+	// While the bridge turn is still pending, another send is rejected as busy
 	// instead of racing the native turn.
-	_, err = runtime.runDSHBridgeResume(context.Background(), "cmd-send-2", "req-send-2", session, "second", nil)
-	if err == nil || commandFailureCode(err) != "session_busy" {
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send-2", "req-send-2", session, "second", nil); err == nil || commandFailureCode(err) != "session_busy" {
 		t.Fatalf("second send error = %v, want session_busy", err)
+	}
+	// A retry of Stop succeeds once the bridge recovers; the pending run and
+	// timer were left intact for exactly this.
+	fake.mu.Lock()
+	fake.interrupt = nil
+	fake.mu.Unlock()
+	state, raw, err = runtime.executeCommand(context.Background(), &Command{
+		CommandId: "cmd-stop-2", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	})
+	if state != "succeeded" || err != nil || string(raw) != `{"status":"interrupted"}` {
+		t.Fatalf("retried bridge interrupt = state %q raw=%s err=%v", state, raw, err)
+	}
+	runtime.mu.Lock()
+	pending = runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil {
+		t.Fatalf("successful retry left the pending bridge run behind: %+v", pending)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeInterruptFailurePreservesMappedCodes(t *testing.T) {
+	for _, code := range []string{"unsupported_capability", "session_not_found", "dsh_bridge_timeout"} {
+		t.Run(code, func(t *testing.T) {
+			root := t.TempDir()
+			runtime := newDSHBridgeRuntimeForTest(t, root)
+			fake := &fakeRuntimeBridge{
+				interrupt: func(context.Context, dshBridgeInterruptRequest) error {
+					return &dshBridgeRPCError{Code: code, Message: "rpc failed", Retryable: true}
+				},
+			}
+			runtime.dshBridge = fake
+			session := &ParsedSession{SessionID: "sid-code", NativeSessionID: "native-code", HarnessKind: "dsh", Cwd: root}
+			if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil); err != nil {
+				t.Fatal(err)
+			}
+			state, raw, err := runtime.executeCommand(context.Background(), &Command{
+				CommandId: "cmd-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+			})
+			if state != "failed" || raw != nil || commandFailureCode(err) != code {
+				t.Fatalf("stop = state %q raw=%s err=%v, want failed code %s", state, raw, err, code)
+			}
+			runtime.mu.Lock()
+			pending := runtime.running[session.SessionID]
+			runtime.mu.Unlock()
+			if pending == nil || !pending.bridgePending {
+				t.Fatal("failed bridge interrupt did not keep the pending run")
+			}
+			runtime.Close()
+		})
+	}
+}
+
+func TestRuntimeDSHBridgeCreateInterruptWorksWithoutScanEntry(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	fake := &fakeRuntimeBridge{}
+	runtime.dshBridge = fake
+	result, err := runtime.runDSHBridgeCreate(context.Background(), "cmd-create", "req-create", root, "start", "", "", "workspace-write", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	_, inScan := runtime.scan.ByID[result.SessionID]
+	runtime.mu.Unlock()
+	if inScan {
+		t.Fatal("test setup: freshly created bridge session unexpectedly in the scan")
+	}
+	state, raw, err := runtime.executeCommand(context.Background(), &Command{
+		CommandId: "cmd-stop", SessionId: result.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	})
+	if state != "succeeded" || err != nil || string(raw) != `{"status":"interrupted"}` {
+		t.Fatalf("stop after create = state %q raw=%s err=%v", state, raw, err)
+	}
+	created := fake.creates[0]
+	fake.mu.Lock()
+	interrupts := append([]dshBridgeInterruptRequest(nil), fake.interrupts...)
+	fake.mu.Unlock()
+	if len(interrupts) != 1 || interrupts[0].PlatformSessionID != created.PlatformSessionID ||
+		interrupts[0].NativeSessionID != result.NativeSessionID {
+		t.Fatalf("interrupt requests = %+v, want platform %q native %q", interrupts, created.PlatformSessionID, result.NativeSessionID)
+	}
+	runtime.mu.Lock()
+	pending := runtime.running[result.SessionID]
+	interrupted := runtime.interrupted[result.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil || !interrupted {
+		t.Fatalf("stop after create bookkeeping: run=%+v interrupted=%v", pending, interrupted)
+	}
+	runtime.Close()
+}
+
+func TestRuntimeDSHBridgeStopAfterSettledTurnReportsAlreadyStopped(t *testing.T) {
+	root := t.TempDir()
+	runtime := newDSHBridgeRuntimeForTest(t, root)
+	fake := &fakeRuntimeBridge{}
+	runtime.dshBridge = fake
+	session := &ParsedSession{SessionID: "sid-settled", NativeSessionID: "native-settled", HarnessKind: "dsh", Cwd: root}
+	if _, err := runtime.runDSHBridgeResume(context.Background(), "cmd-send", "req-send", session, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	settled := &ParsedSession{
+		SessionID: session.SessionID, NativeSessionID: session.NativeSessionID,
+		HarnessKind: "dsh", Cwd: root, UpdatedAtMS: 1_700_000_000_000,
+	}
+	runtime.mu.Lock()
+	runtime.scan = ScanResult{ByID: map[string]*ParsedSession{session.SessionID: settled}, Sessions: []*ParsedSession{settled}}
+	runtime.mu.Unlock()
+	runtime.reconcileBridgeRuns(runtime.scan)
+	runtime.mu.Lock()
+	pending := runtime.running[session.SessionID]
+	runtime.mu.Unlock()
+	if pending != nil {
+		t.Fatal("test setup: settled bridge turn still pending")
+	}
+	state, raw, err := runtime.executeCommand(context.Background(), &Command{
+		CommandId: "cmd-stop", SessionId: session.SessionID, Kind: "session.interrupt", PayloadJson: `{}`,
+	})
+	if state != "succeeded" || err != nil || !strings.Contains(string(raw), "already_stopped") {
+		t.Fatalf("stop after settled bridge turn = state %q raw=%s err=%v", state, raw, err)
+	}
+	fake.mu.Lock()
+	interrupts := len(fake.interrupts)
+	fake.mu.Unlock()
+	if interrupts != 0 {
+		t.Fatalf("settled bridge turn still called interruptSession: %d", interrupts)
 	}
 	runtime.Close()
 }

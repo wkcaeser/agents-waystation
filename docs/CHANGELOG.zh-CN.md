@@ -35,10 +35,16 @@
   推送、会话归档和 WebSocket 命令等操作尽力写入审计行。`GET /api/v1/audit` 仅列出当前用户的事件，可按精确 action 过滤，
   按时间倒序并用游标分页。尚无保留清理任务；登录失败行没有用户 ID，不会通过按用户限定的 API 暴露。
 - **Connector 的 DSH 与投递正确性。** 通过 DSH Web 发送提示词前会持久化其所有权；当 DSH Web 暂时不可用时，
-  已归 Web 所有的会话会失败关闭，不再回退到无界面 CLI 或 Desktop Bridge。由于 Desktop Bridge 没有取消 RPC，
-  当桥接负责 DSH 提示词时 DSH 不再公布 `interrupt`；已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时，
-  Stop 会返回真实的“不支持”错误。非 UUID 的 DSH Web 请求 ID 确定性地映射为 UUIDv5，Bridge 优先使用稳定的客户端消息 ID；
-  发件箱对可重试拒绝按有界指数退避重试，并保持同一会话内的顺序。子智能体进程继承过滤后的环境，移除所有 `WAYSTATION_*` 变量。
+  已归 Web 所有的会话会失败关闭，不再回退到无界面 CLI 或 Desktop Bridge。Desktop Bridge 2.x 的 `interruptSession` RPC
+  携带平台会话 ID 和原生会话 ID，为桥接拥有的回合提供 Stop：成功会释放挂起的回合，失败则保留挂起回合和计时器并返回映射后的错误。
+  已接受的桥接回合保持进行中，直到原生会话稳定或 30 分钟超时。非 UUID 的 DSH Web 请求 ID 确定性地映射为 UUIDv5，
+  Bridge 优先使用稳定的客户端消息 ID；发件箱对可重试拒绝按有界指数退避重试，并保持同一会话内的顺序。
+  子智能体进程继承过滤后的环境，移除所有 `WAYSTATION_*` 变量。
+- **Claude Code 与 ACP 的稳定事件身份。** Claude 的用户回合锚定到对话记录条目 ID，助手和工具步骤锚定到原生 `message.id`；
+  ACP 使用会话更新中可选的 `messageId`/`message_id`、工具的 `toolCallId` 以及按内容寻址的 raw 条目 ID。
+  省略消息 ID 的智能体保留会话范围内的位置回退方案。源顺序号和数字回合/步骤索引保持不变。
+  Server 会忽略 `(type, source_ordinal)` 已以不同 `event_id` 存在的原生重放事件，
+  因此 Connector 更换事件 ID 方案时不会向既有保留窗口追加重复的边界或消息。
 - **Connector 文件、生命周期和缓存。** 主机文件打开和 stat 通过 `os.OpenRoot` 约束，拒绝符号链接和路径穿越逃逸；
   批量 stat 只使用工作区根目录，因为其协议请求不带会话 ID（下载仍允许会话工作目录）。会话快照采用写时复制，
   发布锁按会话区分，`Close` 取消活动回合并停止 ACP、通知和受跟踪的后台工作；DSH 监视器识别 `session.vN.jsonl(.zstd)`，

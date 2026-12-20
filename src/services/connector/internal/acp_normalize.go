@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -125,15 +127,26 @@ func (s *acpSessionState) currentItem(itemID string) (ParsedItem, bool) {
 	return s.items[index], true
 }
 
-func (s *acpSessionState) appendMessageChunk(role, nativeType, text string, nowMS int64) (ParsedItem, bool) {
+func (s *acpSessionState) appendMessageChunk(role, nativeType, text, messageID string, nowMS int64) (ParsedItem, bool) {
 	if strings.TrimSpace(text) == "" {
 		return ParsedItem{}, false
 	}
-	itemID := s.currentSegments[role]
-	if s.currentRole != role || itemID == "" {
-		s.roleSegments[role]++
-		itemID = fmt.Sprintf("acp:%s:%s:%d", s.sessionID, role, s.roleSegments[role])
-		s.currentSegments[role] = itemID
+	messageID = strings.TrimSpace(messageID)
+	itemID := ""
+	if messageID != "" {
+		// A native message id gives the message a stable identity independent
+		// of how many earlier updates were projected. It also ends any
+		// positional segment for the role so a later id-less chunk starts a
+		// fresh positional segment instead of extending an unrelated message.
+		itemID = fmt.Sprintf("acp:%s:%s:msg:%s", s.sessionID, role, messageID)
+		s.currentSegments[role] = ""
+	} else {
+		itemID = s.currentSegments[role]
+		if s.currentRole != role || itemID == "" {
+			s.roleSegments[role]++
+			itemID = fmt.Sprintf("acp:%s:%s:%d", s.sessionID, role, s.roleSegments[role])
+			s.currentSegments[role] = itemID
+		}
 	}
 	s.currentRole = role
 	chunkHash := contentHash([]byte(text))
@@ -158,7 +171,7 @@ func (s *acpSessionState) appendMessageChunk(role, nativeType, text string, nowM
 			}
 		}
 	}
-	var payload any
+	var payload map[string]any
 	switch role {
 	case "reasoning":
 		payload = map[string]any{"text": fullText, "summary": true}
@@ -166,6 +179,9 @@ func (s *acpSessionState) appendMessageChunk(role, nativeType, text string, nowM
 		payload = map[string]any{"role": role, "blocks": []map[string]any{{"type": "text", "text": fullText}}}
 	default:
 		return ParsedItem{}, false
+	}
+	if messageID != "" {
+		payload["messageId"] = messageID
 	}
 	item, changed := s.emitPayload(itemID, map[string]string{"reasoning": "reasoning", "user": "message", "assistant": "message"}[role], payload, nowMS)
 	if changed {
@@ -189,7 +205,10 @@ func (s *acpSessionState) emitRaw(nativeType string, redacted any, nowMS int64) 
 			return item, false
 		}
 	}
-	itemID := fmt.Sprintf("acp:%s:raw:%d", s.sessionID, s.ordinal+1)
+	// Raw items are content-addressed: the same native type + payload keeps
+	// the same item id when earlier updates shift positional ordinals.
+	sum := sha256.Sum256([]byte(nativeType + "\x00" + string(data)))
+	itemID := fmt.Sprintf("acp:%s:raw:%s", s.sessionID, hex.EncodeToString(sum[:16]))
 	item, changed := s.emitPayload(itemID, "raw", map[string]any{
 		"adapterVersion": acpAdapterVersion,
 		"nativeType":     nativeType,
@@ -219,14 +238,15 @@ func (s *acpSessionState) applyUpdate(raw json.RawMessage, nowMS int64) (string,
 		}
 		return "missing_session_update", nil
 	}
+	messageID := acpUpdateMessageID(fields)
 	var emitted []ParsedItem
 	switch nativeType {
 	case "user_message_chunk":
-		s.consumeMessageChunk("user", nativeType, fields["content"], nowMS, &emitted)
+		s.consumeMessageChunk("user", nativeType, fields["content"], messageID, nowMS, &emitted)
 	case "agent_message_chunk":
-		s.consumeMessageChunk("assistant", nativeType, fields["content"], nowMS, &emitted)
+		s.consumeMessageChunk("assistant", nativeType, fields["content"], messageID, nowMS, &emitted)
 	case "agent_thought_chunk":
-		s.consumeMessageChunk("reasoning", nativeType, fields["content"], nowMS, &emitted)
+		s.consumeMessageChunk("reasoning", nativeType, fields["content"], messageID, nowMS, &emitted)
 	case "tool_call", "tool_call_update":
 		s.endMessageSegment()
 		if item, changed := s.applyToolCall(nativeType, fields, nowMS); changed {
@@ -250,7 +270,7 @@ func (s *acpSessionState) applyUpdate(raw json.RawMessage, nowMS int64) (string,
 	return nativeType, emitted
 }
 
-func (s *acpSessionState) consumeMessageChunk(role, nativeType string, raw json.RawMessage, nowMS int64, emitted *[]ParsedItem) {
+func (s *acpSessionState) consumeMessageChunk(role, nativeType string, raw json.RawMessage, messageID string, nowMS int64, emitted *[]ParsedItem) {
 	blocks := acpContentBlocks(raw)
 	if len(blocks) == 0 {
 		if item, changed := s.emitRaw(nativeType, redactACPRaw(raw, 64<<10), nowMS); changed {
@@ -262,7 +282,7 @@ func (s *acpSessionState) consumeMessageChunk(role, nativeType string, raw json.
 		blockType := acpStringValue(block["type"])
 		if blockType == "text" || (blockType == "" && len(block["text"]) > 0) {
 			text := acpStringValue(block["text"])
-			if item, changed := s.appendMessageChunk(role, nativeType, text, nowMS); changed {
+			if item, changed := s.appendMessageChunk(role, nativeType, text, messageID, nowMS); changed {
 				*emitted = append(*emitted, item)
 			}
 			continue
@@ -334,7 +354,28 @@ func (s *acpSessionState) applyToolCall(nativeType string, fields map[string]jso
 	if _, ok := payload["status"]; !ok {
 		payload["status"] = "pending"
 	}
+	if messageID := acpUpdateMessageID(fields); messageID != "" {
+		payload["messageId"] = messageID
+	}
 	return s.emitPayload(itemID, "tool_call", payload, nowMS)
+}
+
+// acpUpdateMessageID returns the optional native message identity an ACP
+// session/update carries (some agents use camelCase, some snake_case).
+func acpUpdateMessageID(fields map[string]json.RawMessage) string {
+	for _, key := range []string{"messageId", "message_id"} {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 func (s *acpSessionState) applyPlan(fields map[string]json.RawMessage, nowMS int64) (ParsedItem, bool) {

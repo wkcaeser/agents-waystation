@@ -114,7 +114,7 @@ func buildDSHCatalog(cfg Config, probe dshProbe, bridgeCaps ...dshBridgeCapabili
 		},
 		Capabilities: capabilitySet{
 			control: control, resume: resume, steer: control && !bridge.Configured,
-			interruptDisabled: bridge.Configured,
+			interruptDisabled: bridge.Configured && !bridge.Interrupt,
 			attachments:       (bridge.Configured && bridge.Attachments && bridge.Send) || probe.WebAttachments,
 		}.catalogCapabilities(),
 	}
@@ -132,6 +132,7 @@ func dshCatalogRevision(roots []string, probe dshProbe, bridge dshBridgeCapabili
 		fmt.Sprintf("approvalPolicy=%t", probe.SupportsApprovalPolicy),
 		fmt.Sprintf("bridgeConfigured=%t", bridge.Configured),
 		fmt.Sprintf("bridgeSend=%t", bridge.Send),
+		fmt.Sprintf("bridgeInterrupt=%t", bridge.Interrupt),
 		fmt.Sprintf("bridgeAttachments=%t", bridge.Attachments),
 		fmt.Sprintf("webAttachments=%t", probe.WebAttachments),
 		strings.Join(roots, "\x00"),

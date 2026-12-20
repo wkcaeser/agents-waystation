@@ -10,8 +10,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const dshBridgeInterruptUnsupported = "the DSH Desktop Bridge does not expose turn cancellation; stop this turn in DSH Desktop"
-
 // dshBridgePendingTimeout bounds how long an accepted Bridge turn keeps the
 // session marked active/running when the native scan never reports a terminal
 // state. It matches the DSH native-open-turn fallback window.
@@ -96,11 +94,12 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 	}
 	result.NativeSessionID = turn.NativeSessionID
 	result.Status = "sent"
-	// The plugin accepted the turn, but the Bridge has no completion or cancel
-	// RPC. Keep the run active so Stop/status stay truthful and a second prompt
-	// cannot race the running turn; the native scan (or the scoped timeout)
-	// releases it when the turn actually settles.
-	r.retainBridgePendingRun(session.SessionID, run, baselineUpdatedAtMS)
+	// The plugin accepted the turn, but the Bridge has no completion/status
+	// subscription RPC. Keep the run active so Stop/status stay truthful and a
+	// second prompt cannot race the running turn; Stop uses interruptSession,
+	// while the native scan (or the scoped timeout) releases it when the turn
+	// actually settles.
+	r.retainBridgePendingRun(session.SessionID, run, baselineUpdatedAtMS, platformID, turn.NativeSessionID)
 	accepted = true
 	return result, nil
 }
@@ -108,8 +107,10 @@ func (r *Runtime) runDSHBridgeResume(ctx context.Context, commandID, requestID s
 // retainBridgePendingRun marks an accepted Bridge turn as pending until the
 // native scan observes it settle or the scoped timeout expires. A run already
 // present in r.running (resume) is updated in place; create registers a fresh
-// run. Returns false when another active run already owns the session.
-func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, baselineUpdatedAtMS int64) bool {
+// run. The platform and native identities are stored on the run so Stop works
+// before the new session appears in the native scan. Returns false when another
+// active run already owns the session.
+func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, baselineUpdatedAtMS int64, platformSessionID, nativeSessionID string) bool {
 	if sessionID == "" || run == nil {
 		return false
 	}
@@ -118,16 +119,68 @@ func (r *Runtime) retainBridgePendingRun(sessionID string, run *activeRun, basel
 	if current := r.running[sessionID]; current != nil && current != run {
 		return false
 	}
+	platformSessionID = strings.TrimSpace(platformSessionID)
+	nativeSessionID = strings.TrimSpace(nativeSessionID)
 	run.bridgePending = true
 	run.bridgeBaselineMS = baselineUpdatedAtMS
-	run.interruptUnsupported = dshBridgeInterruptUnsupported
+	run.interruptFailClosed = true
+	run.bridgePlatformID = platformSessionID
+	run.bridgeNativeID = nativeSessionID
+	run.interrupt = func(ctx context.Context) error {
+		if r.dshBridge == nil {
+			return &dshBridgeRPCError{Code: "unsupported_capability", Message: "the DSH Desktop Bridge is not configured"}
+		}
+		return r.dshBridge.Interrupt(ctx, dshBridgeInterruptRequest{
+			PlatformSessionID: platformSessionID,
+			NativeSessionID:   nativeSessionID,
+		})
+	}
 	if run.bridgeTimer == nil {
-		run.bridgeTimer = time.AfterFunc(dshBridgePendingTimeout, func() {
-			r.finishBridgePendingRun(sessionID, run, "timeout")
+		timeout := dshBridgePendingTimeout
+		run.bridgeTimer = time.AfterFunc(timeout, func() {
+			r.finishBridgePendingRun(sessionID, run, "timeout", timeout)
 		})
 	}
 	r.running[sessionID] = run
 	return true
+}
+
+// interruptBridgeRun stops an accepted Bridge turn through interruptSession.
+// The stop fails closed: when the RPC fails the pending run, its timer and the
+// stop/reply markers stay untouched so the session keeps reporting active and
+// Stop can be retried. Only a successful RPC releases the run and publishes the
+// interrupted state like the normal stop path.
+func (r *Runtime) interruptBridgeRun(sessionID string, run *activeRun, interrupt func(context.Context) error) (string, []byte, error) {
+	if interrupt == nil {
+		return "failed", nil, &commandError{Code: "unsupported_capability", Err: errors.New("the DSH Desktop Bridge cannot interrupt this turn")}
+	}
+	interruptCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err := interrupt(interruptCtx)
+	cancel()
+	if err != nil {
+		return "failed", nil, dshBridgeCommandError(err)
+	}
+	r.mu.Lock()
+	if r.running[sessionID] == run {
+		if run.bridgeTimer != nil {
+			run.bridgeTimer.Stop()
+			run.bridgeTimer = nil
+		}
+		delete(r.running, sessionID)
+	}
+	if run != nil {
+		run.interrupted = true
+	}
+	r.interrupted[sessionID] = true
+	r.stopRequested[sessionID] = time.Now()
+	delete(r.pendingReply, sessionID)
+	pendingCancel := r.pendingCommandCancel[sessionID]
+	r.mu.Unlock()
+	if pendingCancel != nil {
+		pendingCancel()
+	}
+	r.publishAfterInterrupt(sessionID, 0)
+	return "succeeded", []byte(`{"status":"interrupted"}`), nil
 }
 
 // bridgeTurnSettled reports whether a native DSH snapshot shows the pending
@@ -185,7 +238,7 @@ func (r *Runtime) reconcileBridgeRuns(scan ScanResult) {
 // finishBridgePendingRun releases an accepted Bridge run on timeout (or an
 // explicit terminal signal). It never cancels the native DSH turn; it only
 // stops reporting the session as active on this connector.
-func (r *Runtime) finishBridgePendingRun(sessionID string, run *activeRun, reason string) {
+func (r *Runtime) finishBridgePendingRun(sessionID string, run *activeRun, reason string, timeout time.Duration) {
 	r.mu.Lock()
 	current := r.running[sessionID]
 	if current != run || run == nil {
@@ -201,7 +254,7 @@ func (r *Runtime) finishBridgePendingRun(sessionID string, run *activeRun, reaso
 	if r.logger != nil {
 		if reason == "timeout" {
 			r.logger.Warn("DSH Desktop Bridge turn did not report completion before the scoped timeout; releasing the active state without cancelling the native turn",
-				"session", sessionID, "timeout", dshBridgePendingTimeout)
+				"session", sessionID, "timeout", timeout)
 		} else {
 			r.logger.Info("DSH Desktop Bridge turn ended", "session", sessionID, "reason", reason)
 		}
@@ -276,7 +329,7 @@ func (r *Runtime) runDSHBridgeCreate(ctx context.Context, commandID, requestID, 
 	// native session settles so Stop after create is truthful and cannot race
 	// the running turn.
 	run := &activeRun{cancel: func() {}}
-	if !r.retainBridgePendingRun(sessionID, run, 0) {
+	if !r.retainBridgePendingRun(sessionID, run, 0, platformID, nativeID) {
 		return codexRunResult{}, &commandError{Code: "session_busy", Err: errors.New("this session already has an active DSH run")}
 	}
 	return codexRunResult{NativeSessionID: nativeID, SessionID: sessionID, Runtime: "dsh_bridge", Status: "created"}, nil

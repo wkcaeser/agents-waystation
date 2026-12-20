@@ -354,7 +354,7 @@ func TestACPSessionEventsPlanAndUnknownKept(t *testing.T) {
 			},
 			"createdAt": "2026-11-01T10:00:02Z",
 		}),
-		acpEventTestItem(t, "acp:s:raw:3", "raw", 3, map[string]any{
+		acpEventTestItem(t, "acp:s:raw:0123456789abcdef0123456789abcdef", "raw", 3, map[string]any{
 			"adapterVersion": "acp/1", "nativeType": "session_update:future_update",
 			"redacted": map[string]any{"secret": "[redacted]"},
 		}),
@@ -461,5 +461,170 @@ func TestACPSessionEventsSameOrdinalOrderedByItemID(t *testing.T) {
 		if gotAgain[index] != want[index] {
 			t.Fatalf("reversed event[%d] = %q, want %q (all: %v)", index, gotAgain[index], want[index], gotAgain)
 		}
+	}
+}
+
+// TestACPSessionEventsStableIDsAcrossEarlierTurn inserts an earlier turn and
+// shifts the later item ordinals. For native messageId items every later event
+// id must stay identical while the turn index and source ordinals advance.
+func TestACPSessionEventsStableIDsAcrossEarlierTurn(t *testing.T) {
+	const sessionID = "session-acp-1"
+	laterItems := func(base int) []ParsedItem {
+		return []ParsedItem{
+			acpEventTestItem(t, "acp:"+sessionID+":user:msg:u-late", "message", base, map[string]any{
+				"role": "user", "messageId": "u-late", "createdAt": "2026-11-01T10:01:00Z",
+				"blocks": []map[string]any{{"type": "text", "text": "second question"}},
+			}),
+			acpEventTestItem(t, "acp:"+sessionID+":reasoning:msg:m-late", "reasoning", base+1, map[string]any{
+				"text": "thinking", "summary": true, "messageId": "m-late",
+				"createdAt": "2026-11-01T10:01:01Z",
+			}),
+			acpEventTestItem(t, "acp:"+sessionID+":assistant:msg:m-late", "message", base+2, map[string]any{
+				"role": "assistant", "messageId": "m-late", "createdAt": "2026-11-01T10:01:02Z",
+				"blocks": []map[string]any{{"type": "text", "text": "second answer"}},
+			}),
+			acpEventTestItem(t, "tool:call-late", "tool_call", base+3, map[string]any{
+				"toolName": "shell", "title": "shell", "status": "completed", "callId": "call-late",
+				"messageId": "m-late", "output": "ok", "isError": false,
+				"createdAt": "2026-11-01T10:01:03Z",
+			}),
+			acpEventTestItem(t, "acp:"+sessionID+":raw:0123456789abcdef0123456789abcdef", "raw", base+4, map[string]any{
+				"nativeType": "session_update:future_update", "createdAt": "2026-11-01T10:01:04Z",
+			}),
+		}
+	}
+	baseSession := acpEventTestSession(laterItems(10)...)
+	shiftedItems := []ParsedItem{
+		acpEventTestItem(t, "acp:"+sessionID+":user:1", "message", 1, map[string]any{
+			"role": "user", "createdAt": "2026-11-01T10:00:00Z",
+			"blocks": []map[string]any{{"type": "text", "text": "first question"}},
+		}),
+		acpEventTestItem(t, "acp:"+sessionID+":assistant:1", "message", 2, map[string]any{
+			"role": "assistant", "createdAt": "2026-11-01T10:00:01Z",
+			"blocks": []map[string]any{{"type": "text", "text": "first answer"}},
+		}),
+	}
+	shiftedItems = append(shiftedItems, laterItems(30)...)
+	shiftedSession := acpEventTestSession(shiftedItems...)
+	baseDrafts, err := acpSessionEvents(baseSession, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("acpSessionEvents(base): %v", err)
+	}
+	shiftedDrafts, err := acpSessionEvents(shiftedSession, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("acpSessionEvents(shifted): %v", err)
+	}
+	acpRequireValidEvents(t, baseDrafts)
+	acpRequireValidEvents(t, shiftedDrafts)
+	if len(shiftedDrafts) <= len(baseDrafts) {
+		t.Fatalf("shifted drafts = %d, want more than base %d", len(shiftedDrafts), len(baseDrafts))
+	}
+	compareEventIdentity(t, "acp later turn", draftEvents(baseDrafts), draftEvents(shiftedDrafts[len(shiftedDrafts)-len(baseDrafts):]))
+
+	userItemID := "acp:" + sessionID + ":user:msg:u-late"
+	assistantItemID := "acp:" + sessionID + ":assistant:msg:m-late"
+	rawItemID := "acp:" + sessionID + ":raw:0123456789abcdef0123456789abcdef"
+	user := acpEventSingle(t, baseDrafts, EventUserMessage)
+	if got, want := user.GetEventId(), nativeEventID("acp", sessionID, "user:"+userItemID); got != want {
+		t.Fatalf("user event id = %q, want %q", got, want)
+	}
+	turn := acpEventSingle(t, baseDrafts, EventTurnStart)
+	if got, want := turn.GetTurnId(), nativeTurnID("acp", sessionID, "acp_turn:"+userItemID); got != want {
+		t.Fatalf("turn id = %q, want %q", got, want)
+	}
+	stepStart := acpEventSingle(t, baseDrafts, EventStepStart)
+	stepID := nativeStepID("acp", sessionID, "acp_msg:m-late")
+	if got := stepStart.GetStepId(); got != stepID {
+		t.Fatalf("step id = %q, want %q", got, stepID)
+	}
+	settlement := acpEventSingle(t, baseDrafts, EventAssistantMessage)
+	if got, want := settlement.GetMessageId(), nativeMessageID("acp", sessionID, assistantItemID); got != want {
+		t.Fatalf("assistant message id = %q, want %q", got, want)
+	}
+	if got := settlement.GetStepId(); got != stepID {
+		t.Fatalf("assistant step id = %q, want %q", got, stepID)
+	}
+	blocks := settlement.GetBody().GetAssistantMessage().GetContent()
+	if len(blocks) != 2 || blocks[0].GetReasoning() == nil || blocks[1].GetText().GetText() != "second answer" {
+		t.Fatalf("settlement content = %v, want reasoning + text", blocks)
+	}
+	call := acpEventSingle(t, baseDrafts, EventToolCall)
+	result := acpEventSingle(t, baseDrafts, EventToolResult)
+	if call.GetCallId() != "call-late" || result.GetCallId() != "call-late" {
+		t.Fatalf("tool call/result ids = %q/%q", call.GetCallId(), result.GetCallId())
+	}
+	if call.GetStepId() != stepID || result.GetStepId() != stepID {
+		t.Fatalf("tool step ids = %q/%q, want %q", call.GetStepId(), result.GetStepId(), stepID)
+	}
+	unknown := acpEventSingle(t, baseDrafts, EventUnknownNative)
+	if got, want := unknown.GetEventId(), nativeEventID("acp", sessionID, "unknown:"+rawItemID); got != want {
+		t.Fatalf("raw unknown event id = %q, want %q", got, want)
+	}
+
+	// Numeric indexes and source ordinals still advance with the inserted turn.
+	if got := turn.GetBody().GetTurnStart().GetTurnIndex(); got != 1 {
+		t.Fatalf("base turn index = %d, want 1", got)
+	}
+	shiftedTurns := acpEventsOfType(t, shiftedDrafts, EventTurnStart)
+	if len(shiftedTurns) != 2 {
+		t.Fatalf("shifted turn starts = %d, want 2", len(shiftedTurns))
+	}
+	if got := shiftedTurns[1].GetBody().GetTurnStart().GetTurnIndex(); got != 2 {
+		t.Fatalf("shifted later turn index = %d, want 2", got)
+	}
+	shiftedUsers := acpEventsOfType(t, shiftedDrafts, EventUserMessage)
+	if baseOrd, shiftedOrd := user.GetSourceOrdinal(), shiftedUsers[len(shiftedUsers)-1].GetSourceOrdinal(); baseOrd == shiftedOrd {
+		t.Fatalf("source ordinal did not advance: %q", baseOrd)
+	}
+}
+
+// TestACPSessionEventsLegacyPositionalIDsWithoutMessageID locks the legacy
+// behavior when no native messageId is present: normalized item ids stay
+// positional and assistant steps fall back to positional step keys.
+func TestACPSessionEventsLegacyPositionalIDsWithoutMessageID(t *testing.T) {
+	const sessionID = "session-acp-1"
+	session := acpEventTestSession(
+		acpEventTestItem(t, "acp:s:user:1", "message", 1, map[string]any{
+			"role": "user", "blocks": []map[string]any{{"type": "text", "text": "hello"}},
+		}),
+		acpEventTestItem(t, "acp:s:reasoning:2", "reasoning", 2, map[string]any{
+			"text": "thinking", "summary": true,
+		}),
+		acpEventTestItem(t, "acp:s:assistant:3", "message", 3, map[string]any{
+			"role": "assistant", "blocks": []map[string]any{{"type": "text", "text": "answer"}},
+		}),
+		acpEventTestItem(t, "tool:call-1", "tool_call", 4, map[string]any{
+			"toolName": "shell", "status": "completed", "callId": "call-1", "output": "ok",
+		}),
+	)
+	drafts, err := acpSessionEvents(session, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("acpSessionEvents: %v", err)
+	}
+	acpRequireValidEvents(t, drafts)
+	user := acpEventSingle(t, drafts, EventUserMessage)
+	if got, want := user.GetEventId(), nativeEventID("acp", sessionID, "user:acp:s:user:1"); got != want {
+		t.Fatalf("user event id = %q, want %q", got, want)
+	}
+	turn := acpEventSingle(t, drafts, EventTurnStart)
+	turnID := nativeTurnID("acp", sessionID, "acp_turn:acp:s:user:1")
+	if got := turn.GetTurnId(); got != turnID {
+		t.Fatalf("turn id = %q, want %q", got, turnID)
+	}
+	stepID := nativeStepID("acp", sessionID, "acp_turn:acp:s:user:1.step:1")
+	stepStart := acpEventSingle(t, drafts, EventStepStart)
+	if got := stepStart.GetStepId(); got != stepID {
+		t.Fatalf("step id = %q, want %q", got, stepID)
+	}
+	call := acpEventSingle(t, drafts, EventToolCall)
+	if call.GetStepId() != stepID {
+		t.Fatalf("tool step id = %q, want %q", call.GetStepId(), stepID)
+	}
+	settlement := acpEventSingle(t, drafts, EventAssistantMessage)
+	if got, want := settlement.GetMessageId(), nativeMessageID("acp", sessionID, "acp:s:assistant:3"); got != want {
+		t.Fatalf("assistant message id = %q, want %q", got, want)
+	}
+	if got := settlement.GetStepId(); got != stepID {
+		t.Fatalf("assistant step id = %q, want %q", got, stepID)
 	}
 }

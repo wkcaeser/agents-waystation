@@ -123,9 +123,10 @@ func (r *Runtime) enrichDSHWebCatalog(ctx context.Context, scan *ScanResult) {
 	}
 	webCapabilities := []string{"create", "send", "interrupt", "resume", "selection", "steer"}
 	if r.dshBridge != nil {
-		// The configured Desktop Bridge owns DSH prompts and cannot cancel a
-		// turn, so keep interrupt unadvertised even with DSH Web present.
-		webCapabilities = []string{"create", "send", "resume", "selection", "steer"}
+		// The configured Desktop Bridge owns DSH prompts. Stop is available
+		// through its interruptSession RPC, but there is still no steer RPC, so
+		// do not re-advertise steer that the scanner withheld.
+		webCapabilities = []string{"create", "send", "interrupt", "resume", "selection"}
 	}
 	for _, capability := range webCapabilities {
 		parsed.Capabilities[capability] = true

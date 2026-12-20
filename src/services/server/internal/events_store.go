@@ -40,6 +40,23 @@ func sourceOrdinalPrefix(raw string) (int64, bool) {
 	return value, true
 }
 
+// eventHasNativeIdentity reports whether one event type is derived from a
+// native conversation position (a turn/step boundary, message, tool or
+// unknown record). Those events carry a source ordinal that identifies their
+// native position, so two ids at the same position in one session are the
+// same event under different connector identity schemes. Streaming deltas
+// and server-authored state events are deliberately excluded.
+func eventHasNativeIdentity(eventType string) bool {
+	switch eventType {
+	case eventTurnStart, eventTurnEnd, eventStepStart, eventStepEnd,
+		eventUserMessage, eventAssistantMessage, eventToolCall, eventToolResult,
+		eventUnknownNative:
+		return true
+	default:
+		return false
+	}
+}
+
 const (
 	// stateRunning is one of the documented RuntimeStatusFrame states.
 	stateRunning         = "running"
@@ -163,6 +180,12 @@ type IngestResult struct {
 	HighestSeq int64
 	// Duplicates counts events skipped because their event_id was known.
 	Duplicates int
+	// IdentityConflicts counts events skipped because an existing row already
+	// owns the same native source ordinal and event type under a different
+	// event_id. A connector that migrates its stable-id scheme replays the
+	// same native positions with new ids; the retained row is authoritative,
+	// so the replay must not append a second boundary/message at that ordinal.
+	IdentityConflicts int
 	// RuntimeEvent is the latest runtime_state event in this batch, if any.
 	RuntimeEvent *waystationv2.ConversationEvent
 	// BackfillComplete reports that this batch proved the native start.
@@ -425,6 +448,78 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 		unique = filtered
 	}
 	result.Duplicates = duplicates
+
+	// A connector upgrade may move an event's stable id from a positional key
+	// to a native identity while keeping the same source ordinal. Treat an
+	// incoming native-identity event as a replay conflict when the session
+	// already has a row with the same (type, source_ordinal) under another
+	// event_id; never append a duplicate boundary or message at that position.
+	if len(unique) > 0 {
+		ordinalsByType := map[string]map[string]struct{}{}
+		types := make([]string, 0, 4)
+		for _, event := range unique {
+			typ := event.GetType()
+			ordinal := strings.TrimSpace(event.GetSourceOrdinal())
+			if ordinal == "" || !eventHasNativeIdentity(typ) {
+				continue
+			}
+			set := ordinalsByType[typ]
+			if set == nil {
+				set = map[string]struct{}{}
+				ordinalsByType[typ] = set
+				types = append(types, typ)
+			}
+			set[ordinal] = struct{}{}
+		}
+		if len(types) > 0 {
+			existingIdentities := map[string]string{}
+			for _, typ := range types {
+				ordinals := make([]string, 0, len(ordinalsByType[typ]))
+				for ordinal := range ordinalsByType[typ] {
+					ordinals = append(ordinals, ordinal)
+				}
+				rows, err := tx.Query(ctx, `SELECT source_ordinal, event_id FROM session_events
+					WHERE session_id=$1 AND type=$2 AND source_ordinal = ANY($3)`, sessionID, typ, ordinals)
+				if err != nil {
+					return result, err
+				}
+				for rows.Next() {
+					var ordinal, id string
+					if err := rows.Scan(&ordinal, &id); err != nil {
+						rows.Close()
+						return result, err
+					}
+					existingIdentities[typ+"\x00"+ordinal] = id
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					return result, err
+				}
+			}
+			if len(existingIdentities) > 0 {
+				accepted := make(map[string]string, len(existingIdentities))
+				filtered := unique[:0]
+				for _, event := range unique {
+					typ := event.GetType()
+					ordinal := strings.TrimSpace(event.GetSourceOrdinal())
+					if ordinal != "" && eventHasNativeIdentity(typ) {
+						key := typ + "\x00" + ordinal
+						if existingID, ok := existingIdentities[key]; ok && existingID != event.GetEventId() {
+							result.IdentityConflicts++
+							continue
+						}
+						if firstID, ok := accepted[key]; ok && firstID != event.GetEventId() {
+							result.IdentityConflicts++
+							continue
+						}
+						accepted[key] = event.GetEventId()
+					}
+					filtered = append(filtered, event)
+				}
+				unique = filtered
+			}
+		}
+	}
 
 	pending := make([]ingestedEvent, 0, len(unique))
 	for _, event := range unique {

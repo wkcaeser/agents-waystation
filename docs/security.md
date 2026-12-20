@@ -236,10 +236,11 @@ counter. Otherwise the counters live in memory per process.
   other control-plane settings are not readable by prompts or tools.
 - DSH session ownership is single-writer. Once DSH Web owns a session, a Web
   outage fails the send closed instead of falling back to the CLI or Desktop
-  Bridge. The Desktop Bridge exposes no turn cancellation, so DSH does not
-  advertise `interrupt` while a bridge is configured; Stop returns a truthful
-  unsupported error, and an accepted bridge turn stays pending until the native
-  session settles or a 30-minute timeout.
+  Bridge. Stop for a bridge-owned DSH turn calls the protocol-2.x
+  `interruptSession` RPC with the platform and native session ids; a failed
+  interrupt leaves the pending turn intact and returns a mapped error, and an
+  accepted bridge turn stays pending until the native session settles or a
+  30-minute timeout.
 - Approvals arrive from the server and are answered by a signed-in user; review
   them before allowing tool execution, especially for a Host or device you do
   not recognize.
@@ -313,8 +314,10 @@ counter. Otherwise the counters live in memory per process.
 - Single server instance only; no HA or multi-replica support.
 - Session search covers session metadata only (title, working directory, native
   session id and harness/host metadata), not transcript content.
-- The DSH Desktop Bridge has no cancellation RPC; Stop is unsupported while the
-  bridge owns a DSH prompt.
+- The DSH Desktop Bridge interrupt uses the protocol-2.x `interruptSession` RPC;
+  turn completion still relies on the native session scan or the 30-minute
+  pending timeout because the bridge has no completion stream. ACP agents that
+  omit message ids retain session-scoped positional event ids.
 - Google is the only external identity provider.
 - No encryption at rest beyond what the host provides; attachments are local
   disk only, and object storage is not implemented.

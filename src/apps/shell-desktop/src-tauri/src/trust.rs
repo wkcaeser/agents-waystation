@@ -151,7 +151,9 @@ pub(crate) fn decide_connector_start(
     if trusted_content_origin(&configured, content_url).is_none() {
         return ConnectorStartDecision::Blocked(ConnectorBlockReason::ContentOriginNotTrusted);
     }
-    let paired_present = paired_server.map(str::trim).filter(|value| !value.is_empty());
+    let paired_present = paired_server
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let pairing_matches = pairing_matches_server(paired_present, &configured);
     if has_token && pairing_matches {
         return ConnectorStartDecision::Start(ConnectorStartMode::Token);
@@ -209,15 +211,17 @@ mod tests {
         assert_eq!(normalize_server_origin(""), None);
         assert_eq!(normalize_server_origin("ftp://aw.example"), None);
         assert_eq!(normalize_server_origin("http://tauri.localhost"), None);
-        assert_eq!(normalize_server_origin("https://user:pass@aw.example"), None);
+        assert_eq!(
+            normalize_server_origin("https://user:pass@aw.example"),
+            None
+        );
     }
 
     #[test]
     fn trusted_content_origin_requires_exact_origin_match() {
         let configured = "https://aw.example/base";
         assert_eq!(
-            trusted_content_origin(configured, &url("https://aw.example/workspace"))
-                .as_deref(),
+            trusted_content_origin(configured, &url("https://aw.example/workspace")).as_deref(),
             Some("https://aw.example")
         );
         assert_eq!(
@@ -323,7 +327,10 @@ mod tests {
         ));
         assert!(!pairing_matches_server(None, "https://aw.example"));
         assert!(!pairing_matches_server(Some(""), "https://aw.example"));
-        assert!(!pairing_matches_server(Some("not a url"), "https://aw.example"));
+        assert!(!pairing_matches_server(
+            Some("not a url"),
+            "https://aw.example"
+        ));
         assert!(!pairing_matches_server(Some("https://aw.example"), ""));
     }
 

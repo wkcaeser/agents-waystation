@@ -118,10 +118,15 @@ text and surface an `invalid_payload` failure that can be edited.
   a human user message starts its own turn. The dispatcher's open-turn check
   therefore sees the real turn state instead of a failed turn still blocking or
   a continuation folding into a closed turn.
-- **DSH Desktop Bridge has no cancel RPC.** While a Bridge is configured, DSH
-  does not advertise `interrupt`; an accepted Bridge turn stays pending until
-  the native session settles or a 30-minute timeout, and Stop returns an
-  unsupported error instead of claiming the turn was interrupted.
+- **DSH Desktop Bridge interrupts through `interruptSession`.** While a Bridge
+  is configured, DSH advertises `interrupt` when the protocol-2.x bridge
+  reports it. Stop calls `interruptSession` with the platform and native
+  session ids; success releases the pending run and reports `interrupted`,
+  while failure leaves the pending turn and timer intact and returns a mapped
+  error. An accepted Bridge turn stays pending until the native session
+  settles or a 30-minute timeout; completion still relies on the native scan
+  because the bridge has no completion stream. `steer` stays unavailable while
+  the Bridge owns prompts.
 
 ### Connector outbox acknowledgements
 
@@ -245,7 +250,7 @@ An item looks like:
 | Turn ends before a steer request | `409 session/not-running`; benign, the row stays queued. |
 | DSH synthetic continuation turn | It becomes its own turn, and the failed turn before it keeps its error reason, so queue dispatch follows the real turn state. |
 | DSH Web temporarily unavailable on a Web-owned session | The send fails closed; it is not retried through the headless CLI or Desktop Bridge. |
-| Stop on a DSH Bridge-owned turn | Not supported: DSH does not advertise `interrupt` while a Bridge is configured, and Stop returns an unsupported error. |
+| Stop on a DSH Bridge-owned turn | Calls the Bridge 2.x `interruptSession` RPC. Success releases the pending run and reports `interrupted`; failure leaves the pending turn and timer intact and returns a mapped error. |
 | Connector rejects an attachment-only prompt | A harness that requires text returns `invalid_payload`; the row becomes `failed`, so edit it to add text or remove it. |
 
 ## Configuration and observability

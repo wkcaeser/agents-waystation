@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -284,6 +285,262 @@ func TestBuildConversationEventsSplitsOversizedContent(t *testing.T) {
 	}
 	if resultEvents != 1 {
 		t.Fatalf("tool result count = %d, want 1", resultEvents)
+	}
+}
+
+// TestBuildConversationEventsStableNativeKeys inserts an earlier turn with a
+// stable TurnKey and shifted ordinals. The later turn's event ids must not
+// change, while the positional turn index and source ordinals still advance.
+func TestBuildConversationEventsStableNativeKeys(t *testing.T) {
+	laterItems := func(base int64) []SynthItem {
+		return []SynthItem{
+			{
+				Kind: SynthUser, TS: base + 1000, Ordinal: stableOrdinal(base),
+				TurnKey: "claude_turn:u-b", NativeIdentity: "u-b",
+				Blocks: compactBlocks(textBlock("second question")),
+			},
+			{
+				Kind: SynthAssistantReasoning, TS: base + 1100, Ordinal: stableOrdinal(base + 1),
+				StepKey: "claude_msg:m-b", MessageKey: "r-b",
+				Blocks: compactBlocks(reasoningBlock("thinking", true)),
+			},
+			{
+				Kind: SynthAssistantText, TS: base + 1200, Ordinal: stableOrdinal(base + 2),
+				StepKey: "claude_msg:m-b", MessageKey: "t-b",
+				Blocks: compactBlocks(textBlock("second answer")),
+			},
+			{
+				Kind: SynthToolCall, TS: base + 1300, Ordinal: stableOrdinal(base + 3),
+				StepKey:  "claude_msg:m-b",
+				ToolCall: SynthToolCallInfo{CallID: "call-b", Name: "bash", Status: "succeeded", Output: "ok"},
+			},
+			{
+				Kind: SynthUnknown, TS: base + 1400, Ordinal: stableOrdinal(base + 4),
+				NativeIdentity: "raw-b", NativeType: "system", RawJSON: `{"kind":"init"}`,
+			},
+		}
+	}
+	const sessionID = "stable-session"
+	baseDrafts := BuildConversationEvents("claude", sessionID, laterItems(10), SynthOptions{FallbackTS: 1000})
+	earlier := []SynthItem{
+		{
+			Kind: SynthUser, TS: 1000, Ordinal: stableOrdinal(1),
+			TurnKey: "claude_turn:u-a", NativeIdentity: "u-a",
+			Blocks: compactBlocks(textBlock("first question")),
+		},
+		{
+			Kind: SynthAssistantText, TS: 1100, Ordinal: stableOrdinal(2),
+			StepKey: "claude_msg:m-a", MessageKey: "t-a",
+			Blocks: compactBlocks(textBlock("first answer")),
+		},
+	}
+	shiftedDrafts := BuildConversationEvents("claude", sessionID, append(earlier, laterItems(30)...), SynthOptions{FallbackTS: 1000})
+	if len(shiftedDrafts) <= len(baseDrafts) {
+		t.Fatalf("shifted drafts = %d, want more than base %d", len(shiftedDrafts), len(baseDrafts))
+	}
+	laterDrafts := shiftedDrafts[len(shiftedDrafts)-len(baseDrafts):]
+	compareEventIdentity(t, "later turn event", draftEvents(baseDrafts), draftEvents(laterDrafts))
+
+	// Numeric indexes and source ordinals still reflect the extra earlier turn.
+	baseTurn := convFindEvent(baseDrafts, EventTurnStart)
+	shiftedTurns := draftsOfType(shiftedDrafts, EventTurnStart)
+	if len(shiftedTurns) != 2 {
+		t.Fatalf("turn starts = %d, want 2", len(shiftedTurns))
+	}
+	shiftedTurn := shiftedTurns[1]
+	if got := baseTurn.GetBody().GetTurnStart().GetTurnIndex(); got != 1 {
+		t.Fatalf("base turn index = %d, want 1", got)
+	}
+	if got := shiftedTurn.GetBody().GetTurnStart().GetTurnIndex(); got != 2 {
+		t.Fatalf("shifted later turn index = %d, want 2", got)
+	}
+	baseUser := convFindEvent(baseDrafts, EventUserMessage)
+	shiftedUsers := draftsOfType(shiftedDrafts, EventUserMessage)
+	shiftedUser := shiftedUsers[len(shiftedUsers)-1]
+	if baseUser.GetSourceOrdinal() == shiftedUser.GetSourceOrdinal() {
+		t.Fatalf("source ordinal did not advance: %q", baseUser.GetSourceOrdinal())
+	}
+}
+
+// TestBuildConversationEventsNativeStepKeyGrouping locks native StepKey
+// grouping: one message id shares a step across reasoning/text/tool, while a
+// different id closes the step and starts the next one.
+func TestBuildConversationEventsNativeStepKeyGrouping(t *testing.T) {
+	items := []SynthItem{
+		{
+			Kind: SynthUser, TS: 1000, Ordinal: stableOrdinal(1),
+			TurnKey: "claude_turn:u-1", NativeIdentity: "u-1",
+			Blocks: compactBlocks(textBlock("go")),
+		},
+		{
+			Kind: SynthAssistantReasoning, TS: 1100, Ordinal: stableOrdinal(2),
+			StepKey: "claude_msg:m1", MessageKey: "r1",
+			Blocks: compactBlocks(reasoningBlock("plan", true)),
+		},
+		{
+			Kind: SynthAssistantText, TS: 1200, Ordinal: stableOrdinal(3),
+			StepKey: "claude_msg:m1", MessageKey: "t1",
+			Blocks: compactBlocks(textBlock("working")),
+		},
+		{
+			Kind: SynthToolCall, TS: 1300, Ordinal: stableOrdinal(4),
+			StepKey:  "claude_msg:m1",
+			ToolCall: SynthToolCallInfo{CallID: "call-1", Name: "bash", Status: "succeeded", Output: "ok"},
+		},
+		{
+			Kind: SynthAssistantText, TS: 1400, Ordinal: stableOrdinal(5),
+			StepKey: "claude_msg:m2", MessageKey: "t2",
+			Blocks: compactBlocks(textBlock("done")),
+		},
+	}
+	const (
+		harnessKind = "claude"
+		sessionID   = "step-session"
+	)
+	drafts := BuildConversationEvents(harnessKind, sessionID, items, SynthOptions{FallbackTS: 1000})
+	gotTypes := eventTypes(draftEvents(drafts))
+	wantTypes := []string{
+		EventTurnStart, EventUserMessage,
+		EventStepStart, EventAssistantMessage, EventToolCall, EventToolResult, EventStepEnd,
+		EventStepStart, EventAssistantMessage, EventStepEnd,
+		EventTurnEnd,
+	}
+	if len(gotTypes) != len(wantTypes) {
+		t.Fatalf("event types = %v, want %v", gotTypes, wantTypes)
+	}
+	for index := range wantTypes {
+		if gotTypes[index] != wantTypes[index] {
+			t.Fatalf("event[%d] = %q, want %q (all: %v)", index, gotTypes[index], wantTypes[index], gotTypes)
+		}
+	}
+	stepStarts := draftsOfType(drafts, EventStepStart)
+	if len(stepStarts) != 2 {
+		t.Fatalf("step starts = %d, want 2", len(stepStarts))
+	}
+	firstStepID := nativeStepID(harnessKind, sessionID, "claude_msg:m1")
+	secondStepID := nativeStepID(harnessKind, sessionID, "claude_msg:m2")
+	if stepStarts[0].GetStepId() != firstStepID || stepStarts[1].GetStepId() != secondStepID {
+		t.Fatalf("step ids = %q, %q; want %q, %q", stepStarts[0].GetStepId(), stepStarts[1].GetStepId(), firstStepID, secondStepID)
+	}
+	if stepStarts[0].GetBody().GetStepStart().GetStepIndex() != 1 || stepStarts[1].GetBody().GetStepStart().GetStepIndex() != 2 {
+		t.Fatalf("step indexes = %v, %v; want 1, 2",
+			stepStarts[0].GetBody().GetStepStart().GetStepIndex(), stepStarts[1].GetBody().GetStepStart().GetStepIndex())
+	}
+	settlements := draftsOfType(drafts, EventAssistantMessage)
+	if len(settlements) != 2 {
+		t.Fatalf("assistant settlements = %d, want 2", len(settlements))
+	}
+	firstBlocks := settlements[0].GetBody().GetAssistantMessage().GetContent()
+	if len(firstBlocks) != 2 || firstBlocks[0].GetReasoning() == nil || firstBlocks[1].GetText().GetText() != "working" {
+		t.Fatalf("first settlement content = %v, want reasoning + text", firstBlocks)
+	}
+	if settlements[0].GetStepId() != firstStepID || settlements[1].GetStepId() != secondStepID {
+		t.Fatalf("settlement step ids = %q, %q; want %q, %q",
+			settlements[0].GetStepId(), settlements[1].GetStepId(), firstStepID, secondStepID)
+	}
+	call := convFindEvent(drafts, EventToolCall)
+	result := convFindEvent(drafts, EventToolResult)
+	if call.GetStepId() != firstStepID || result.GetStepId() != firstStepID {
+		t.Fatalf("tool step ids = %q / %q, want %q", call.GetStepId(), result.GetStepId(), firstStepID)
+	}
+	if settlements[0].GetMessageId() != nativeMessageID(harnessKind, sessionID, "t1") {
+		t.Fatalf("first settlement message id = %q", settlements[0].GetMessageId())
+	}
+	if settlements[1].GetMessageId() != nativeMessageID(harnessKind, sessionID, "t2") {
+		t.Fatalf("second settlement message id = %q", settlements[1].GetMessageId())
+	}
+
+	// A tool->assistant transition inside one native step opens a new step but
+	// must not repeat an event id for the already used native step key.
+	reopen := BuildConversationEvents(harnessKind, sessionID, []SynthItem{
+		{Kind: SynthUser, TS: 1000, Ordinal: stableOrdinal(1), TurnKey: "claude_turn:u-1", NativeIdentity: "u-1", Blocks: compactBlocks(textBlock("go"))},
+		{Kind: SynthToolCall, TS: 1100, Ordinal: stableOrdinal(2), StepKey: "claude_msg:m1", ToolCall: SynthToolCallInfo{CallID: "call-1", Name: "bash", Status: "running"}},
+		{Kind: SynthAssistantText, TS: 1200, Ordinal: stableOrdinal(3), StepKey: "claude_msg:m1", MessageKey: "t1", Blocks: compactBlocks(textBlock("done"))},
+	}, SynthOptions{FallbackTS: 1000})
+	seenStepEventIDs := map[string]bool{}
+	for _, draft := range reopen {
+		if draft.Event.GetType() != EventStepStart && draft.Event.GetType() != EventStepEnd {
+			continue
+		}
+		if seenStepEventIDs[draft.Event.GetEventId()] {
+			t.Fatalf("duplicate step event id %q", draft.Event.GetEventId())
+		}
+		seenStepEventIDs[draft.Event.GetEventId()] = true
+	}
+}
+
+// TestBuildConversationEventsLegacyPositionalKeys keeps positional ids when no
+// native keys are supplied.
+func TestBuildConversationEventsLegacyPositionalKeys(t *testing.T) {
+	const (
+		harnessKind = "dsh"
+		sessionID   = "legacy-session"
+	)
+	items := []SynthItem{
+		synthUserItem(1000, stableOrdinal(1), "hello"),
+		synthTextItem(1100, stableOrdinal(2), "first"),
+		{Kind: SynthToolCall, TS: 1200, Ordinal: stableOrdinal(3), ToolCall: SynthToolCallInfo{CallID: "c1", Name: "bash", Status: "succeeded", Output: "ok"}},
+		synthTextItem(1300, stableOrdinal(4), "second"),
+	}
+	drafts := BuildConversationEvents(harnessKind, sessionID, items, SynthOptions{FallbackTS: 1000})
+	user := convFindEvent(drafts, EventUserMessage)
+	if got, want := user.GetEventId(), nativeEventID(harnessKind, sessionID, "user:"+stableOrdinal(1)); got != want {
+		t.Fatalf("user event id = %q, want %q", got, want)
+	}
+	if got, want := user.GetMessageId(), nativeMessageID(harnessKind, sessionID, "user:"+stableOrdinal(1)); got != want {
+		t.Fatalf("user message id = %q, want %q", got, want)
+	}
+	turn := convFindEvent(drafts, EventTurnStart)
+	if got, want := turn.GetTurnId(), nativeTurnID(harnessKind, sessionID, "turn:1"); got != want {
+		t.Fatalf("turn id = %q, want %q", got, want)
+	}
+	stepStarts := draftsOfType(drafts, EventStepStart)
+	if len(stepStarts) != 2 {
+		t.Fatalf("step starts = %d, want 2", len(stepStarts))
+	}
+	for index, stepStart := range stepStarts {
+		want := nativeStepID(harnessKind, sessionID, fmt.Sprintf("turn:1.step:%d", index+1))
+		if got := stepStart.GetStepId(); got != want {
+			t.Fatalf("step[%d] id = %q, want %q", index, got, want)
+		}
+	}
+	settlements := draftsOfType(drafts, EventAssistantMessage)
+	if len(settlements) != 2 {
+		t.Fatalf("assistant settlements = %d, want 2", len(settlements))
+	}
+	for index, settlement := range settlements {
+		want := nativeMessageID(harnessKind, sessionID, fmt.Sprintf("turn:1.step:%d.assistant", index+1))
+		if got := settlement.GetMessageId(); got != want {
+			t.Fatalf("settlement[%d] message id = %q, want %q", index, got, want)
+		}
+	}
+}
+
+func draftsOfType(drafts []*EventDraft, eventType string) []*waystationv2.ConversationEvent {
+	var out []*waystationv2.ConversationEvent
+	for _, draft := range drafts {
+		if draft.Event.GetType() == eventType {
+			out = append(out, draft.Event)
+		}
+	}
+	return out
+}
+
+func compareEventIdentity(t *testing.T, label string, want, got []*waystationv2.ConversationEvent) {
+	t.Helper()
+	if len(want) != len(got) {
+		t.Fatalf("%s count = %d, want %d", label, len(got), len(want))
+	}
+	for index := range want {
+		left, right := want[index], got[index]
+		if left.GetEventId() != right.GetEventId() || left.GetType() != right.GetType() ||
+			left.GetTurnId() != right.GetTurnId() || left.GetStepId() != right.GetStepId() ||
+			left.GetMessageId() != right.GetMessageId() || left.GetCallId() != right.GetCallId() {
+			t.Fatalf("%s[%d] identity changed:\nwant type=%s id=%s turn=%s step=%s message=%s call=%s\ngot  type=%s id=%s turn=%s step=%s message=%s call=%s",
+				label, index,
+				left.GetType(), left.GetEventId(), left.GetTurnId(), left.GetStepId(), left.GetMessageId(), left.GetCallId(),
+				right.GetType(), right.GetEventId(), right.GetTurnId(), right.GetStepId(), right.GetMessageId(), right.GetCallId())
+		}
 	}
 }
 
