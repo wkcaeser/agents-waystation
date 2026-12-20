@@ -153,10 +153,14 @@ counter. Otherwise the counters live in memory per process.
   compare it.
 - Static client responses carry `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: strict-origin-when-cross-origin` and a non-script
-  `Content-Security-Policy` (`frame-ancestors 'none'; base-uri 'none';
+  `Content-Security-Policy` (`frame-ancestors 'none'; base-uri 'self';
   object-src 'none'`). The CSP deliberately does not set `script-src`, because
-  the boot HTML uses an inline bootstrap and bundled scripts. Asset content
-  responses use a separate sandboxed `default-src 'none'; sandbox` policy.
+  the boot HTML uses an inline bootstrap and bundled scripts. `base-uri 'self'`
+  is required for the parser-visible `<base href="/">` in the client HTML,
+  which keeps document-relative `plugins/` and `shell/` bundle URLs on the
+  origin root when a deep link such as `/s/<id>` is reloaded; portal and Google
+  OAuth HTML pages still send `base-uri 'none'`. Asset content responses use a
+  separate sandboxed `default-src 'none'; sandbox` policy.
 
 ### Packaged shells and external links
 

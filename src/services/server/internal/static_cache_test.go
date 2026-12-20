@@ -110,7 +110,7 @@ func TestStaticSecurityHeaders(t *testing.T) {
 			t.Errorf("%s: Referrer-Policy is missing", target)
 		}
 		csp := recorder.Header().Get("Content-Security-Policy")
-		for _, want := range []string{"frame-ancestors 'none'", "base-uri 'none'", "object-src 'none'"} {
+		for _, want := range []string{"frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'"} {
 			if !strings.Contains(csp, want) {
 				t.Errorf("%s: CSP %q missing %q", target, csp, want)
 			}

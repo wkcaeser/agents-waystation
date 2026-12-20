@@ -48,7 +48,10 @@ authentication and client reliability without changing the WTP v2 wire shape.
   time out after 200 ms and open a 5-second circuit breaker that falls back to
   the bounded in-memory limiter. Static responses send `X-Content-Type-Options:
   nosniff`, a `Referrer-Policy`, and a non-script CSP (`frame-ancestors`,
-  `base-uri`, `object-src` all `'none'`). Push subscriptions validate that the
+  `object-src` `'none'`; `base-uri 'self'` so the client's `<base href="/">`
+  resolves `plugins/` and `shell/` from the origin root on `/s/<id>` deep
+  links, while portal and Google pages keep `base-uri 'none'`). Push
+  subscriptions validate that the
   endpoint is an https URL on an allowlisted push-service host (configurable
   with `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS`). The queue-depth metric is one
   unlabeled gauge instead of a per-session series.

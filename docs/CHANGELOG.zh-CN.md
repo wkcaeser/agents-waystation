@@ -26,8 +26,9 @@
 - **认证、限流与传输加固。** 门户登录和注册表单提交现在与 API 共用按 IP 的限流作用域；Connector WebSocket 只接受
   `Authorization: Bearer`（移除了旧的 `?token=` 查询方式）；访问 JWT 所声明的设备一旦撤销，REST 和 WebSocket 路径都会拒绝。
   Redis 限流调用 200 ms 超时，失败后打开 5 秒熔断并回退到有界内存限流器。静态响应发送
-  `X-Content-Type-Options: nosniff`、`Referrer-Policy`，以及不限制脚本的非脚本 CSP（`frame-ancestors`、`base-uri`、
-  `object-src` 均为 `'none'`）。推送订阅校验端点为白名单推送服务主机上的 https 地址（可用
+  `X-Content-Type-Options: nosniff`、`Referrer-Policy`，以及不限制脚本的非脚本 CSP（`frame-ancestors 'none'`、
+  `object-src 'none'`；`base-uri 'self'` 让客户端的 `<base href="/">` 在 `/s/<id>` 深链刷新时仍从源站根路径解析
+  `plugins/` 和 `shell/`，门户和 Google 页面继续使用 `base-uri 'none'`）。推送订阅校验端点为白名单推送服务主机上的 https 地址（可用
   `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` 追加）。队列深度指标改为一个无标签 gauge，不再按会话产生序列。
 - **迁移。** `Migrate` 现在持有 PostgreSQL advisory lock，在 `schema_migrations` 中为每个已应用迁移记录 SHA-256 校验和，
   为旧记录回填校验和，并在已应用迁移的校验和与内嵌文件不一致时拒绝启动。迁移脚本由能识别 PostgreSQL 引号字符串/标识符、

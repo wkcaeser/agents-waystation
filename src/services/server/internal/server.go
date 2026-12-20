@@ -1328,10 +1328,14 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	// Non-breaking browser hardening for the static client. The CSP only pins
 	// framing/base/object sources and deliberately omits script-src so the
-	// bootstrapping inline script and bundled assets keep working.
+	// bootstrapping inline script and bundled assets keep working. base-uri is
+	// 'self' rather than 'none': index.html carries a parser-visible
+	// <base href="/"> so deep links like /s/<id> resolve plugins/ and shell/
+	// from the origin root; 'none' makes Chromium ignore that base tag and
+	// turns those document-relative bundle URLs into /s/plugins/... requests.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
 	dir := s.cfg.WebDir
 	if _, err := os.Stat(filepath.Join(dir, "index.html")); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"service": "agents-waystation", "api": "/api/v1/meta", "web": "not built", "startedAt": s.started})
