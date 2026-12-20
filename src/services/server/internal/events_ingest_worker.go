@@ -178,6 +178,10 @@ func (s *Server) ingestCombined(ctx context.Context, sessionID string, jobs []in
 		}
 	}
 	unlock()
+	if err == nil && result.NeedsRepair {
+		s.noteRepairEvent(sessionID)
+		go s.repairSessionAsync(sessionID)
+	}
 
 	if err != nil {
 		code, message := ingestErrorCode(err)

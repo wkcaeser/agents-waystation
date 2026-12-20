@@ -94,23 +94,7 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 		s.metrics.WSClientConnections.Inc()
 	}
 	go client.writer(ctx)
-	go func() {
-		ticker := time.NewTicker(wsAuthRevalidateInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-client.done:
-				return
-			case <-ticker.C:
-				if err := s.revalidateClientAuth(ctx, client, true); err != nil {
-					client.close(websocket.StatusPolicyViolation, "authentication expired")
-					return
-				}
-			}
-		}
-	}()
+	go s.watchClientAuth(ctx, client)
 	defer func() {
 		s.hubV2.RemoveClient(client)
 		if s.metrics != nil {
@@ -133,18 +117,31 @@ func (s *Server) serveClientWSV2(ctx context.Context, ws *websocket.Conn, r *htt
 	}
 }
 
-// authenticateV2Viewer reuses the v1 cookie/ticket/device rules for the v2
-// AuthFrame. A cookie session wins over a ticket, a ticket may bind the device
-// id, and a missing viewer device row is re-provisioned instead of entering a
-// reconnect loop.
+// authenticateV2Viewer authenticates the v2 AuthFrame. A cookie session wins
+// over a ticket. When the credential carries a device claim (access token or
+// realtime ticket), that device is authoritative: a differing AuthFrame device
+// id is ignored (browsers legitimately send their local viewer id), a missing
+// claimed device is not provisioned, and revalidation checks the claimed
+// device. Legacy credentials without a device claim retain AuthFrame device
+// provisioning. Ticket expiry is checked when the ticket is consumed; the
+// established ticket-authenticated socket is not bounded by the 60s handoff
+// ticket lifetime.
 func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth *waystationv2.AuthFrame) (User, Device, time.Time, error) {
 	var cookieUser User
 	var tokenExpiresAt time.Time
+	credentialDeviceID := ""
 	if u, err := s.userFromRequest(r); err == nil {
 		cookieUser = u
-		if claims, parseErr := s.auth.Parse(accessTokenFromRequest(r)); parseErr == nil && claims.ExpiresAt != nil {
+		claims, parseErr := s.auth.Parse(accessTokenFromRequest(r))
+		if parseErr != nil {
+			// The token expired/rotated between userFromRequest and this parse;
+			// do not downgrade to an unbound AuthFrame device.
+			return User{}, Device{}, time.Time{}, ErrUnauthorized
+		}
+		if claims.ExpiresAt != nil {
 			tokenExpiresAt = claims.ExpiresAt.Time
 		}
+		credentialDeviceID = strings.TrimSpace(claims.DeviceID)
 	}
 	var user User
 	ticketDeviceID := ""
@@ -152,7 +149,8 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 		user = cookieUser
 	} else if auth.GetTicket() != "" {
 		if ticketUser, ticketDevice, ok := s.consumeRealtimeTicket(ctx, auth.GetTicket(), auth.GetHostId()); ok {
-			user, ticketDeviceID = ticketUser, ticketDevice
+			user, ticketDeviceID = ticketUser, strings.TrimSpace(ticketDevice)
+			credentialDeviceID = ticketDeviceID
 		} else {
 			claims, err := s.auth.Parse(auth.GetTicket())
 			if err != nil {
@@ -168,12 +166,18 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 			if claims.ExpiresAt != nil {
 				tokenExpiresAt = claims.ExpiresAt.Time
 			}
+			credentialDeviceID = strings.TrimSpace(claims.DeviceID)
 		}
 	} else {
 		return User{}, Device{}, time.Time{}, ErrUnauthorized
 	}
-	deviceID := auth.GetDeviceId()
-	if deviceID == "" {
+	deviceID := strings.TrimSpace(auth.GetDeviceId())
+	if credentialDeviceID != "" {
+		// The credential binds the device. Ignore a differing client-reported
+		// AuthFrame device id instead of rejecting normal web logins whose
+		// localStorage viewer id differs from the server-minted device.
+		deviceID = credentialDeviceID
+	} else if deviceID == "" {
 		deviceID = ticketDeviceID
 	}
 	if deviceID == "" {
@@ -181,6 +185,11 @@ func (s *Server) authenticateV2Viewer(ctx context.Context, r *http.Request, auth
 	}
 	device, err := s.store.GetDevice(ctx, user.ID, deviceID)
 	if errors.Is(err, ErrNotFound) {
+		if credentialDeviceID != "" {
+			return User{}, Device{}, time.Time{}, ErrUnauthorized
+		}
+		// Only legacy credentials without a device claim may provision a new
+		// viewer device; a claimed device row must already exist.
 		device, err = s.store.UpsertViewerDevice(ctx, user.ID, deviceID, "Web viewer", "web")
 	}
 	if err != nil {
@@ -207,6 +216,56 @@ func accessTokenFromRequest(r *http.Request) string {
 
 const wsAuthRevalidateInterval = 30 * time.Second
 
+// nextAuthRevalidateDelay returns the smaller of the periodic interval and the
+// time until the connection's access/ticket expiry, so an idle socket cannot
+// keep receiving events past its credential lifetime.
+func (s *Server) nextAuthRevalidateDelay(c *clientConnV2) time.Duration {
+	delay := wsAuthRevalidateInterval
+	if c == nil {
+		return delay
+	}
+	c.authMu.Lock()
+	if !c.tokenExpiresAt.IsZero() {
+		until := time.Until(c.tokenExpiresAt)
+		switch {
+		case until <= 0:
+			delay = 0
+		case until < delay:
+			delay = until
+		}
+	}
+	c.authMu.Unlock()
+	return delay
+}
+
+// watchClientAuth revalidates an idle authenticated socket periodically and at
+// credential expiry.
+func (s *Server) watchClientAuth(ctx context.Context, c *clientConnV2) {
+	for {
+		delay := s.nextAuthRevalidateDelay(c)
+		if delay <= 0 {
+			if err := s.revalidateClientAuth(ctx, c, true); err != nil {
+				c.close(websocket.StatusPolicyViolation, "authentication expired")
+			}
+			return
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-c.done:
+			timer.Stop()
+			return
+		case <-timer.C:
+			if err := s.revalidateClientAuth(ctx, c, true); err != nil {
+				c.close(websocket.StatusPolicyViolation, "authentication expired")
+				return
+			}
+		}
+	}
+}
+
 // revalidateClientAuth rechecks the connection's token expiry and device/user
 // state. The read loop calls it on every non-command frame (throttled to
 // wsAuthRevalidateInterval) and a ticker calls it while idle; commands force a
@@ -229,10 +288,28 @@ func (s *Server) revalidateClientAuth(ctx context.Context, c *clientConnV2, forc
 		return nil
 	}
 	if _, err := s.store.GetUserByID(ctx, c.userID); err != nil {
-		return ErrUnauthorized
+		if errors.Is(err, ErrNotFound) {
+			return ErrUnauthorized
+		}
+		// A transient store outage is not proof the credential was revoked.
+		// Keep the socket and retry on the next tick/command instead of
+		// disconnecting every client as "authentication expired".
+		s.requestLogger(ctx).Warn("revalidate websocket auth: transient user lookup error",
+			"user_id", c.userID, "error", err)
+		c.lastAuthCheck = now
+		return nil
 	}
 	device, err := s.store.GetDevice(ctx, c.userID, c.deviceID)
-	if err != nil || device.RevokedAt != nil {
+	if errors.Is(err, ErrNotFound) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		s.requestLogger(ctx).Warn("revalidate websocket auth: transient device lookup error",
+			"user_id", c.userID, "device_id", c.deviceID, "error", err)
+		c.lastAuthCheck = now
+		return nil
+	}
+	if device.RevokedAt != nil {
 		return ErrUnauthorized
 	}
 	c.lastAuthCheck = now
@@ -303,11 +380,19 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	subscription := s.hubV2.Subscribe(c, sessionID)
 	committed := false
 	priming := false
+	var primingClaim *primingClaim
+	repairReset := false
 	defer func() {
 		if !committed {
 			subscription.abandon()
+			if repairReset {
+				// ResetSessionWindow cleared the damage flag and removed the
+				// old rows; without a successful materialization request the
+				// next subscribe/reconnect must still know to rebuild.
+				s.markSessionWindowNeedsRepair(ctx, sessionID)
+			}
 			if priming {
-				s.endPriming(sessionID)
+				s.releasePriming(primingClaim)
 			}
 			s.hubV2.Unsubscribe(c, sessionID)
 		}
@@ -320,6 +405,7 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	}
 	hostOnline := s.hostOnline(session.HostID)
 	repaired := false
+	coverageStale := false
 	// Self-heal a live window damaged by a late full-snapshot replay: older
 	// turns had been appended above the live window and retention then evicted
 	// the real newest complete turns, so recent user messages disappeared. Hold
@@ -329,26 +415,35 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		needsRepair, repairErr := s.store.SessionWindowNeedsRepair(ctx, sessionID)
 		if repairErr != nil {
 			s.requestLogger(ctx).Warn("inspect v2 window", "session", sessionID, "error", repairErr)
-		} else if needsRepair {
-			s.beginPriming(sessionID)
-			priming = true
+		} else if needsRepair || s.hasWatchdogRepairOwed(sessionID) {
+			primingClaim = s.beginPriming(sessionID)
+			priming = primingClaim != nil
 			if resetErr := s.store.ResetSessionWindow(ctx, sessionID); resetErr != nil {
-				s.endPriming(sessionID)
+				s.releasePriming(primingClaim)
+				primingClaim = nil
 				priming = false
 				s.requestLogger(ctx).Warn("reset damaged v2 window", "session", sessionID, "error", resetErr)
-			} else if reloaded, reloadErr := s.store.SessionCoverageFor(ctx, sessionID); reloadErr != nil {
-				s.endPriming(sessionID)
-				priming = false
-				s.requestLogger(ctx).Warn("reload v2 coverage after repair", "session", sessionID, "error", reloadErr)
 			} else {
-				coverage = reloaded
-				repaired = true
+				repairReset = true
+				s.consumeWatchdogRepair(sessionID)
+				if reloaded, reloadErr := s.store.SessionCoverageFor(ctx, sessionID); reloadErr != nil {
+					// Do not continue with the pre-reset coverage: its head
+					// would make afterSeq look replayable against rows that
+					// ResetSessionWindow just deleted. Keep the priming claim
+					// and force the pending materialization path.
+					coverageStale = true
+					s.markSessionWindowNeedsRepair(ctx, sessionID)
+					s.requestLogger(ctx).Warn("reload v2 coverage after repair", "session", sessionID, "error", reloadErr)
+				} else {
+					coverage = reloaded
+					repaired = true
+				}
 			}
 		}
 	}
 	head := coverage.LatestSeq
 	afterSeq := sub.GetAfterSeq()
-	replayable := !repaired && afterSeq > 0 && afterSeq <= head &&
+	replayable := !repaired && !coverageStale && afterSeq > 0 && afterSeq <= head &&
 		(coverage.EarliestSeq == 0 || afterSeq+1 >= coverage.EarliestSeq) &&
 		head-afterSeq <= v2ReplayMaxEvents
 	if replayable {
@@ -384,8 +479,8 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 		// Block live ingest until the tail materialization lands, otherwise a
 		// live batch would be sequenced before the older tail it follows.
 		if !priming {
-			s.beginPriming(sessionID)
-			priming = true
+			primingClaim = s.beginPriming(sessionID)
+			priming = primingClaim != nil
 		}
 		pending = true
 	}
@@ -403,8 +498,8 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	emptyWindow := windowCoverage.LatestSeq == 0 || windowCoverage.HotFromSeq > windowCoverage.LatestSeq
 	if emptyWindow && hostOnline && !pending {
 		if !priming {
-			s.beginPriming(sessionID)
-			priming = true
+			primingClaim = s.beginPriming(sessionID)
+			priming = primingClaim != nil
 		}
 		pending = true
 	}
@@ -466,18 +561,21 @@ func (s *Server) handleV2Subscribe(ctx context.Context, c *clientConnV2, sub *wa
 	committed = true
 	if pending {
 		if !s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
-			s.endPriming(sessionID)
+			if repairReset {
+				s.markSessionWindowNeedsRepair(ctx, sessionID)
+			}
+			// Release only this subscriber's claim; another subscriber's
+			// materialization may still own the gate. Only a last, unrequested
+			// claim publishes a refreshed non-pending snapshot.
+			s.resolveFailedPriming(ctx, sessionID, primingClaim)
+			primingClaim = nil
 			priming = false
-			// The client already received a pending snapshot. If the request
-			// could not be sent (for example the connector disappeared), send a
-			// refreshed non-pending window so the UI does not stay in its
-			// "loading history" state forever.
-			s.notifyV2BackfillWindow(ctx, sessionID)
 		}
 		return
 	}
 	if priming {
-		s.endPriming(sessionID)
+		s.releasePriming(primingClaim)
+		primingClaim = nil
 		priming = false
 	}
 	// Resume live materialization for an already-open conversation even when the
@@ -903,9 +1001,41 @@ func (s *Server) requestV2Backfill(ctx context.Context, session Session, targetT
 // every already-open session whose server log is already complete.
 func (s *Server) resumeSubscribedSessions(ctx context.Context, hostID string) {
 	for _, sessionID := range s.hubV2.SubscribedSessionIDs() {
-		_, sessionHost, err := s.store.SessionOwner(ctx, sessionID)
+		owner, sessionHost, err := s.store.SessionOwner(ctx, sessionID)
 		if err != nil || sessionHost != hostID {
 			continue
+		}
+		// The damaged-window sweep has its own reset+materialization path.
+		if needs, err := s.store.SessionWindowNeedsRepair(ctx, sessionID); err == nil && needs {
+			continue
+		}
+		if session, err := s.store.GetSession(ctx, owner, sessionID); err == nil {
+			if coverage, coverageErr := s.store.SessionCoverageFor(ctx, sessionID); coverageErr == nil &&
+				(coverage.LatestSeq == 0 || coverage.HotFromSeq > coverage.LatestSeq) {
+				// A connector restart can lose an in-flight materialization for
+				// an already-open empty window. Re-arm the gate and request the
+				// materialization again so the subscriber does not sit pending.
+				var claim *primingClaim
+				if !s.isPriming(sessionID) {
+					claim = s.beginPriming(sessionID)
+				}
+				if s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
+					s.requestLogger(ctx).Info("resumed materialization for open session", "session_id", sessionID, "host", hostID)
+				} else {
+					if claim != nil {
+						s.resolveFailedPriming(ctx, sessionID, claim)
+					}
+					// A failed enqueue means the connector cannot answer the
+					// materialization (or the old request was lost with the
+					// reconnect). Make sure an already-pending subscriber gets
+					// a non-pending snapshot instead of waiting forever.
+					if s.isPriming(sessionID) {
+						s.notifyV2BackfillWindow(ctx, sessionID)
+						_ = s.endPriming(sessionID)
+					}
+				}
+				continue
+			}
 		}
 		if s.requestV2TailReconcile(ctx, sessionID, hostID) {
 			s.requestLogger(ctx).Info("resumed materialization for open session", "session_id", sessionID, "host", hostID)
@@ -922,11 +1052,10 @@ func (s *Server) requestV2TailReconcile(ctx context.Context, sessionID, hostID s
 	if connector == nil || sessionID == "" {
 		return false
 	}
-	connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
+	return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
 		Body: &waystationv2.ServerToConnectorFrame_Backfill{Backfill: &waystationv2.BackfillRequest{
 			SessionId: sessionID, TargetTurns: sessionWindowDefaultTurns,
 		}}})
-	return true
 }
 
 // notifyV2BackfillWindow re-sends the window snapshot to a session's v2

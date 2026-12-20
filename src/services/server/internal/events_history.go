@@ -240,19 +240,346 @@ func (s *Server) requestTailMaterialization(ctx context.Context, session Session
 		turns = sessionWindowDefaultTurns
 	}
 	// Older Connectors do not know the materialization marker or the relay
-	// frame. Fall back to a full backfill (turn retention trims it immediately)
-	// and open the priming gate so queued live batches can flow.
+	// frame. Fall back to a full backfill (turn retention trims it immediately),
+	// publish a non-pending snapshot so the client does not stay in its pending
+	// loader, then open the priming gate so queued live batches can flow.
 	if !containsString(s.hostCapabilities(session.HostID), "history.relay.v1") {
-		s.endPriming(session.ID)
-		return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
+		ok := connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
 			Body: &waystationv2.ServerToConnectorFrame_Backfill{Backfill: &waystationv2.BackfillRequest{
 				SessionId: session.ID, Full: true,
 			}}})
+		if !ok {
+			return false
+		}
+		s.notifyV2BackfillWindow(ctx, session.ID)
+		s.endPriming(session.ID)
+		return true
 	}
-	return connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
+	s.setPrimingFinalCapability(session.ID, connector.supportsCapability(capabilityMaterializationFinal))
+	s.captureMaterializationRepairEpoch(session.ID)
+	ok := connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: uuid.Must(uuid.NewV7()).String(),
 		Body: &waystationv2.ServerToConnectorFrame_Backfill{Backfill: &waystationv2.BackfillRequest{
 			SessionId: session.ID, TargetTurns: uint32(turns), Materialization: true,
 		}}})
+	if ok {
+		s.markPrimingMaterialization(session.ID)
+	}
+	return ok
+}
+
+func (s *Server) tryBeginSessionRepair(sessionID string) bool {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	if s.repairing == nil {
+		s.repairing = map[string]struct{}{}
+	}
+	if _, busy := s.repairing[sessionID]; busy {
+		return false
+	}
+	s.repairing[sessionID] = struct{}{}
+	return true
+}
+
+func (s *Server) endSessionRepair(sessionID string) {
+	s.repairMu.Lock()
+	delete(s.repairing, sessionID)
+	s.repairMu.Unlock()
+}
+
+// repairSession resets one damaged window and requests tail materialization.
+// The repair guard keeps the connector-connect sweep and ingest-triggered
+// recovery from duplicating the same reset.
+func (s *Server) repairSession(ctx context.Context, userID, hostID, sessionID string) bool {
+	if s == nil || s.store == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	if !s.tryBeginSessionRepair(sessionID) {
+		return false
+	}
+	defer s.endSessionRepair(sessionID)
+	if !s.hostOnline(hostID) {
+		// Keep the damage flag for the connector-connect sweep / next subscribe.
+		return false
+	}
+	session, err := s.store.GetSession(ctx, userID, sessionID)
+	if err != nil {
+		s.requestLogger(ctx).Warn("load damaged session", "session_id", sessionID, "error", err)
+		return false
+	}
+	claim := s.beginPriming(session.ID)
+	needsRepair, err := s.store.SessionWindowNeedsRepair(ctx, session.ID)
+	if err != nil || (!needsRepair && !s.hasWatchdogRepairOwed(session.ID)) {
+		s.releasePriming(claim)
+		return false
+	}
+	if err := s.store.ResetSessionWindow(ctx, session.ID); err != nil {
+		s.releasePriming(claim)
+		s.requestLogger(ctx).Warn("reset damaged session window", "session_id", session.ID, "error", err)
+		return false
+	}
+	s.consumeWatchdogRepair(session.ID)
+	if !s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
+		s.markSessionWindowNeedsRepair(ctx, session.ID)
+		s.releasePriming(claim)
+		s.requestLogger(ctx).Warn("request materialization for damaged session", "session_id", session.ID, "host", hostID)
+		return false
+	}
+	s.requestLogger(ctx).Info("re-materializing damaged session window", "session_id", session.ID, "host", hostID)
+	return true
+}
+
+func (s *Server) repairSessionByID(ctx context.Context, sessionID string) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	userID, hostID, err := s.store.SessionOwner(ctx, sessionID)
+	if err != nil {
+		return false
+	}
+	return s.repairSession(ctx, userID, hostID, sessionID)
+}
+
+func (s *Server) repairSessionAsync(sessionID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s.repairSessionByID(ctx, sessionID)
+}
+
+const defaultWatchdogRepairAttemptTimeout = 2 * time.Second
+
+func (s *Server) watchdogRepairAttemptTimeoutValue() time.Duration {
+	if s != nil && s.watchdogRepairAttemptTimeout > 0 {
+		return s.watchdogRepairAttemptTimeout
+	}
+	return defaultWatchdogRepairAttemptTimeout
+}
+
+func (s *Server) watchdogRepairRetryDelaysValue() []time.Duration {
+	if s != nil && len(s.watchdogRepairRetryDelays) > 0 {
+		return append([]time.Duration(nil), s.watchdogRepairRetryDelays...)
+	}
+	return []time.Duration{
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		3 * time.Second,
+		5 * time.Second,
+	}
+}
+
+// noteRepairEvent advances the session's repair epoch. A subsequent Final
+// materialization may clear a repair flag only when no repair event happened
+// after its materialization request was accepted.
+func (s *Server) noteRepairEvent(sessionID string) uint64 {
+	if s == nil || sessionID == "" {
+		return 0
+	}
+	s.repairStateMu.Lock()
+	if s.repairEpoch == nil {
+		s.repairEpoch = map[string]uint64{}
+	}
+	epoch := s.repairEpoch[sessionID] + 1
+	s.repairEpoch[sessionID] = epoch
+	s.repairStateMu.Unlock()
+	return epoch
+}
+
+func (s *Server) captureMaterializationRepairEpoch(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	s.repairStateMu.Lock()
+	if s.materializationRepairEpoch == nil {
+		s.materializationRepairEpoch = map[string]uint64{}
+	}
+	var current uint64
+	if s.repairEpoch != nil {
+		current = s.repairEpoch[sessionID]
+	}
+	s.materializationRepairEpoch[sessionID] = current
+	s.repairStateMu.Unlock()
+}
+
+// beginWatchdogRepair atomically records an unconsumed watchdog repair epoch
+// and marks its DB persistence as dirty. It is called under primingMu before
+// the gate is removed; no DB I/O happens here.
+func (s *Server) beginWatchdogRepair(sessionID string) uint64 {
+	if s == nil || sessionID == "" {
+		return 0
+	}
+	s.repairStateMu.Lock()
+	if s.repairEpoch == nil {
+		s.repairEpoch = map[string]uint64{}
+	}
+	if s.watchdogRepairOwed == nil {
+		s.watchdogRepairOwed = map[string]uint64{}
+	}
+	if s.watchdogRepairDirty == nil {
+		s.watchdogRepairDirty = map[string]uint64{}
+	}
+	epoch := s.repairEpoch[sessionID] + 1
+	s.repairEpoch[sessionID] = epoch
+	s.watchdogRepairOwed[sessionID] = epoch
+	s.watchdogRepairDirty[sessionID] = epoch
+	s.repairStateMu.Unlock()
+	return epoch
+}
+
+func (s *Server) watchdogRepairDirtyMatches(sessionID string, epoch uint64) bool {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	dirty, ok := s.watchdogRepairDirty[sessionID]
+	return ok && dirty == epoch
+}
+
+func (s *Server) repairEpochEquals(sessionID string, epoch uint64) bool {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	return s.repairEpoch[sessionID] == epoch
+}
+
+func (s *Server) hasWatchdogRepairOwed(sessionID string) bool {
+	if s == nil || sessionID == "" {
+		return false
+	}
+	s.repairStateMu.Lock()
+	_, ok := s.watchdogRepairOwed[sessionID]
+	s.repairStateMu.Unlock()
+	return ok
+}
+
+func (s *Server) watchdogRepairOwedSessions() []string {
+	if s == nil {
+		return nil
+	}
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	out := make([]string, 0, len(s.watchdogRepairOwed))
+	for sessionID := range s.watchdogRepairOwed {
+		out = append(out, sessionID)
+	}
+	return out
+}
+
+func (s *Server) markWatchdogRepairPersisted(sessionID string, epoch uint64) {
+	s.repairStateMu.Lock()
+	if dirty, ok := s.watchdogRepairDirty[sessionID]; ok && dirty == epoch {
+		delete(s.watchdogRepairDirty, sessionID)
+	}
+	s.repairStateMu.Unlock()
+}
+
+// consumeWatchdogRepair clears the in-memory watchdog repair obligation once a
+// reset/rebuild has consumed it or the repair path explicitly took ownership.
+func (s *Server) consumeWatchdogRepair(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	s.repairStateMu.Lock()
+	delete(s.watchdogRepairOwed, sessionID)
+	delete(s.watchdogRepairDirty, sessionID)
+	s.repairStateMu.Unlock()
+}
+
+// persistWatchdogRepair persists the watchdog repair flag with bounded retries
+// and backoff. The obligation stays in memory (watchdogRepairOwed/Dirty) if all
+// attempts fail so the next subscribe/reconnect/repair sweep retries it.
+func (s *Server) persistWatchdogRepair(sessionID string, epoch uint64) {
+	if s == nil || s.store == nil || sessionID == "" {
+		return
+	}
+	delays := s.watchdogRepairRetryDelaysValue()
+	attemptTimeout := s.watchdogRepairAttemptTimeoutValue()
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		if !s.watchdogRepairDirtyMatches(sessionID, epoch) {
+			return
+		}
+		markCtx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+		err := s.store.MarkSessionWindowNeedsRepair(markCtx, sessionID)
+		cancel()
+		if err == nil {
+			if s.watchdogRepairDirtyMatches(sessionID, epoch) {
+				s.markWatchdogRepairPersisted(sessionID, epoch)
+				return
+			}
+			// The obligation was consumed while this DB write was in flight
+			// (for example a reset+successful materialization). Do not leave a
+			// stale repair flag behind unless a newer repair event exists.
+			if s.repairEpochEquals(sessionID, epoch) && !s.hasWatchdogRepairOwed(sessionID) {
+				clearCtx, cancelClear := context.WithTimeout(context.Background(), attemptTimeout)
+				_ = s.store.ClearSessionWindowNeedsRepair(clearCtx, sessionID)
+				cancelClear()
+			}
+			return
+		}
+		if attempt == len(delays) {
+			s.requestLogger(context.Background()).Warn("persist watchdog repair mark failed after retries",
+				"session_id", sessionID, "error", err)
+			return
+		}
+		timer := time.NewTimer(delays[attempt])
+		<-timer.C
+	}
+}
+
+// markSessionWindowNeedsRepair persists the repair flag with a fresh timeout so
+// an already-canceled request context cannot lose a reset that has no retained
+// window left to rebuild from.
+func (s *Server) markSessionWindowNeedsRepair(ctx context.Context, sessionID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	s.noteRepairEvent(sessionID)
+	markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.MarkSessionWindowNeedsRepair(markCtx, sessionID); err != nil {
+		s.requestLogger(ctx).Warn("mark session window needs repair", "session_id", sessionID, "error", err)
+	}
+}
+
+// clearSessionWindowNeedsRepair clears the damage flag after a complete Final
+// materialization rebuilt the window, using a fresh timeout so a canceled
+// connector context cannot leave a speculative repair mark behind.
+func (s *Server) clearSessionWindowNeedsRepair(ctx context.Context, sessionID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.ClearSessionWindowNeedsRepair(clearCtx, sessionID); err != nil {
+		s.requestLogger(ctx).Warn("clear session window needs repair", "session_id", sessionID, "error", err)
+	}
+}
+
+// clearSpeculativeRepairIfOwned clears needs_repair only when the successful
+// Final materialization still owns the current repair epoch and no watchdog
+// repair obligation is pending. A live conflict or watchdog event advances the
+// epoch, so this path cannot wipe its flag.
+func (s *Server) clearSpeculativeRepairIfOwned(ctx context.Context, sessionID string) bool {
+	if s == nil || s.store == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	s.repairStateMu.Lock()
+	var current uint64
+	if s.repairEpoch != nil {
+		current = s.repairEpoch[sessionID]
+	}
+	captured, ok := s.materializationRepairEpoch[sessionID]
+	_, owed := s.watchdogRepairOwed[sessionID]
+	_, dirty := s.watchdogRepairDirty[sessionID]
+	if !ok || captured != current || owed || dirty {
+		s.repairStateMu.Unlock()
+		return false
+	}
+	delete(s.materializationRepairEpoch, sessionID)
+	s.repairStateMu.Unlock()
+	s.clearSessionWindowNeedsRepair(ctx, sessionID)
+	return true
 }
 
 // repairDamagedWindows rebuilds damaged live windows as soon as their Host
@@ -268,21 +595,12 @@ func (s *Server) repairDamagedWindows(ctx context.Context, hostID string) {
 		return
 	}
 	for _, candidate := range candidates {
-		session, err := s.store.GetSession(ctx, candidate.UserID, candidate.SessionID)
-		if err != nil {
-			s.requestLogger(ctx).Warn("load damaged session", "session_id", candidate.SessionID, "error", err)
-			continue
-		}
-		s.beginPriming(session.ID)
-		if err := s.store.ResetSessionWindow(ctx, session.ID); err != nil {
-			s.endPriming(session.ID)
-			s.requestLogger(ctx).Warn("reset damaged session window", "session_id", session.ID, "error", err)
-			continue
-		}
-		if !s.requestTailMaterialization(ctx, session, s.cfg.EventRetainTurns) {
-			s.endPriming(session.ID)
-			continue
-		}
-		s.requestLogger(ctx).Info("re-materializing damaged session window", "session_id", session.ID, "host", hostID)
+		s.repairSession(ctx, candidate.UserID, hostID, candidate.SessionID)
+	}
+	// A watchdog recovery whose DB mark could not be persisted yet still lives
+	// in memory; the connector-connect sweep retries it even if the flag never
+	// reached session_event_coverage.
+	for _, sessionID := range s.watchdogRepairOwedSessions() {
+		s.repairSessionByID(ctx, sessionID)
 	}
 }

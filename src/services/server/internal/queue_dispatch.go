@@ -39,14 +39,16 @@ func (s *Server) queueRuntimeActive(ctx context.Context, sessionID string) bool 
 // queueRuntimeDispatchable reports whether a new turn may start. `error` means
 // the previous turn ended abnormally; there is no active run, so the queued
 // head must still be allowed to dispatch (otherwise one failed turn would
-// stall the queue forever). `unknown` never dispatches.
+// stall the queue forever). `interrupted` is likewise a terminal state once
+// the durable log has no open turn; a connector disconnect downgrade must not
+// leave the queue permanently blocked. `unknown` never dispatches.
 func (s *Server) queueRuntimeDispatchable(ctx context.Context, sessionID string) bool {
 	status := s.v2RuntimeStatusFrame(ctx, sessionID)
 	if status == nil {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(status.GetState())) {
-	case "idle", "error":
+	case "idle", "error", "interrupted":
 	default:
 		return false
 	}

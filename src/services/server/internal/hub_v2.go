@@ -165,6 +165,8 @@ type connectorConnV2 struct {
 	capabilities []string
 	hostEpoch    string
 	capsMu       sync.RWMutex
+	scanReady    chan struct{}
+	scanReadyOne sync.Once
 	send         chan []byte
 	done         chan struct{}
 	closeOne     sync.Once
@@ -184,6 +186,7 @@ func newConnectorConnV2(ws *websocket.Conn, hostID, userID, deviceID string) *co
 	return &connectorConnV2{
 		ws: ws, hostID: hostID, userID: userID, deviceID: deviceID,
 		send: make(chan []byte, 64), done: make(chan struct{}),
+		scanReady:       make(chan struct{}),
 		pendingBackfill: map[string]bool{}, harnessIDs: map[string]string{},
 	}
 }
@@ -255,6 +258,43 @@ func (c *connectorConnV2) setCapabilities(capabilities []string) {
 	c.capsMu.Lock()
 	c.capabilities = append([]string(nil), capabilities...)
 	c.capsMu.Unlock()
+}
+
+// supportsCapability reports whether this connector advertised capability in
+// its hello frame.
+func (c *connectorConnV2) supportsCapability(capability string) bool {
+	if c == nil || capability == "" {
+		return false
+	}
+	c.capsMu.RLock()
+	defer c.capsMu.RUnlock()
+	for _, advertised := range c.capabilities {
+		if advertised == capability {
+			return true
+		}
+	}
+	return false
+}
+
+// markScanReady closes the readiness channel once the connector has published
+// a complete (non-delta) session catalog. Command redispatch waits for this so
+// it cannot race the connector's asynchronous initial scan.
+func (c *connectorConnV2) markScanReady() {
+	if c == nil {
+		return
+	}
+	c.scanReadyOne.Do(func() {
+		if c.scanReady != nil {
+			close(c.scanReady)
+		}
+	})
+}
+
+func (c *connectorConnV2) scanReadyChan() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.scanReady
 }
 
 func (c *connectorConnV2) markBackfillPending(sessionID string) {

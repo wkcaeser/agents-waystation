@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -329,7 +330,10 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 	rows, err := s.pool.Query(ctx, `SELECT s.id, s.user_id
 		FROM agent_sessions s
 		WHERE s.host_id=$1
-		  AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=s.id)
+		  AND (
+		    EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=s.id)
+		    OR EXISTS (SELECT 1 FROM session_event_coverage c WHERE c.session_id=s.id AND c.needs_repair)
+		  )
 		  AND (
 		    NOT EXISTS (SELECT 1 FROM session_turn_index t WHERE t.session_id=s.id)
 		    OR EXISTS (
@@ -388,6 +392,33 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 		out = append(out, candidate)
 	}
 	return out, rows.Err()
+}
+
+// MarkSessionWindowNeedsRepair records a repair request without deleting the
+// retained window. Used when a reset succeeded but the follow-up materialization
+// request could not be delivered, so the next reconnect/subscribe retries.
+func (s *Store) MarkSessionWindowNeedsRepair(ctx context.Context, sessionID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(sessionID) == "" {
+		return ErrNotFound
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO session_event_coverage(session_id) VALUES($1)
+		ON CONFLICT (session_id) DO NOTHING`, sessionID); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE session_event_coverage
+		SET needs_repair=true, updated_at=now() WHERE session_id=$1`, sessionID)
+	return err
+}
+
+// ClearSessionWindowNeedsRepair clears the damage flag after a complete
+// materialization rebuilt the window.
+func (s *Store) ClearSessionWindowNeedsRepair(ctx context.Context, sessionID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(sessionID) == "" {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE session_event_coverage
+		SET needs_repair=false, updated_at=now() WHERE session_id=$1`, sessionID)
+	return err
 }
 
 // EventBytes reports the approximate size of the retained event payload. It is

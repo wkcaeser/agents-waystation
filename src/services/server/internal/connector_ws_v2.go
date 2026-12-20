@@ -21,6 +21,17 @@ import (
 // command_result, ack, ping.
 // Outbound frames: hello, command, backfill, ping, ack, error.
 
+const (
+	// capabilityMaterializationFinal advertises that the connector marks the
+	// last materialization EventBatch with Final=true, including an empty final
+	// marker for a session with no native history.
+	capabilityMaterializationFinal = "events.materialization.final"
+	// defaultConnectorScanReadyTimeout bounds how long commands wait for the
+	// connector's first complete catalog before the server falls back to
+	// redispatching anyway.
+	defaultConnectorScanReadyTimeout = 10 * time.Second
+)
+
 // serveConnectorWSV2 owns one v2 connector socket after token authentication.
 func (s *Server) serveConnectorWSV2(ctx context.Context, ws *websocket.Conn, connector Connector, device Device) {
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -60,11 +71,13 @@ func (s *Server) serveConnectorWSV2(ctx context.Context, ws *websocket.Conn, con
 	}}})
 	go cc.writer(ctx)
 	// Commands that were queued while the host was offline (or held by a
-	// previous connector process) are redelivered now; command ids make this
-	// idempotent on the connector side.
-	go s.redispatchPendingV2(ctx, cc)
-	s.kickQueueHost(device.ID)
+	// previous connector process) are redelivered once the connector has
+	// published its first complete session catalog (with a timeout fallback).
+	// Redispatching immediately can race the connector's asynchronous initial
+	// scan and fail session.create/interrupt lookups.
+	go s.redispatchPendingV2WhenReady(ctx, cc)
 	go s.repairDamagedWindows(ctx, device.ID)
+	go s.resumeSubscribedSessions(ctx, device.ID)
 	s.requestLogger(ctx).Info("connector websocket v2 online", "host", device.ID, "user", connector.UserID,
 		"version", hello.GetVersion(), "capabilities", hello.GetCapabilities())
 	defer func() {
@@ -218,6 +231,9 @@ func (s *Server) handleConnectorSessionsV2(ctx context.Context, c *connectorConn
 			s.requestLogger(ctx).Warn("mark missing sessions", "host_id", c.hostID, "error", err)
 		}
 	}
+	if snapshot.GetComplete() && !snapshot.GetDelta() {
+		c.markScanReady()
+	}
 	c.ack(frame.GetBatchId(), "accepted", "", "", 0)
 }
 
@@ -247,21 +263,47 @@ func (s *Server) handleConnectorEventsV2(ctx context.Context, c *connectorConnV2
 	sessionID = session.ID
 	batch.SessionId = sessionID
 	if batch.GetMaterialization() {
-		if _, ok := s.ingestConnectorBatch(ctx, c, frame, batch, true); !ok {
-			s.endPriming(sessionID)
+		s.setPrimingFinalCapability(sessionID, c.supportsCapability(capabilityMaterializationFinal))
+		s.beginPrimingChunk(sessionID)
+		result, ok := s.ingestConnectorBatch(ctx, c, frame, batch, true)
+		s.endPrimingChunk(sessionID)
+		if !ok {
 			s.notifyV2BackfillWindow(ctx, sessionID)
+			if repair := s.endPriming(sessionID); repair || s.hasWatchdogRepairOwed(sessionID) {
+				go s.repairSessionAsync(sessionID)
+			}
 			return
+		}
+		if result.NeedsRepair {
+			s.noteRepairEvent(sessionID)
+			if !s.markPrimingNeedsRepair(sessionID) {
+				go s.repairSessionAsync(sessionID)
+			}
 		}
 		// A materialization can be chunked by the connector. Persist every chunk
 		// inline while the priming gate keeps live ingest queued, and only publish
 		// the completed window (and open the gate) once the final chunk arrived.
+		// Pre-eeabe02 connectors omit Final; the idle timer in events_priming
+		// completes those after the last chunk quiesces.
 		if !batch.GetFinal() {
+			if s.hasWatchdogRepairOwed(sessionID) {
+				go s.repairSessionAsync(sessionID)
+			}
 			return
 		}
 		// The window snapshot must reach the client before the worker resumes and
 		// broadcasts the queued live events, otherwise the client sees a seq gap.
 		s.notifyV2BackfillWindow(ctx, sessionID)
-		s.endPriming(sessionID)
+		repairPending := result.NeedsRepair || s.primingNeedsRepair(sessionID)
+		if !repairPending && s.isPriming(sessionID) {
+			// Clear while the gate still blocks live ingest so a concurrent live
+			// conflict cannot have its repair flag wiped by this materialization.
+			s.clearSpeculativeRepairIfOwned(ctx, sessionID)
+		}
+		repair := s.endPriming(sessionID)
+		if repairPending || repair || s.hasWatchdogRepairOwed(sessionID) {
+			go s.repairSessionAsync(sessionID)
+		}
 		return
 	}
 	s.enqueueIngest(c, frame, batch)
@@ -469,23 +511,45 @@ func (s *Server) handleConnectorCommandResultV2(ctx context.Context, c *connecto
 func (s *Server) downgradeHostRuntime(hostID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	sessions, err := s.store.DowngradeHostSessionsRuntime(ctx, hostID, "connector_disconnected")
+	sessions, err := s.store.BusyHostRuntimeSessions(ctx, hostID)
 	if err != nil {
 		s.logger.Warn("downgrade runtime on disconnect", "host_id", hostID, "error", err)
 		return
 	}
+	downgraded := 0
 	for _, sessionID := range sessions {
 		unlock := s.store.LockSessionWrite(sessionID)
+		// A fast reconnect may have registered while the sweep was waiting for
+		// this session lock. Never publish a stale interrupted frame over a live
+		// connector's runtime.
+		if s.hostOnline(hostID) {
+			unlock()
+			continue
+		}
+		// The connector's clock is not trusted for disconnect ordering. Update
+		// unconditionally under the session lock; a reconnect's newer runtime
+		// will serialize after this broadcast.
+		updatedAt, changed, err := s.store.DowngradeSessionRuntime(ctx, hostID, sessionID, "connector_disconnected")
+		if err != nil {
+			unlock()
+			s.logger.Warn("downgrade session runtime on disconnect", "host_id", hostID, "session_id", sessionID, "error", err)
+			continue
+		}
+		if !changed {
+			unlock()
+			continue
+		}
 		frame := &waystationv2.RuntimeStatusFrame{
 			SessionId: sessionID, State: stateInterrupted, Reason: "connector_disconnected",
-			UpdatedAtUnixMs: time.Now().UnixMilli(), Source: "server",
+			UpdatedAtUnixMs: updatedAt.UnixMilli(), Source: "server",
 		}
 		s.setRuntimeStatus(frame)
 		s.hubV2.BroadcastSessionFrame(sessionID, &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Runtime{Runtime: frame}})
 		unlock()
+		downgraded++
 	}
-	if len(sessions) > 0 {
-		s.logger.Info("downgraded runtime on connector disconnect", "host_id", hostID, "sessions", len(sessions))
+	if downgraded > 0 {
+		s.logger.Info("downgraded runtime on connector disconnect", "host_id", hostID, "sessions", downgraded)
 	}
 }
 
@@ -519,6 +583,7 @@ func (s *Server) sendCommandToConnector(ctx context.Context, hostID string, cmd 
 // redispatchPendingV2 expires stale commands, reconciles queue dispatches and
 // resends pending commands over a connector socket that just came online.
 func (s *Server) redispatchPendingV2(ctx context.Context, c *connectorConnV2) {
+	defer s.kickQueueHost(c.hostID)
 	expired, err := s.store.ExpireCommandsForHost(ctx, c.hostID)
 	if err != nil {
 		s.requestLogger(ctx).Warn("expire v2 commands", "host_id", c.hostID, "error", err)
@@ -559,7 +624,43 @@ func (s *Server) redispatchPendingV2(ctx context.Context, c *connectorConnV2) {
 			s.observeCommandState(command.Kind, commandDispatched)
 		}
 	}
-	s.kickQueueHost(c.hostID)
+}
+
+func (s *Server) connectorScanReadyWait() time.Duration {
+	if s != nil && s.connectorScanReadyTimeout > 0 {
+		return s.connectorScanReadyTimeout
+	}
+	return defaultConnectorScanReadyTimeout
+}
+
+func (s *Server) waitConnectorScanReady(ctx context.Context, c *connectorConnV2) bool {
+	if c == nil {
+		return true
+	}
+	ready := c.scanReadyChan()
+	if ready == nil {
+		return true
+	}
+	timer := time.NewTimer(s.connectorScanReadyWait())
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.done:
+		return false
+	case <-ready:
+		return true
+	case <-timer.C:
+		s.requestLogger(ctx).Warn("connector scan readiness timeout; redispatching commands", "host", c.hostID)
+		return true
+	}
+}
+
+func (s *Server) redispatchPendingV2WhenReady(ctx context.Context, c *connectorConnV2) {
+	if !s.waitConnectorScanReady(ctx, c) {
+		return
+	}
+	s.redispatchPendingV2(ctx, c)
 }
 
 // broadcastCommandResult publishes one canonical command result to every v2

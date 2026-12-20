@@ -51,37 +51,49 @@ type Server struct {
 	logger                *slog.Logger
 	// auditSink overrides the audit store writer in tests; nil means write
 	// through the Store. Audit failures are always logged and swallowed.
-	auditSink        func(context.Context, AuditEvent) error
-	started          time.Time
-	runtimeMu        sync.RWMutex
-	runtime          map[string]*waystationv2.RuntimeStatusFrame
-	push             *pushService
-	gateway          *gatewayRuntime
-	queueCancel      context.CancelFunc
-	queueWaitersMu   sync.Mutex
-	queueWaiters     map[string]chan Command
-	queueDepthMu     sync.Mutex
-	queueDepth       map[string]int
-	queueCleanupMu   sync.Mutex
-	lastQueueCleanup time.Time
-	eventGCCancel    context.CancelFunc
-	eventGCMu        sync.Mutex
-	lastEventGC      time.Time
-	lastAttachmentGC time.Time
-	lastAuditGC      time.Time
-	primingMu        sync.Mutex
-	priming          map[string]*primingState
-	historyMu        sync.Mutex
-	historyRequests  map[string]chan *waystationv2.HistoryPageFrame
-	readMu           sync.Mutex
-	readCache        map[string]readMark
-	ingestMu         sync.Mutex
-	ingestQueues     map[string]*ingestQueue
-	ingestIdle       time.Duration
-	ingestCtx        context.Context
-	ingestCancel     context.CancelFunc
-	uninstallMu      sync.Mutex
-	uninstallWaiters map[string]chan bool
+	auditSink                    func(context.Context, AuditEvent) error
+	started                      time.Time
+	runtimeMu                    sync.RWMutex
+	runtime                      map[string]*waystationv2.RuntimeStatusFrame
+	push                         *pushService
+	gateway                      *gatewayRuntime
+	queueCancel                  context.CancelFunc
+	queueWaitersMu               sync.Mutex
+	queueWaiters                 map[string]chan Command
+	queueDepthMu                 sync.Mutex
+	queueDepth                   map[string]int
+	queueCleanupMu               sync.Mutex
+	lastQueueCleanup             time.Time
+	eventGCCancel                context.CancelFunc
+	eventGCMu                    sync.Mutex
+	lastEventGC                  time.Time
+	lastAttachmentGC             time.Time
+	lastAuditGC                  time.Time
+	primingMu                    sync.Mutex
+	priming                      map[string]*primingState
+	primingTimeout               time.Duration
+	primingIdle                  time.Duration
+	connectorScanReadyTimeout    time.Duration
+	historyMu                    sync.Mutex
+	historyRequests              map[string]chan *waystationv2.HistoryPageFrame
+	readMu                       sync.Mutex
+	readCache                    map[string]readMark
+	ingestMu                     sync.Mutex
+	ingestQueues                 map[string]*ingestQueue
+	ingestIdle                   time.Duration
+	ingestCtx                    context.Context
+	ingestCancel                 context.CancelFunc
+	repairMu                     sync.Mutex
+	repairing                    map[string]struct{}
+	repairStateMu                sync.Mutex
+	repairEpoch                  map[string]uint64
+	materializationRepairEpoch   map[string]uint64
+	watchdogRepairOwed           map[string]uint64
+	watchdogRepairDirty          map[string]uint64
+	watchdogRepairAttemptTimeout time.Duration
+	watchdogRepairRetryDelays    []time.Duration
+	uninstallMu                  sync.Mutex
+	uninstallWaiters             map[string]chan bool
 }
 
 // readMark coalesces read-cursor writes: a client that is reading sends one
@@ -111,14 +123,19 @@ func NewServer(cfg Config, store *Store, cache *Cache, logger *slog.Logger) *Ser
 		rateLimiter:           newRateLimiter(cache, !cfg.RateLimitDisabled),
 		rateLimits:            defaultRateLimitRules(),
 		logger:                logger, started: time.Now().UTC(),
-		runtime:          map[string]*waystationv2.RuntimeStatusFrame{},
-		queueWaiters:     map[string]chan Command{},
-		queueDepth:       map[string]int{},
-		priming:          map[string]*primingState{},
-		historyRequests:  map[string]chan *waystationv2.HistoryPageFrame{},
-		readCache:        map[string]readMark{},
-		ingestQueues:     map[string]*ingestQueue{},
-		uninstallWaiters: map[string]chan bool{},
+		runtime:                    map[string]*waystationv2.RuntimeStatusFrame{},
+		queueWaiters:               map[string]chan Command{},
+		queueDepth:                 map[string]int{},
+		priming:                    map[string]*primingState{},
+		historyRequests:            map[string]chan *waystationv2.HistoryPageFrame{},
+		readCache:                  map[string]readMark{},
+		ingestQueues:               map[string]*ingestQueue{},
+		repairing:                  map[string]struct{}{},
+		repairEpoch:                map[string]uint64{},
+		materializationRepairEpoch: map[string]uint64{},
+		watchdogRepairOwed:         map[string]uint64{},
+		watchdogRepairDirty:        map[string]uint64{},
+		uninstallWaiters:           map[string]chan bool{},
 	}
 	s.ingestCtx, s.ingestCancel = context.WithCancel(context.Background())
 	assets, err := newAssetService(cfg, logger)

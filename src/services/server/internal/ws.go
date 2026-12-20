@@ -72,7 +72,10 @@ func (s *Server) serveConnectorWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(int64(s.cfg.MaxFrameBytes))
-	defer ws.Close(websocket.StatusNormalClosure, "closed")
+	// serveConnectorWSV2 closes the socket asynchronously through the connector
+	// connection's RemoveConnector path, or synchronously on a handshake error
+	// before a connection is registered. A second outer defer Close would wait
+	// for the async close handshake and keep this handler blocked.
 	s.serveConnectorWSV2(r.Context(), ws, connector, device)
 }
 

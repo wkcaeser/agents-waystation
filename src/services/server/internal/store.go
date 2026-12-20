@@ -47,6 +47,9 @@ type Store struct {
 	// It is a keyed, reference-counted registry (not a fixed stripe table) so
 	// unrelated sessions never contend and idle entries are reclaimed.
 	sessionLocks sessionWriteLockRegistry
+	// coverageForHook is a test-only fault injector for coverage reloads. It is
+	// nil in production.
+	coverageForHook func(sessionID string) error
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {

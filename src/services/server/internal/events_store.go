@@ -256,6 +256,10 @@ type IngestResult struct {
 	// still acknowledged because those positions are older than the retained
 	// window and are served by the history relay.
 	HistoryFiltered int
+	// NeedsRepair reports that ingest detected an identity/replay conflict that
+	// requires the retained window to be reset and re-materialized from the
+	// native session. Callers schedule repair even for already-active sessions.
+	NeedsRepair bool
 	// RuntimeEvent is the latest runtime_state event in this batch, if any.
 	RuntimeEvent *waystationv2.ConversationEvent
 	// BackfillComplete reports that this batch proved the native start.
@@ -364,12 +368,15 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 	// batch chunked mid-turn may contain only assistant/tool events without its
 	// turn/start). An empty window is the materialization case and accepts the
 	// batch's native order.
+	hadRetainedEvents := false
+	turnIDsByIndex := map[int64]map[string]struct{}{}
 	if len(events) > 0 {
 		var hasEvents bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=$1)`, sessionID).Scan(&hasEvents); err != nil {
 			return result, err
 		}
 		if hasEvents {
+			hadRetainedEvents = true
 			turnRows, err := tx.Query(ctx, `SELECT turn_id, turn_index FROM session_turn_index WHERE session_id=$1`, sessionID)
 			if err != nil {
 				return result, err
@@ -385,6 +392,11 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 					return result, err
 				}
 				turnIndexes[turnID] = turnIndex
+				if ids := turnIDsByIndex[turnIndex]; ids != nil {
+					ids[turnID] = struct{}{}
+				} else {
+					turnIDsByIndex[turnIndex] = map[string]struct{}{turnID: {}}
+				}
 				if !hasTurnIndex || turnIndex > newestTurn {
 					newestTurn = turnIndex
 					hasTurnIndex = true
@@ -485,7 +497,7 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 		seen[id] = struct{}{}
 		unique = append(unique, event)
 	}
-	if len(unique) > 0 {
+	if len(unique) > 0 && hadRetainedEvents {
 		ids := make([]string, 0, len(unique))
 		for _, event := range unique {
 			ids = append(ids, event.GetEventId())
@@ -655,6 +667,12 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 						if id := strings.TrimSpace(event.GetStepId()); id != "" {
 							rejectedSteps[id] = struct{}{}
 						}
+						// A step/start at the same native position under a new
+						// secret id (positional -> turn-scoped upgrade) leaves
+						// the old retained step open if we merely reject the new
+						// boundary and its later events. Request a window repair
+						// so the native session is re-materialized immediately.
+						needsRepair = true
 					}
 					continue
 				}
@@ -701,7 +719,7 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 	// stable identity at a different ordinal and request a window reset instead
 	// of appending a duplicate newest turn. The same-index turn/start check
 	// catches a re-numbered turn that reuses the retained newest turn index.
-	if len(unique) > 0 {
+	if len(unique) > 0 && hadRetainedEvents {
 		type stableBatch struct {
 			column    string
 			eventType string
@@ -773,15 +791,13 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 				continue
 			}
 			index := int64(event.GetBody().GetTurnStart().GetTurnIndex())
-			var existingTurnID string
-			err := tx.QueryRow(ctx, `SELECT turn_id FROM session_turn_index
-				WHERE session_id=$1 AND turn_index=$2 AND turn_id<>$3 LIMIT 1`,
-				sessionID, index, turnID).Scan(&existingTurnID)
-			if err == nil {
+			for existingTurnID := range turnIDsByIndex[index] {
+				if existingTurnID == turnID {
+					continue
+				}
 				replayEventIDs[event.GetEventId()] = struct{}{}
 				replayTurns[turnID] = struct{}{}
-			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return result, err
+				break
 			}
 		}
 		if len(replayEventIDs) > 0 || len(replayTurns) > 0 || len(replaySteps) > 0 {
@@ -816,6 +832,7 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 			SET needs_repair=true, updated_at=now() WHERE session_id=$1`, sessionID); err != nil {
 			return result, err
 		}
+		result.NeedsRepair = true
 	}
 
 	// Terminal boundaries must reference a turn/step started in the retained
@@ -1096,8 +1113,10 @@ func applySessionEventIndexTx(ctx context.Context, tx pgx.Tx, sessionID string, 
 		if _, err := tx.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
 			VALUES($1,$2,$3,$4,$5)
 			ON CONFLICT (session_id) DO UPDATE
-			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
-			WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
+			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at, source='connector'
+			WHERE session_runtime.updated_at <= EXCLUDED.updated_at
+			   OR session_runtime.source='server'
+			   OR (session_runtime.state='interrupted' AND session_runtime.reason='connector_disconnected')`,
 			sessionID, event.GetTurnId(), runtimeStateForTurnEnd(turn.GetReason()), turn.GetReason(),
 			time.UnixMilli(event.GetTsUnixMs()).UTC()); err != nil {
 			return err
@@ -1111,8 +1130,10 @@ func applySessionEventIndexTx(ctx context.Context, tx pgx.Tx, sessionID string, 
 		if _, err := tx.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
 			VALUES($1,$2,$3,$4,$5)
 			ON CONFLICT (session_id) DO UPDATE
-			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
-			WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
+			SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at, source='connector'
+			WHERE session_runtime.updated_at <= EXCLUDED.updated_at
+			   OR session_runtime.source='server'
+			   OR (session_runtime.state='interrupted' AND session_runtime.reason='connector_disconnected')`,
 			sessionID, event.GetTurnId(), state, runtime.GetReason(), time.UnixMilli(event.GetTsUnixMs()).UTC()); err != nil {
 			return err
 		}
@@ -1151,6 +1172,11 @@ func (s *Store) TimelineEventsBefore(ctx context.Context, sessionID string, befo
 // SessionCoverageFor reads the explicit coverage row, falling back to the
 // session summary when the row does not exist yet.
 func (s *Store) SessionCoverageFor(ctx context.Context, sessionID string) (SessionCoverage, error) {
+	if s != nil && s.coverageForHook != nil {
+		if err := s.coverageForHook(sessionID); err != nil {
+			return SessionCoverage{}, err
+		}
+	}
 	return sessionCoverageFor(ctx, s.pool, sessionID)
 }
 
@@ -1625,10 +1651,10 @@ func (s *Store) SessionHasOpenTurn(ctx context.Context, sessionID string) (bool,
 // sessionRuntimeStateAt is SessionRuntimeState with an injectable clock for
 // tests.
 func (s *Store) sessionRuntimeStateAt(ctx context.Context, sessionID string, now time.Time, ttl time.Duration) (*waystationv2.RuntimeStatusFrame, error) {
-	var turnID, state, reason string
+	var turnID, state, reason, source string
 	var updated time.Time
-	err := s.pool.QueryRow(ctx, `SELECT turn_id,state,reason,updated_at FROM session_runtime WHERE session_id=$1`, sessionID).
-		Scan(&turnID, &state, &reason, &updated)
+	err := s.pool.QueryRow(ctx, `SELECT turn_id,state,reason,COALESCE(source,'connector'),updated_at FROM session_runtime WHERE session_id=$1`, sessionID).
+		Scan(&turnID, &state, &reason, &source, &updated)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -1641,7 +1667,10 @@ func (s *Store) sessionRuntimeStateAt(ctx context.Context, sessionID string, now
 		State:           state,
 		Reason:          reason,
 		UpdatedAtUnixMs: updated.UnixMilli(),
-		Source:          "connector",
+		Source:          source,
+	}
+	if strings.TrimSpace(frame.Source) == "" {
+		frame.Source = "connector"
 	}
 	if ttl > 0 && eventExpiredRuntimeState(state) && now.Sub(updated) > ttl {
 		frame.State = stateUnknown
@@ -1665,12 +1694,20 @@ func (s *Store) UpsertSessionRuntime(ctx context.Context, frame *waystationv2.Ru
 	if updated <= 0 {
 		updated = time.Now().UnixMilli()
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at)
-		VALUES($1,$2,$3,$4,$5)
+	source := strings.TrimSpace(frame.GetSource())
+	if source == "" {
+		source = "connector"
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO session_runtime(session_id,turn_id,state,reason,updated_at,source)
+		VALUES($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (session_id) DO UPDATE
-		SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at
-		WHERE session_runtime.updated_at <= EXCLUDED.updated_at`,
-		frame.GetSessionId(), frame.GetTurnId(), state, frame.GetReason(), time.UnixMilli(updated).UTC())
+		SET turn_id=EXCLUDED.turn_id, state=EXCLUDED.state, reason=EXCLUDED.reason, updated_at=EXCLUDED.updated_at, source=EXCLUDED.source
+		WHERE session_runtime.updated_at <= EXCLUDED.updated_at
+		   OR (EXCLUDED.source='connector' AND (
+		        session_runtime.source='server'
+		        OR (session_runtime.state='interrupted' AND session_runtime.reason='connector_disconnected')
+		   ))`,
+		frame.GetSessionId(), frame.GetTurnId(), state, frame.GetReason(), time.UnixMilli(updated).UTC(), source)
 	return err
 }
 
@@ -1685,7 +1722,7 @@ func (s *Store) DowngradeHostSessionsRuntime(ctx context.Context, hostID, reason
 		reason = "connector_disconnected"
 	}
 	rows, err := s.pool.Query(ctx, `UPDATE session_runtime r
-		SET state=$2, reason=$3, updated_at=now()
+		SET state=$2, reason=$3, updated_at=now(), source='server'
 		FROM agent_sessions s
 		WHERE r.session_id=s.id AND s.host_id=$1
 		  AND r.state IN ('running','working','active','busy','streaming','in_progress','pending','waiting_approval','waiting_input')
@@ -1706,6 +1743,59 @@ func (s *Store) DowngradeHostSessionsRuntime(ctx context.Context, hostID, reason
 		return nil, err
 	}
 	return sessions, nil
+}
+
+// BusyHostRuntimeSessions lists the sessions of one host whose runtime state
+// currently claims active work. The disconnect downgrade re-checks each session
+// under its write lock before changing it.
+func (s *Store) BusyHostRuntimeSessions(ctx context.Context, hostID string) ([]string, error) {
+	if strings.TrimSpace(hostID) == "" {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT r.session_id
+		FROM session_runtime r
+		JOIN agent_sessions s ON s.id=r.session_id
+		WHERE s.host_id=$1
+		  AND r.state IN ('running','working','active','busy','streaming','in_progress','pending','waiting_approval','waiting_input')
+		ORDER BY r.session_id`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sessions := []string{}
+	for rows.Next() {
+		var sessionID string
+		if err := rows.Scan(&sessionID); err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, sessionID)
+	}
+	return sessions, rows.Err()
+}
+
+// DowngradeSessionRuntime marks one busy session interrupted unconditionally
+// using the server's clock. Connector-supplied timestamps cannot be trusted for
+// disconnect comparisons (clock skew can leave sessions running); callers hold
+// the session write lock and re-check that the host is still offline, so a
+// reconnect that publishes a newer runtime is serialized after this update.
+func (s *Store) DowngradeSessionRuntime(ctx context.Context, hostID, sessionID, reason string) (time.Time, bool, error) {
+	if strings.TrimSpace(hostID) == "" || strings.TrimSpace(sessionID) == "" {
+		return time.Time{}, false, nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "connector_disconnected"
+	}
+	updatedAt := time.Now().UTC()
+	tag, err := s.pool.Exec(ctx, `UPDATE session_runtime r
+		SET state=$3, reason=$4, updated_at=$5, source='server'
+		FROM agent_sessions s
+		WHERE r.session_id=s.id AND r.session_id=$1 AND s.host_id=$2
+		  AND r.state IN ('running','working','active','busy','streaming','in_progress','pending','waiting_approval','waiting_input')`,
+		sessionID, hostID, stateInterrupted, reason, updatedAt)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return updatedAt, tag.RowsAffected() > 0, nil
 }
 
 // SessionEventsCount reports how many events the session log holds; used by
