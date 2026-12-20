@@ -343,6 +343,13 @@ type Runtime struct {
 	outboxResyncPending  map[string]bool
 	outboxResyncReplayed map[string]bool
 	outboxResyncBatches  map[string]string
+	// outboxResyncPublishing marks a replay materialization pass currently
+	// running for a session; accepted acks cannot clear the durable marker until
+	// the pass completes. outboxResyncAborted records a rejection/trim race
+	// during that pass so post-publish cleanup cannot treat the missing batch as
+	// accepted.
+	outboxResyncPublishing map[string]bool
+	outboxResyncAborted    map[string]bool
 	// outboxWake wakes outboxLoop immediately after an ack opens a session.
 	outboxWake chan struct{}
 	// outboxOnEnqueued is an optional test hook invoked immediately after a
@@ -419,6 +426,8 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 		outboxResyncPending:    map[string]bool{},
 		outboxResyncReplayed:   map[string]bool{},
 		outboxResyncBatches:    map[string]string{},
+		outboxResyncPublishing: map[string]bool{},
+		outboxResyncAborted:    map[string]bool{},
 		outboxWake:             make(chan struct{}, 1),
 		publishedIDs:           map[string]map[string]struct{}{},
 		pendingReply:           map[string]time.Time{},

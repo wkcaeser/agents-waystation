@@ -1273,3 +1273,176 @@ func TestRestartReloadsExistingResyncBatchBeforeLaterEvents(t *testing.T) {
 		t.Fatalf("later event after persisted resync ack = %v", after)
 	}
 }
+
+func largeResyncTestSession(sessionID string) *ParsedSession {
+	large := strings.Repeat("x", 80*1024)
+	items := make([]ParsedItem, 0, 3)
+	for index := 1; index <= 3; index++ {
+		payload := []byte(fmt.Sprintf(
+			`{"role":"user","blocks":[{"type":"text","text":%q}],"createdAt":"2026-01-02T03:04:05Z"}`, large))
+		items = append(items, ParsedItem{
+			ItemID: fmt.Sprintf("mock-large-%d", index), Kind: "message", Revision: 1,
+			Ordinal: index, PayloadJSON: payload, ContentHash: contentHash(payload),
+		})
+	}
+	return &ParsedSession{
+		SessionID: sessionID, NativeSessionID: "native-" + sessionID,
+		HarnessID: "mock-1", HarnessKind: "mock", Title: "large resync",
+		UpdatedAtMS: 1760000000000, Items: items,
+	}
+}
+
+func TestFastRejectedReplayBatchKeepsDurableMarker(t *testing.T) {
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := newV2TestRuntime(t, index)
+	const sessionID = "session-fast-replay-reject"
+	session := mockParsedSessionForV2Test(sessionID)
+	runtime.mu.Lock()
+	runtime.scan = ScanResult{
+		Sessions: []*ParsedSession{session},
+		ByID:     map[string]*ParsedSession{sessionID: session},
+	}
+	runtime.mu.Unlock()
+	peer := newV2TestPeer()
+	runtime.peer = peer
+	if err := index.MarkOutboxResync(sessionID); err != nil {
+		t.Fatal(err)
+	}
+	rejections := 0
+	runtime.outboxOnEnqueued = func(batchID string) {
+		// Simulate the server permanently rejecting the replay batch before
+		// publishSessionEventsResult returns.
+		rejections++
+		runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{
+			BatchId: batchID, State: "rejected", ErrorCode: "event_too_large",
+		})
+	}
+	runtime.replayResyncSessions(context.Background(), peer)
+	if rejections != 1 {
+		t.Fatalf("fast rejection hooks = %d, want 1", rejections)
+	}
+	firstFrames := drainPeerFrames(peer)
+	if len(firstFrames) != 1 {
+		t.Fatalf("first replay frames = %v", firstFrames)
+	}
+	markers, err := index.ResyncSessions(10)
+	if err != nil || len(markers) != 1 || markers[0] != sessionID {
+		t.Fatalf("fast rejection cleared durable resync marker: %v err=%v", markers, err)
+	}
+	runtime.mu.Lock()
+	pendingHold := runtime.outboxResyncPending[sessionID]
+	replayed := runtime.outboxResyncReplayed[sessionID]
+	publishing := runtime.outboxResyncPublishing[sessionID]
+	aborted := runtime.outboxResyncAborted[sessionID]
+	_, tracked := runtime.outboxResyncBatches[firstFrames[0].GetBatchId()]
+	runtime.mu.Unlock()
+	if !pendingHold || replayed || publishing || aborted || tracked {
+		t.Fatalf("fast rejection state pending=%v replayed=%v publishing=%v aborted=%v tracked=%v",
+			pendingHold, replayed, publishing, aborted, tracked)
+	}
+	// Next drain replays a fresh materialization; marker persists until accepted.
+	runtime.outboxOnEnqueued = nil
+	runtime.drainOutbox(context.Background(), peer)
+	replayedFrame := nextV2Frame(t, peer)
+	replayedBatch := replayedFrame.GetEvents()
+	if replayedBatch == nil || !replayedBatch.GetMaterialization() || !replayedBatch.GetFinal() {
+		t.Fatalf("retry replay frame = %+v", replayedFrame)
+	}
+	if markers, err := index.ResyncSessions(10); err != nil || len(markers) != 1 || markers[0] != sessionID {
+		t.Fatalf("marker cleared before retry replay ack: %v err=%v", markers, err)
+	}
+	runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: replayedFrame.GetBatchId(), State: "accepted"})
+	if markers, err := index.ResyncSessions(10); err != nil || len(markers) != 0 {
+		t.Fatalf("marker after retry replay ack = %v err=%v", markers, err)
+	}
+}
+
+func TestMultiChunkReplayOneRejectedOneAcceptedKeepsMarker(t *testing.T) {
+	index, err := OpenIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	runtime := newV2TestRuntime(t, index)
+	const sessionID = "session-fast-replay-multi"
+	session := largeResyncTestSession(sessionID)
+	runtime.mu.Lock()
+	runtime.scan = ScanResult{
+		Sessions: []*ParsedSession{session},
+		ByID:     map[string]*ParsedSession{sessionID: session},
+	}
+	runtime.mu.Unlock()
+	peer := newV2TestPeer()
+	runtime.peer = peer
+	if err := index.MarkOutboxResync(sessionID); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	var rejectedBatchID string
+	runtime.outboxOnEnqueued = func(batchID string) {
+		calls++
+		if calls == 1 {
+			// First chunk accepted fast while the replay pass is still running.
+			runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: batchID, State: "accepted"})
+			return
+		}
+		if calls == 2 {
+			rejectedBatchID = batchID
+			runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{
+				BatchId: batchID, State: "rejected", ErrorCode: "event_too_large",
+			})
+			return
+		}
+		runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: batchID, State: "accepted"})
+	}
+	runtime.replayResyncSessions(context.Background(), peer)
+	if calls < 2 || rejectedBatchID == "" {
+		t.Fatalf("multi-chunk replay hook calls = %d rejected=%q, want at least 2 chunks with one rejected", calls, rejectedBatchID)
+	}
+	firstFrames := drainPeerFrames(peer)
+	if len(firstFrames) < 2 {
+		t.Fatalf("multi-chunk replay frames = %d, want at least 2", len(firstFrames))
+	}
+	markers, err := index.ResyncSessions(10)
+	if err != nil || len(markers) != 1 || markers[0] != sessionID {
+		t.Fatalf("one rejected chunk cleared durable marker: %v err=%v", markers, err)
+	}
+	runtime.mu.Lock()
+	pendingHold := runtime.outboxResyncPending[sessionID]
+	replayed := runtime.outboxResyncReplayed[sessionID]
+	publishing := runtime.outboxResyncPublishing[sessionID]
+	aborted := runtime.outboxResyncAborted[sessionID]
+	trackedCount := 0
+	for _, trackedSession := range runtime.outboxResyncBatches {
+		if trackedSession == sessionID {
+			trackedCount++
+		}
+	}
+	runtime.mu.Unlock()
+	if !pendingHold || replayed || publishing || aborted || trackedCount != 0 {
+		t.Fatalf("multi-chunk rejected state pending=%v replayed=%v publishing=%v aborted=%v tracked=%d",
+			pendingHold, replayed, publishing, aborted, trackedCount)
+	}
+	// Fresh replay with fast accepted acks for every chunk clears the marker
+	// only after the replay pass has completed.
+	runtime.outboxOnEnqueued = func(batchID string) {
+		runtime.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: batchID, State: "accepted"})
+	}
+	runtime.replayResyncSessions(context.Background(), peer)
+	if markers, err := index.ResyncSessions(10); err != nil || len(markers) != 0 {
+		t.Fatalf("marker after accepted multi-chunk replay = %v err=%v", markers, err)
+	}
+	runtime.mu.Lock()
+	pendingHold = runtime.outboxResyncPending[sessionID]
+	replayed = runtime.outboxResyncReplayed[sessionID]
+	publishing = runtime.outboxResyncPublishing[sessionID]
+	runtime.mu.Unlock()
+	if pendingHold || replayed || publishing {
+		t.Fatalf("state after accepted multi-chunk replay pending=%v replayed=%v publishing=%v",
+			pendingHold, replayed, publishing)
+	}
+}

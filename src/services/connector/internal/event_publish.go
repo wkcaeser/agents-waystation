@@ -997,7 +997,7 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 	isEvent := kind == "event_batch" && !isTransientDeltaFrame(frame)
 	materialization := frame.GetEvents() != nil && frame.GetEvents().GetMaterialization()
 	r.mu.Lock()
-	if sessionID != "" && isEvent && materialization && r.outboxResyncPending[sessionID] {
+	if sessionID != "" && isEvent && materialization && r.outboxResyncPending[sessionID] && r.outboxResyncPublishing[sessionID] {
 		if r.outboxResyncBatches == nil {
 			r.outboxResyncBatches = map[string]string{}
 		}
@@ -1037,8 +1037,12 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 		case resyncPending && isEvent && materialization:
 			// A full-window resync may be sent while the session is held, but
 			// still honors the one-unacked-event-head ordering barrier.
-			side := r.outboxInflightEvents[sessionID]
-			blocked = side != "" && side != frame.GetBatchId()
+			if r.outboxResyncAborted[sessionID] {
+				blocked = true
+			} else {
+				side := r.outboxInflightEvents[sessionID]
+				blocked = side != "" && side != frame.GetBatchId()
+			}
 		case resyncPending && isEventFrame:
 			// Hold later live event/delta frames until the resync replay has
 			// been durably enqueued and accepted.
@@ -1068,9 +1072,13 @@ func (r *Runtime) enqueueDurable(peer *wsPeer, kind, sessionID string, frame *wa
 	} else if sessionID != "" {
 		r.outboxBacklog[sessionID] = true
 	}
+	hook := r.outboxOnEnqueued
 	r.mu.Unlock()
 	if !blocked {
 		peer.enqueue(frame)
+		if hook != nil {
+			hook(frame.GetBatchId())
+		}
 	}
 	return nil
 }
@@ -1263,7 +1271,10 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 		r.clearOutboxInflightMetadataLocked(batchID)
 		if resyncSession, wasResync := r.outboxResyncBatches[batchID]; wasResync {
 			delete(r.outboxResyncBatches, batchID)
-			if !r.outboxHasResyncBatchLocked(resyncSession) && r.outboxResyncReplayed[resyncSession] {
+			if !r.outboxResyncPublishing[resyncSession] &&
+				!r.outboxResyncAborted[resyncSession] &&
+				r.outboxResyncReplayed[resyncSession] &&
+				!r.outboxHasResyncBatchLocked(resyncSession) {
 				delete(r.outboxResyncReplayed, resyncSession)
 				delete(r.outboxResyncPending, resyncSession)
 				completedResyncSessions = append(completedResyncSessions, resyncSession)
@@ -1289,13 +1300,33 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 			"batchId", batchID, "errorCode", errorCode,
 			"error", ack.GetErrorMessage(), "highestSeq", ack.GetHighestSeq())
 		sessionID, kind, exists, infoErr := r.index.OutboxRecordInfo(batchID)
+		var resyncRowDeletes []string
 		r.mu.Lock()
 		delete(r.outboxPending, batchID)
 		delete(r.outboxRetries, batchID)
 		r.clearOutboxInflightLocked(batchID)
 		r.clearOutboxInflightMetadataLocked(batchID)
 		if infoErr == nil && exists && sessionID != "" && (kind == "event_batch" || kind == "timeline") {
+			_, wasResync := r.outboxResyncBatches[batchID]
 			delete(r.outboxResyncBatches, batchID)
+			resyncActive := wasResync || r.outboxResyncPending[sessionID] ||
+				r.outboxResyncReplayed[sessionID] || r.outboxResyncPublishing[sessionID]
+			if resyncActive {
+				for id, trackedSession := range r.outboxResyncBatches {
+					if trackedSession != sessionID {
+						continue
+					}
+					delete(r.outboxResyncBatches, id)
+					delete(r.outboxPending, id)
+					r.clearOutboxInflightLocked(id)
+					if id != batchID {
+						resyncRowDeletes = append(resyncRowDeletes, id)
+					}
+				}
+				if r.outboxResyncPublishing[sessionID] {
+					r.outboxResyncAborted[sessionID] = true
+				}
+			}
 			r.outboxResyncPending[sessionID] = true
 			delete(r.outboxResyncReplayed, sessionID)
 			r.outboxBacklog[sessionID] = true
@@ -1303,6 +1334,11 @@ func (r *Runtime) acknowledgeOutbox(ack *waystationv2.ConnectorAckFrame) {
 		r.mu.Unlock()
 		if err := r.index.QuarantineOutbox(batchID); err != nil {
 			r.logger.Warn("quarantine permanently rejected v2 outbox record", "batchId", batchID, "error", err)
+		}
+		for _, id := range resyncRowDeletes {
+			if err := r.index.DeleteOutbox(id); err != nil && r.logger != nil {
+				r.logger.Warn("discard aborted resync outbox row", "batchId", id, "error", err)
+			}
 		}
 		if infoErr == nil && exists && (kind == "event_batch" || kind == "timeline") && sessionID != "" {
 			if err := r.index.MarkOutboxResync(sessionID); err != nil {
@@ -1587,7 +1623,8 @@ func (r *Runtime) pruneOutboxResyncState() {
 		return
 	}
 	r.mu.Lock()
-	if len(r.outboxResyncPending) == 0 && len(r.outboxResyncReplayed) == 0 && len(r.outboxResyncBatches) == 0 {
+	if len(r.outboxResyncPending) == 0 && len(r.outboxResyncReplayed) == 0 &&
+		len(r.outboxResyncBatches) == 0 && len(r.outboxResyncPublishing) == 0 && len(r.outboxResyncAborted) == 0 {
 		r.mu.Unlock()
 		return
 	}
@@ -1635,6 +1672,9 @@ func (r *Runtime) pruneOutboxResyncState() {
 				// complete snapshot; durable marker must exist.
 				r.outboxResyncPending[sessionID] = true
 				delete(r.outboxResyncReplayed, sessionID)
+				if r.outboxResyncPublishing[sessionID] {
+					r.outboxResyncAborted[sessionID] = true
+				}
 				resetSessions[sessionID] = true
 				changed = true
 			}
@@ -1691,15 +1731,22 @@ func (r *Runtime) pruneOutboxResyncState() {
 			continue
 		}
 		if markerSet[sessionID] {
+			if r.outboxResyncPublishing[sessionID] {
+				// A replay is currently enqueueing chunks; absence of tracked
+				// batches now is not proof of acceptance.
+				continue
+			}
 			if !r.outboxResyncPending[sessionID] || r.outboxResyncReplayed[sessionID] {
 				r.outboxResyncPending[sessionID] = true
 				delete(r.outboxResyncReplayed, sessionID)
 				changed = true
 			}
 		} else if r.outboxResyncPending[sessionID] || r.outboxResyncReplayed[sessionID] {
-			delete(r.outboxResyncPending, sessionID)
-			delete(r.outboxResyncReplayed, sessionID)
-			changed = true
+			if !r.outboxResyncPublishing[sessionID] && !r.outboxResyncAborted[sessionID] {
+				delete(r.outboxResyncPending, sessionID)
+				delete(r.outboxResyncReplayed, sessionID)
+				changed = true
+			}
 		}
 	}
 	r.mu.Unlock()
@@ -1754,6 +1801,8 @@ func (r *Runtime) rebuildOutboxResyncState() {
 	r.outboxResyncPending = pending
 	r.outboxResyncReplayed = replayed
 	r.outboxResyncBatches = batches
+	r.outboxResyncPublishing = map[string]bool{}
+	r.outboxResyncAborted = map[string]bool{}
 	r.mu.Unlock()
 }
 
@@ -1775,17 +1824,25 @@ func (r *Runtime) replayResyncSessions(ctx context.Context, peer *wsPeer) {
 		return
 	}
 	var clearMarkers []string
+	var ensureMarkers []string
 	replayedAny := false
 	for _, sessionID := range ids {
 		r.mu.Lock()
 		_, known := r.scan.ByID[sessionID]
-		alreadyReplayed := r.outboxResyncPending[sessionID] && r.outboxResyncReplayed[sessionID]
+		publishing := r.outboxResyncPublishing[sessionID]
+		aborted := r.outboxResyncAborted[sessionID]
+		alreadyReplayed := r.outboxResyncPending[sessionID] && r.outboxResyncReplayed[sessionID] && !publishing && !aborted
 		if known && !alreadyReplayed {
 			if r.outboxResyncPending == nil {
 				r.outboxResyncPending = map[string]bool{}
 			}
 			r.outboxResyncPending[sessionID] = true
-			delete(r.outboxResyncReplayed, sessionID)
+			// Mark replay complete before handoff; the post-publish check below
+			// requires the pass to finish without a rejection/trim abort, and only
+			// accepted acks for all tracked batches may clear the durable marker.
+			r.outboxResyncReplayed[sessionID] = true
+			r.outboxResyncPublishing[sessionID] = true
+			delete(r.outboxResyncAborted, sessionID)
 		}
 		r.mu.Unlock()
 		if !known || alreadyReplayed {
@@ -1794,33 +1851,85 @@ func (r *Runtime) replayResyncSessions(ctx context.Context, peer *wsPeer) {
 		published, batches := r.publishSessionEventsResult(ctx, peer, sessionID, publishOptions{
 			Backfill: true, ClaimNativeStart: true, Materialization: true, Final: true, Source: "resync",
 		})
-		replayed := false
+		replayComplete := false
 		if batches > 0 {
-			replayed = published
+			replayComplete = published
 		} else if !published {
 			if markerErr := r.emitMaterializationMarker(peer, sessionID); markerErr == nil {
-				replayed = true
+				replayComplete = true
 			}
 		}
-		if !replayed {
-			// Leave the durable marker (and pending hold) in place so the next
-			// outbox pass retries instead of silently dropping events.
-			continue
-		}
+		var rowDeletes []string
+		abortedPass := false
 		r.mu.Lock()
-		if r.outboxResyncPending[sessionID] {
-			if r.outboxHasResyncBatchLocked(sessionID) {
-				r.outboxResyncReplayed[sessionID] = true
-				replayedAny = true
-			} else {
-				// The single materialization frame may already have been accepted
-				// before we marked the replay complete; clear its marker now.
-				delete(r.outboxResyncPending, sessionID)
-				delete(r.outboxResyncReplayed, sessionID)
-				clearMarkers = append(clearMarkers, sessionID)
+		if r.outboxResyncPublishing[sessionID] {
+			delete(r.outboxResyncPublishing, sessionID)
+		}
+		if r.outboxResyncAborted[sessionID] {
+			// A fast permanent rejection or trim invalidated this replay epoch.
+			// Do not infer acceptance from the vanished tracking entry: discard
+			// stale chunks and keep the durable marker for a fresh replay.
+			abortedPass = true
+			delete(r.outboxResyncAborted, sessionID)
+			delete(r.outboxResyncReplayed, sessionID)
+			r.outboxResyncPending[sessionID] = true
+			for id, trackedSession := range r.outboxResyncBatches {
+				if trackedSession != sessionID {
+					continue
+				}
+				delete(r.outboxResyncBatches, id)
+				delete(r.outboxPending, id)
+				r.clearOutboxInflightLocked(id)
+				rowDeletes = append(rowDeletes, id)
 			}
+			ensureMarkers = append(ensureMarkers, sessionID)
+		} else if replayComplete {
+			if r.outboxResyncReplayed[sessionID] {
+				if !r.outboxHasResyncBatchLocked(sessionID) {
+					// The pass completed with no rejection/trim abort and every
+					// tracked replay batch was accepted (possibly via fast acks).
+					delete(r.outboxResyncPending, sessionID)
+					delete(r.outboxResyncReplayed, sessionID)
+					clearMarkers = append(clearMarkers, sessionID)
+				} else {
+					replayedAny = true
+				}
+			} else {
+				r.outboxResyncPending[sessionID] = true
+				delete(r.outboxResyncReplayed, sessionID)
+				ensureMarkers = append(ensureMarkers, sessionID)
+			}
+		} else {
+			// Publish failed or was partial; invalidate its partial tracking
+			// rows and retain the durable marker for a fresh replay.
+			delete(r.outboxResyncReplayed, sessionID)
+			r.outboxResyncPending[sessionID] = true
+			for id, trackedSession := range r.outboxResyncBatches {
+				if trackedSession != sessionID {
+					continue
+				}
+				delete(r.outboxResyncBatches, id)
+				delete(r.outboxPending, id)
+				r.clearOutboxInflightLocked(id)
+				rowDeletes = append(rowDeletes, id)
+			}
+			ensureMarkers = append(ensureMarkers, sessionID)
+			abortedPass = true
 		}
 		r.mu.Unlock()
+		for _, id := range rowDeletes {
+			if err := r.index.DeleteOutbox(id); err != nil && r.logger != nil {
+				r.logger.Warn("discard aborted resync outbox row", "batchId", id, "error", err)
+			}
+		}
+		if abortedPass {
+			replayedAny = true
+		}
+	}
+	for _, sessionID := range ensureMarkers {
+		if err := r.index.MarkOutboxResync(sessionID); err != nil && r.logger != nil {
+			r.logger.Warn("ensure resync marker after aborted replay", "session", sessionID, "error", err)
+		}
 	}
 	if len(clearMarkers) > 0 {
 		if err := r.index.ClearResyncSessions(clearMarkers); err != nil {
