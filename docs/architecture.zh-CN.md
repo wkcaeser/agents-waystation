@@ -156,12 +156,14 @@ Android 应用仅用于查看和控制。
 - `src/apps/shell-desktop` 是供 Windows/macOS 桌面应用使用的 Tauri 2 项目。安装包将 Go Connector 声明为 `externalBin` 伴随进程，
   由 Rust 宿主启动并监控（见 `src-tauri/src/lib.rs` 的 `start_connector`）。内容 WebView 的顶层导航被限制在已配置的服务器源站、
   连接页明确授权的源站或本地应用页面；外部 HTTP(S) 链接不会在 WebView 内导航。监控线程仅在内容 WebView 位于已配置服务器的
-  已登录工作区时启动 Connector。只有外壳自有的配对记录（`connector-pairing.json`，权限 0600）指明该服务器时才复用已存令牌；
+  已登录工作区时启动 Connector。只有外壳自有的配对记录（`connector-pairing.json`）指明该服务器、
+  且 Connector 状态记录中的令牌属于该源站时才复用已存令牌；
   全新机器可在该源站上自动配对，而缺少匹配记录的令牌或属于另一服务器的记录会阻止自动启动，直到显式重连或重新配对。
   监控线程在退出登录时停止 Connector；更改服务器会停止 Connector，并要求显式重连或重新配对。本地设置页的 **本机 Connector** 面板可查看状态和重新连接；
-  设置和配对文件以 0600 写入。
+  Unix 风格主机上设置和配对文件以 0600 写入，Windows 依赖按用户隔离的应用配置目录 ACL。
 - Android 构建使用同一个 Tauri 项目，但将 `externalBin` 设为空列表，不带 Connector 伴随进程，仅用于查看和控制。
   应用从本地连接页面启动，再加载所配置 Server 的 Web 客户端。Android 生成的清单和网络安全配置默认禁用明文传输，
+  Tauri 导航插件钩子在 Android 上执行与桌面相同的顶层导航允许列表（仅已配置/授权的服务器源站和内置本地页面）。
   仅允许环回服务器主机和应用内置页面的本地资源源站 `tauri.localhost` 使用 `http://`；
   连接页拒绝非环回 `http://`，局域网服务器必须使用 HTTPS，未写协议的局域网主机默认补全为 https。
 - 两种外壳都是可选的。浏览器本身就是一个完整的客户端。
@@ -348,7 +350,7 @@ Connector 在 `hello` 中公布自己的能力：`steer`、`conversation.v2`、`
 | 用途 | 表 |
 | --- | --- |
 | 账号与认证 | `users`、`devices`、`auth_refresh_tokens`、`email_verifications`、`oauth_identities`、`oauth_link_challenges`、`registration_codes` |
-| 审计 | `audit_events`（只追加，按用户限定读取；尚无保留清理任务） |
+| 审计 | `audit_events`（只追加，按用户限定读取；默认保留 30 天后清理） |
 | 主机与配对 | `connectors`、`pairing_codes`、`harnesses` |
 | 会话与事件 | `agent_sessions`、`session_events`、`session_turn_index`、`session_event_coverage`、`session_runtime`、`session_view_sync`、`session_files`、`session_aliases` |
 | 队列 | `session_queue`、`session_queue_assets` |
@@ -375,7 +377,8 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - Redis 不会让实时层变成分布式系统。
 
 请一同备份 PostgreSQL 和资源目录。备份、升级和反向代理指引见[运维](operations.md)。
-审计日志存储在 PostgreSQL 中，因此数据库备份会包含它；目前没有单独的审计保留或导出任务。
+审计日志存储在 PostgreSQL 中，因此数据库备份会包含它；按 `WAYSTATION_AUDIT_RETENTION`（默认 `720h`，`0` 禁用）定期清理，
+目前没有单独的审计导出任务。
 
 <a name="security-boundaries"></a>
 
@@ -387,19 +390,21 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - 浏览器会话使用 HttpOnly Cookie；访问令牌是签名 JWT，刷新令牌和 Connector 令牌以哈希形式存储。
 - 访问令牌在对应设备被撤销后会被拒绝。
 - 门户登录/注册与 API 共用限流；限流不会让缓慢或不可用的 Redis 阻塞请求：调用最长 200 ms，失败后回退到内存。
-- Connector WebSocket 只通过 `Authorization: Bearer` 认证；推送订阅端点必须是白名单推送服务主机上的 https 地址；
+- Connector WebSocket 只通过 `Authorization: Bearer` 认证；推送订阅端点必须是白名单推送服务主机上的 https 地址，且发送前会再次校验并清理无效旧行；
   静态响应带有 `nosniff`、引用策略和不限制脚本的 CSP。
 - 桌面内容 WebView 只在已配置（或连接页授权）的服务器源站和本地页面之间导航，其远程 Tauri 能力只授予限定范围的
   `opener:allow-open-url` 以及 Tauri 通知插件注入的 Notification 权限检查/请求/通知命令；
-  外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器时复用。
-  设置和配对文件权限为 0600。
+  外壳仅在内容源站与已配置服务器一致时才启动 Connector；已存令牌只在外壳自有的配对记录指明同一服务器、
+  且 Connector 状态记录中的令牌属于该源站时才复用。Unix 风格主机上设置和配对文件权限为 0600；
+  Windows 依赖按用户隔离的应用配置目录 ACL。
 - Android 构建禁用除环回服务器主机和应用本地 `tauri.localhost` 资源源站外的明文传输，连接页要求非环回服务器使用 HTTPS。
 - 子智能体和 ACP 进程获得过滤后的环境，不含 `WAYSTATION_*` 变量，避免控制面凭据暴露给提示词或工具。
-- Connector 的状态目录含有它的持有者令牌（`state.json`，权限 `0600`）、运行时状态（`status.json`，权限 `0600`）
-  和本地索引；必须像保护其他凭据一样加以保护。
+- Connector 的状态目录含有它的持有者令牌（`state.json`，Unix 风格主机上权限 `0600`）、运行时状态（`status.json`，同样权限）
+  和本地索引；Windows 依赖按用户隔离的状态目录 ACL；必须像保护其他凭据一样加以保护。
 - 登录门户与客户端同源。单独托管的客户端必须加入 `WAYSTATION_ALLOWED_ORIGINS`。
-- 尽力维护的审计日志记录认证、配对、主机、队列、资源、文件下载、推送、会话归档和 WebSocket 命令操作，并按用户限定读取。
-  它不是完整的安全遥测，尚无保留清理或管理员全局 API，登录失败行（用户为空）不可列出。
+- 尽力维护的审计日志记录认证、配对、主机、队列、资源、文件下载、推送、会话归档和 WebSocket 命令操作，并按用户限定读取；
+  匿名 logout 按 IP 限流且不写审计；超过 `WAYSTATION_AUDIT_RETENTION`（默认 `720h`）的行会被清理。
+  它不是完整的安全遥测，没有管理员全局 API，登录失败行（用户为空）不可列出。
 - 生产 Docker 部署将 Docker 套接字以**可写**方式挂载到栈内 Connector，使它能在移除主机时删除自身容器。
   这相当于拥有该主机的 root 权限。启用前请阅读[主机监控](monitoring.md)和[安全](security.md)。
   `WAYSTATION_CONNECTOR_SELF_UNINSTALL=0` 会禁止远程卸载。
@@ -413,7 +418,7 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 - 附件的对象存储（仅使用本地磁盘）。
 - Server 多副本部署。
 - 对话记录全文搜索：会话搜索只覆盖标题、工作目录、原生会话 ID 和 Harness/主机元数据。
-- 审计日志的保留、导出或管理员全局审计视图；目前没有审计清理任务。
+- 审计日志的导出或管理员全局审计视图；审计保留清理已由 `WAYSTATION_AUDIT_RETENTION` 控制。
 - DSH Desktop Bridge 的完成/状态订阅 RPC；Stop 调用 `interruptSession`，而回合完成仍依赖原生会话扫描或 30 分钟挂起超时。
 - 省略消息 ID 的 ACP 会话更新的原生消息身份；这些条目保留会话范围内的位置 ID。
 - 主机文件批量 stat 请求上的会话工作目录；该请求不带会话 ID，范围仅限工作区根目录（下载仍允许所选会话的工作目录）。

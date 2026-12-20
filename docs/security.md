@@ -148,7 +148,9 @@ counter. Otherwise the counters live in memory per process.
   `WAYSTATION_ENV=development`.
 - `WAYSTATION_TRUST_PROXY` is `false` by default: `X-Forwarded-For` is ignored
   and rate limits key off the TCP peer. Enable it only behind a proxy you control
-  that overwrites the header, otherwise clients could spoof their address.
+  that overwrites the header with the peer address; when enabled, the Server
+  uses only the rightmost validated `X-Forwarded-For` hop, so a client-supplied
+  prefix cannot spoof the rate-limit or audit address.
 - The `Host` header must be preserved by the proxy; login and origin checks
   compare it.
 - Static client responses carry `X-Content-Type-Options: nosniff`,
@@ -170,9 +172,11 @@ counter. Otherwise the counters live in memory per process.
   check, permission request and notify commands required by the Notification
   shim Tauri's notification plugin injects into every webview; `core:default`
   and the rest of `notification:default` are not granted to remote pages.
-  Before boot, the client hides the Tauri IPC globals after retaining a private
-  invoke reference. The installed shell package must include that remote
-  capability and the opener plugin.
+  Tauri still injects `window.__TAURI_INTERNALS__` into the remote page and its
+  binding is not configurable by page scripts, so the security boundary is the
+  remote capability and Tauri's ACL, which reject custom app commands and core
+  IPC from non-local origins. The installed shell package must include that
+  remote capability and the opener plugin.
 - The remote client opens external links with the opener plugin's `open_url`
   command; `open_url` is the only external-link command the remote ACL permits,
   and the remote page does not use the `open_external` app command. Neither path
@@ -181,19 +185,22 @@ counter. Otherwise the counters live in memory per process.
   screen still use `open_external` for browser hand-offs such as Google sign-in,
   and that command validates the http(s) scheme. In a plain browser, external
   `http(s)` links open in a new tab or window.
-- The desktop shell also guards the content WebView's top-level navigation:
+- Both the desktop and Android shells guard the content WebView's top-level
+  navigation:
   http(s) targets must match the configured server origin or an origin the
   local Connect screen explicitly authorized for the current hand-off. Bundled
   local pages and `about:blank` stay reachable; other schemes are refused as
   top-level navigations.
 - The desktop shell starts the Connector only while the content WebView sits on
   the configured server origin. A stored token is reused only when the
-  shell-owned `connector-pairing.json` record (mode 0600) names that same
-  server; a fresh machine with no token or record may pair automatically on
-  that origin. A token without a matching record, or a record for another
-  server, blocks auto-start and requires an explicit reconnect/re-pair.
-  Changing the server stops the Connector; the settings and pairing files are
-  written mode 0600.
+  shell-owned `connector-pairing.json` record names the same server and the
+  Connector state records a token for that origin; a fresh machine with no
+  token or record may pair automatically on that origin. A token without a
+  matching record/server, or a record for another server, blocks auto-start
+  and requires an explicit reconnect/re-pair. Changing the server stops the
+  Connector. On Unix-like hosts settings and the pairing file are written mode
+  0600; on Windows they live under the per-user app config directory ACL. The
+  Connector state/status files are mode 0600 on Unix-like hosts as well.
 - The Android build disables cleartext traffic by default
   (`android:usesCleartextTraffic="false"` plus a generated
   `network_security_config` whose cleartext allowance is limited to `localhost`,
@@ -233,8 +240,9 @@ counter. Otherwise the counters live in memory per process.
 - The state directory (default `~/.waystation/connector`, or
   `/var/lib/waystation-connector` for a Linux system unit) contains
   `state.json` with the bearer token and `status.json` with runtime health. Both
-  are atomic `0600` files inside a `0700` directory; protect them like
-  credentials and run the Connector as a dedicated, least-privileged user.
+  are atomic `0600` files inside a `0700` directory on Unix-like hosts; Windows
+  relies on the per-user state directory ACL. Protect them like credentials and
+  run the Connector as a dedicated, least-privileged user.
 - The Connector executes agent commands as **argv arrays**, never through a
   shell. Working directories and file access are constrained to
   `--workspace-root` values; ACP agent configs are also rejected if their `cwd`
@@ -277,6 +285,9 @@ counter. Otherwise the counters live in memory per process.
   `*.suffix` patterns. URLs with credentials, IP literals, `localhost`/`.local`/
   `.internal` names and unknown hosts are rejected with `400 invalid_request`,
   which prevents using a subscription as an SSRF probe.
+- Delivery revalidates every stored endpoint before sending and drops invalid
+  rows, so subscriptions created before this server's allowlist existed cannot
+  become an SSRF primitive after an upgrade.
 - The browser UI can enable and disable push from the account settings dialog
   and reports unsupported, permission-denied, server-disabled, enabled,
   disabled and error states.
@@ -304,6 +315,9 @@ counter. Otherwise the counters live in memory per process.
   upload/delete, Host file downloads, push subscribe/unsubscribe, session
   archive/unarchive and newly accepted realtime commands. A failed audit write is
   logged and does not change the business response.
+- Anonymous logout calls are rate-limited per IP and do not write audit rows.
+  Rows older than `WAYSTATION_AUDIT_RETENTION` (default `720h`/30 days; `0`
+  disables) are pruned by the periodic cleanup.
 - Rows store the action, a small resource reference, a sanitized metadata object
   (identifiers, counts and safe names), the client IP and user agent, and the
   timestamp. Prompt text, message content, passwords, tokens, pairing codes,
@@ -311,12 +325,12 @@ counter. Otherwise the counters live in memory per process.
 - `GET /api/v1/audit` returns only the signed-in user's rows, newest first,
   optionally filtered by exact action, with cursor pagination. Rows without a
   user id (for example failed password logins) are stored but are not returned
-  by this API. There is no administrator-wide view, export or retention job yet.
+  by this API. There is no administrator-wide view or export.
 
 ## Known limitations
 
 - No admin role, no per-user permissions, no sharing and no MFA. The audit log
-  is best-effort and user-scoped: it has no retention job, no export, no
+  is best-effort and user-scoped: it has no export, no
   administrator-wide view, and failed-login rows are not listable through the
   API. Server logs remain operational, not a complete security audit trail.
 - Single server instance only; no HA or multi-replica support.
@@ -353,8 +367,9 @@ counter. Otherwise the counters live in memory per process.
 7. Expose only the reverse proxy; keep PostgreSQL and Redis on a private
    network. Bind the server to loopback (the production Compose default).
 8. Run the server non-root with `no-new-privileges`; keep the image current.
-9. Enable `WAYSTATION_TRUST_PROXY` only behind a proxy that overwrites
-   `X-Forwarded-For`.
+9. Enable `WAYSTATION_TRUST_PROXY` only behind a proxy you control; overwrite
+   `X-Forwarded-For` with `$remote_addr` (the Server reads only the rightmost
+   validated hop if a proxy appends instead).
 10. Back up the database, assets and secret; test a restore.
 11. Run the Connector as a dedicated user with minimal `--workspace-root`s;
     protect its state directory and review approvals.

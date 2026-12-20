@@ -225,7 +225,9 @@ FCM, Mozilla, Apple and Windows notification services, and
 `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` appends comma-separated host or
 `*.suffix` patterns. A rejected endpoint returns `400 invalid_request` with the
 reason (for example `push endpoint must use https` or `push endpoint host is not
-an allowed push service`).
+an allowed push service`). Every stored subscription is revalidated immediately
+before a notification is sent; rows that no longer pass the allowlist (for
+example from an older server) are skipped and deleted.
 
 Push requires VAPID keys to survive a Server restart; without configured keys
 the Server uses ephemeral keys and warns. Notifications are sent only when the
@@ -245,8 +247,10 @@ clamps to 200; `cursor` is the opaque value from the previous page, omitted
 Each event has `{id, action, resourceType, resourceId, metadata, createdAt}`;
 client IP and user agent are stored server-side but not returned. The list is
 always scoped to the authenticated account, and rows without a user id (such as
-failed password logins) are not returned. There is no retention job, export,
-or administrator-wide view yet. Audit writes are best-effort and never change
+failed password logins) are not returned. There is no export or
+administrator-wide view yet. Rows older than `WAYSTATION_AUDIT_RETENTION`
+(default `720h`) are pruned periodically; anonymous logout calls are IP-rate-
+limited and do not write audit rows. Audit writes are best-effort and never change
 the response of the action they record. Stable action names include
 `auth.login`, `auth.login_failed`, `auth.register`, `auth.logout`,
 `auth.email_verified`, `auth.google_link`, `device.pairing_code.create`,

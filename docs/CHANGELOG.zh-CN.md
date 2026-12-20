@@ -8,6 +8,45 @@
 
 ## 未发布
 
+### 2026-12-20 — 复核后续加固
+
+对控制面重构的对抗式复核发现了一些边界问题，以下后续修复在不改变 WTP v2 线协议格式的前提下关闭这些问题：
+
+- **Server 信任、认证与资源限制。** 启用 `WAYSTATION_TRUST_PROXY=true` 时，Server 只使用最右侧通过校验的
+  `X-Forwarded-For` 跳（单层可信代理看到的对端地址），客户端伪造的前缀不能污染限流或审计 IP；部署示例改为用
+  `$remote_addr` 覆盖 `X-Forwarded-For`。API 与门户 logout 路由增加按 IP 限流（30 次/分钟），匿名 logout
+  不写审计行；`WAYSTATION_AUDIT_RETENTION`（默认 `720h`）由定期 GC 清理旧审计行。推送端点在每次投递前重新校验，
+  旧数据中不合规的行会被跳过并删除。已打开的 WebSocket v2 连接通过 30 秒心跳定期校验、非命令帧节流校验以及每条命令前的
+  强制校验来检查访问令牌过期与设备撤销。阻塞的 `ws.Close` 握手改为在 hub/会话锁之外异步执行；runtime 帧广播与窗口写入
+  串行化；缺失的 `/assets`、`/plugins`、`/shell` 文件返回 404 而不是 SPA HTML；`isTauriOrigin` 与门户使用同样严格的
+  Tauri 源站判断。
+- **Connector 来源校验与投递正确性。** `Pair()` 会持久化显式 `serverUrl`；已存令牌的解析服务器与来源不一致时拒绝使用，
+  `doctor` 报告同样的不匹配。Stop 请求按命令序号限定作用范围，不再预取消后续 `session.send`。Outbox 中处于重试或重发排队的
+  队头会阻塞同一会话的所有后续批次（包括刚刚重新入队的重试批次），退避期间的新实时帧持久化为会话积压，过期重试项会被清理。
+  DSH Bridge 挂起回合会把平台/原生 ID 持久化到本地索引，Connector 重启后 Stop 仍会调用 `interruptSession`；完成/超时会清理
+  `pendingReply`，仅文件元数据变化不再错误结算回合。物化分块只在最后一块标记 `Final=true`。ACP 流式输出只以瞬时 delta 发布增长中的
+  助手文本，最终稳定输出一次性的 `:part0`/`:part1` 拆分结算；ACP 实时与重放的 user 回合共用 `messageId`，中途出现的 ID 会重键当前条目，
+  step ID 带回合作用域。扫描器的缺失检测按失败路径/目录局部化，不再全局冻结；子进程环境过滤对 `WAYSTATION_*` 大小写不敏感；
+  修正过时的 DSH Bridge `doctor` 文案。
+- **Server 入库与窗口修复。** 拆分消息族的身份冲突不再“丢弃 `part0` 却接收尾部”；冲突的拆分部分会一起被拒绝，并通过
+  `session_event_coverage.needs_repair`（迁移 `026_session_window_repair.sql`）走既有重置/重新物化修复路径。稳定身份随 ordinal
+  整体偏移的重放会通过 `turn_id`/`step_id`/`message_id`/`call_id` 检测并请求修复，而不是追加重复的 newest turn；修复检测也会发现
+  早于更新完整回合的开放回合。tail 物化发送失败会补发非 pending 快照；多分块物化只在 `Final` 批次结束 priming。
+- **Web 客户端可靠性与深链。** 认证恢复区分真实 401/认证失败与网络错误、5xx：暂时性失败保留会话并进入正常重连退避，不再跳转登录页。
+  旧式 `turnId:""` 孤立结束事件不再覆盖前一回合；失败的命令乐观回显会使视图缓存失效；空快照应用会增加事件日志 revision 并清理
+  prepend 上限状态；重连 socket 会关闭/摘除旧连接并忽略旧帧；slot 看门狗只报告一次慢声明，不再永久关闭规范的 `slots.inject` 订阅；
+  用户选择优先于进行中的深链规范化；推送通知点击会校验同源目标并把旧的 `/?session=<id>` 转换为 `/s/<id>`；连接页忽略 `?server=`，
+  注册时保存 `SERVER_KEY`，调用仅限本地页面的 `remember_resume_server`，shell 授权被拒绝时不导航。`index.html` 不再声称能隐藏
+  Tauri 不可配置的 `__TAURI_INTERNALS__`，文档明确以受限远程 ACL 为安全边界。
+- **桌面与 Android 外壳信任。** Connector 令牌复用同时要求外壳配对记录与 `state.json` 中令牌的 `serverUrl` 匹配已配置源站；
+  配对记录只在来源确认之后同步，失败的重配对不会把旧服务器的令牌发给新服务器。导航守卫改为所有 webview 生效的 Tauri 插件
+  （覆盖 Android 由配置创建的主 WebView）；`authorize_navigation`/`remember_server`/`remember_resume_server` 只允许本地连接页调用，
+  且目标必须是外壳已知源站。退出登录会在内容 WebView 实际所在的已配置/已授权源站撤销会话。外壳拒绝非环回明文 HTTP（仅
+  `localhost`/`127.0.0.1` 可用 `http://`，与 Android 和连接页一致），清理遗留的局域网 HTTP 设置，macOS/iOS 本地页面改用 WebKit 源站。
+- **文档一致性。** 架构、安全、配置、运维、桌面、Android、API、README 与变更日志已统一共享的 HTTPS/环回策略、深链
+  `base-uri 'self'`、基于 ACL 的远程沙箱说明、Unix 0600 与 Windows ACL 文件保护、最右侧可信代理 IP、推送发送前校验、审计保留
+  和 Android 导航守卫。
+
 ### 2026-12-20
 
 一次控制面加固重构收紧了投递真实性、并发、认证和客户端可靠性，未改变 WTP v2 线协议格式。
@@ -29,7 +68,7 @@
   `X-Content-Type-Options: nosniff`、`Referrer-Policy`，以及不限制脚本的非脚本 CSP（`frame-ancestors 'none'`、
   `object-src 'none'`；`base-uri 'self'` 让客户端的 `<base href="/">` 在 `/s/<id>` 深链刷新时仍从源站根路径解析
   `plugins/` 和 `shell/`，门户和 Google 页面继续使用 `base-uri 'none'`）。推送订阅校验端点为白名单推送服务主机上的 https 地址（可用
-  `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` 追加）。队列深度指标改为一个无标签 gauge，不再按会话产生序列。
+  `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` 追加）；后续修复在每次投递前重新校验已存端点。队列深度指标改为一个无标签 gauge，不再按会话产生序列。
 - **迁移。** `Migrate` 现在持有 PostgreSQL advisory lock，在 `schema_migrations` 中为每个已应用迁移记录 SHA-256 校验和，
   为旧记录回填校验和，并在已应用迁移的校验和与内嵌文件不一致时拒绝启动。迁移脚本由能识别 PostgreSQL 引号字符串/标识符、
   注释和美元引用体的拆分器拆分。
@@ -38,7 +77,7 @@
   归档会话和禁用的 Harness 仍被排除；不搜索对话记录正文。
 - **审计日志。** 迁移 `025_audit_events.sql` 新增 `audit_events` 表，Server 为认证、配对、主机、队列、资源、文件下载、
   推送、会话归档和 WebSocket 命令等操作尽力写入审计行。`GET /api/v1/audit` 仅列出当前用户的事件，可按精确 action 过滤，
-  按时间倒序并用游标分页。尚无保留清理任务；登录失败行没有用户 ID，不会通过按用户限定的 API 暴露。
+  按时间倒序并用游标分页。本变更当时尚无保留清理任务（后续由 `WAYSTATION_AUDIT_RETENTION` 配置）；登录失败行没有用户 ID，不会通过按用户限定的 API 暴露。
 - **Connector 的 DSH 与投递正确性。** 通过 DSH Web 发送提示词前会持久化其所有权；当 DSH Web 暂时不可用时，
   已归 Web 所有的会话会失败关闭，不再回退到无界面 CLI 或 Desktop Bridge。Desktop Bridge 2.x 的 `interruptSession` RPC
   携带平台会话 ID 和原生会话 ID，为桥接拥有的回合提供 Stop：成功会释放挂起的回合，失败则保留挂起回合和计时器并返回映射后的错误。

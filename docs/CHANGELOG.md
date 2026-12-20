@@ -11,6 +11,90 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-20 — Review follow-up hardening
+
+An adversarial review of the control-plane refactor found edge cases left by
+the changes above. These follow-ups close them without changing the WTP v2
+wire shape:
+
+- **Server trust, authentication and resource limits.** With
+  `WAYSTATION_TRUST_PROXY=true`, the Server now uses only the rightmost
+  validated `X-Forwarded-For` hop (the single trusted proxy's peer address), so
+  a client-supplied prefix cannot spoof rate-limit or audit IPs; the deployment
+  example overwrites `X-Forwarded-For` with `$remote_addr`. API and portal
+  logout routes are per-IP rate-limited (30/min), anonymous logout writes no
+  audit row, and `WAYSTATION_AUDIT_RETENTION` (default `720h`) prunes old audit
+  rows on the periodic GC. Push endpoint validation is repeated before every
+  delivery and invalid stored rows are dropped. Open WebSocket v2 connections
+  revalidate token expiry and device revocation on a 30-second ticker, on
+  non-command frames (throttled) and on every command. Blocking `ws.Close`
+  handshakes run asynchronously outside hub/session locks; runtime-frame
+  broadcasts serialize with window writes; missing `/assets`, `/plugins` and
+  `/shell` files return 404 instead of SPA HTML; `isTauriOrigin` matches the
+  portal's strict Tauri origins.
+- **Connector provenance and delivery correctness.** `Pair()` persists the
+  explicit `serverUrl`; a stored token is refused when the resolved server does
+  not match its provenance, and `doctor` reports the same mismatch. Stop
+  requests are command-sequence scoped so a Stop no longer pre-cancels a later
+  `session.send`. Outbox retry/queued heads block all later batches for the
+  same session (including already-queued retried heads), live frames persist as
+  a session backlog during retry backoff, and stale retry entries are pruned.
+  DSH Bridge pending runs persist their platform/native IDs in the local index
+  so Stop still calls `interruptSession` after a Connector restart; bridge
+  settlement/timeout clear `pendingReply` and metadata-only file updates no
+  longer settle a turn. Materialization chunks carry `Final=true` only on the
+  last chunk. ACP streaming publishes growing assistant text only as transient
+  deltas and emits one final stable split-part settlement; live/replay ACP user
+  turns adopt the same `messageId`, mid-stream IDs rekey the active item, and
+  step IDs are turn-scoped. Scanner missing detection is scoped to failed
+  paths/directories rather than freezing globally; child environment filtering
+  is case-insensitive for `WAYSTATION_*`; stale DSH Bridge doctor messages were
+  corrected.
+- **Server ingest/window repair.** Identity conflicts on split-message families
+  no longer accept a tail while dropping `part0`: conflicting parts are
+  rejected together and `session_event_coverage.needs_repair` (migration
+  `026_session_window_repair.sql`) drives the existing reset/re-materialization
+  repair path. Shifted stable-identity full replays are detected across
+  `turn_id`/`step_id`/`message_id`/`call_id` and request repair instead of
+  appending a duplicate newest turn. Repair detection also catches an open turn
+  older than newer complete turns. Tail materialization failures send a
+  refreshed non-pending snapshot; multi-chunk materialization only ends priming
+  on the `Final` batch.
+- **Web client reliability and deep links.** Auth recovery now distinguishes
+  real 401/auth failures from network errors and 5xx: transient failures keep
+  the session and schedule the normal reconnect backoff instead of redirecting
+  to login. Legacy `turnId:""` orphan ends no longer overwrite the previous
+  turn; failed optimistic commands invalidate the cached view; empty snapshot
+  application bumps the event-log revision and clears the prepend-limit flag;
+  reconnecting sockets close/detach old sockets and ignore stale frames; the
+  slot watchdog reports a slow declaration once without permanently closing
+  the canonical `slots.inject` subscription; user selection wins over an
+  in-flight deep-link canonicalization; push notification clicks validate
+  same-origin targets and translate legacy `/?session=<id>` URLs to `/s/<id>`;
+  the Connect page ignores `?server=`, stores `SERVER_KEY` on registration,
+  calls the local-only `remember_resume_server` resume grant, and refuses to
+  navigate if shell authorization is rejected. `index.html` no longer claims
+  to hide Tauri's non-configurable `__TAURI_INTERNALS__`; the scoped remote ACL
+  is documented as the security boundary.
+- **Desktop and Android shell trust.** Connector token reuse now requires both
+  the shell pairing record and `state.json`'s token `serverUrl` to match the
+  configured origin; a pairing record is synced only after that provenance
+  exists, so a failed re-pair cannot present the old server's token to a new
+  server. The navigation guard runs as a Tauri plugin for all webviews
+  (including Android's config-created main WebView), and
+  `authorize_navigation`/`remember_server`/`remember_resume_server` require the
+  local Connect page and a shell-known origin. Logout revokes the session on
+  whichever configured/authorized origin the content WebView is actually on.
+  The shell rejects non-loopback plain HTTP (loopback `localhost`/`127.0.0.1`
+  only, matching Android and the Connect page), clears legacy LAN HTTP
+  settings, and uses the WebKit origin for macOS/iOS local pages.
+- **Documentation consistency.** Architecture, security, configuration,
+  operations, desktop, Android, API, README and changelog now agree on shared
+  HTTPS/loopback policy, `base-uri 'self'` for deep links, ACL-based remote
+  sandboxing, Unix-0600 vs Windows ACL file protection, rightmost trusted proxy
+  IP handling, push send-time validation, audit retention and the Android
+  navigation guard.
+
 ### 2026-12-20
 
 A control-plane hardening refactor tightened delivery truthfulness, concurrency,
@@ -51,9 +135,10 @@ authentication and client reliability without changing the WTP v2 wire shape.
   `object-src` `'none'`; `base-uri 'self'` so the client's `<base href="/">`
   resolves `plugins/` and `shell/` from the origin root on `/s/<id>` deep
   links, while portal and Google pages keep `base-uri 'none'`). Push
-  subscriptions validate that the
-  endpoint is an https URL on an allowlisted push-service host (configurable
-  with `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS`). The queue-depth metric is one
+  subscriptions validate that the endpoint is an https URL on an allowlisted
+  push-service host (configurable with
+  `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS`); follow-up delivery revalidates
+  stored endpoints. The queue-depth metric is one
   unlabeled gauge instead of a per-session series.
 - **Migrations.** `Migrate` now holds a PostgreSQL advisory lock, records a
   SHA-256 checksum for every applied migration in `schema_migrations`, backfills
@@ -71,8 +156,9 @@ authentication and client reliability without changing the WTP v2 wire shape.
   asset, file download, push, session archive and WebSocket command actions.
   `GET /api/v1/audit` lists only the signed-in user's events, optionally
   filtered by exact action, newest first with a cursor. There is no retention
-  job yet; failed-login rows carry a null user id and are not exposed by the
-  user-scoped API.
+  job in this change (follow-up retention uses `WAYSTATION_AUDIT_RETENTION`);
+  failed-login rows carry a null user id and are not exposed by the user-scoped
+  API.
 - **Connector DSH and delivery correctness.** DSH Web ownership is persisted
   before a prompt and a Web-owned session now fails closed instead of falling
   back to the headless CLI or Desktop Bridge when Web is temporarily

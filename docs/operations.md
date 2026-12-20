@@ -335,7 +335,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -348,9 +348,11 @@ server {
 
 - Set `WAYSTATION_PUBLIC_URL=https://your-server.example` so cookies are `Secure`
   and email/asset links use the public origin.
-- Set `WAYSTATION_TRUST_PROXY=true` **only** if this proxy overwrites
-  `X-Forwarded-For`; otherwise leave it `false` and rate limits key off the proxy
-  address.
+- Set `WAYSTATION_TRUST_PROXY=true` **only** behind a reverse proxy you control.
+  Prefer overwriting `X-Forwarded-For` with `$remote_addr` as in the example
+  above; if the proxy appends instead, the Server reads the rightmost validated
+  hop so a client-supplied prefix cannot spoof its address. Leave the flag
+  `false` when no trusted proxy is in front.
 - `proxy_buffering off` and the long read timeout keep streaming replies and the
   realtime socket alive through idle periods.
 - Do not strip `Authorization` or the session cookies.
@@ -408,9 +410,10 @@ Server logs are structured text on stdout: startup, migration progress,
 Connector connect/disconnect, authentication failures, session window repair and
 queue/GC warnings, with a request id where a request triggered the message.
 There is no per-request access log. A best-effort audit log is stored in
-`audit_events` and exposed per user through `GET /api/v1/audit` (see
-[Security](security.md#audit-log)); it has no retention job, export or
-administrator-wide view, and failed-login rows are not listable through the API.
+`audit_events`, pruned by `WAYSTATION_AUDIT_RETENTION` and exposed per user
+through `GET /api/v1/audit` (see [Security](security.md#audit-log)); it has no
+export or administrator-wide view, and failed-login rows are not listable
+through the API.
 Prompt text and attachment contents are not logged.
 
 ## Troubleshooting

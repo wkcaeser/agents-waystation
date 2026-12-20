@@ -31,8 +31,9 @@ task you are trying to finish.
   revoked; the portal's login/registration forms share the API rate limits;
   Connector WebSockets accept only an Authorization bearer token; push
   endpoints must be https on an allowlisted push-service host. The Server
-  records best-effort, user-scoped audit events (no retention job or admin-wide
-  view yet, and failed-login rows are not listable). The desktop content WebView
+  records best-effort, user-scoped audit events (pruned by
+  `WAYSTATION_AUDIT_RETENTION`; no admin-wide view, and failed-login rows are
+  not listable). The desktop content WebView
   is navigation-guarded and its remote Tauri capability is the scoped
   `opener:allow-open-url` grant plus only the notification permission
   check/request/notify commands needed by Tauri's injected Notification shim;
@@ -153,7 +154,8 @@ is no cluster mode: see [Operations](operations.md#single-instance).
 - One server process per deployment; realtime state, hand-off codes and push
   delivery are in-process.
 - The audit log lives in PostgreSQL and is included in database backups; it has
-  no retention/export job, failed-login rows are not visible through the API,
+  no export job, rows older than `WAYSTATION_AUDIT_RETENTION` are pruned,
+  failed-login rows are not visible through the API,
   and session search covers metadata only, not transcript content.
 
 ## Project policies

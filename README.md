@@ -167,8 +167,8 @@ Android 构建默认禁用明文传输，平台策略只对 `localhost`/`127.0.0
 ![首次连接页面](docs/images/connect-desktop.png)
 
 *桌面壳与 Android 壳渲染的首次启动 Connect 页面。官方安装包已预填托管实例地址；
-也可填写其他 Server 地址；桌面端可使用局域网或 TLS 地址，Android 端局域网地址
-必须使用 HTTPS。*
+也可填写其他 Server 地址；桌面与 Android 共用同一个连接页，环回地址可使用
+`http://`，局域网和公网地址必须使用 HTTPS。*
 
 > **预览版打包说明。** 桌面安装包未签名，CI 产出的 Android APK 使用仓库共享的
 > 预览签名密钥（debug keystore）签名，仅用于预览/测试。

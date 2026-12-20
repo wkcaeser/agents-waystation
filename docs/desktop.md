@@ -45,11 +45,12 @@ route rather than a local "signed in" flag, so password, Google and one-time-cod
 sign-ins are treated the same way: a still-valid session opens the workspace
 directly, and an expired one sends the WebView back to the Connect screen
 (`?resume=failed`) instead of showing the server's login form inside the app.
-**应用 → 更改服务器…** returns to the Connect screen at any time and remembers
+  **应用 → 更改服务器…** returns to the Connect screen at any time and remembers
 the workspace you came from; the screen offers **返回工作台** to return with the
-existing session. Loopback and LAN URLs such as `http://127.0.0.1:8080` or
-`http://192.168.1.20:8080` are accepted; use HTTPS for anything reachable
-beyond your own network.
+existing session. The shared Connect screen accepts `http://` only for loopback
+hosts such as `http://127.0.0.1:8080`; LAN and public servers must use HTTPS
+(bare LAN hostnames default to `https://`). A legacy remembered plain-HTTP LAN
+server is rejected by the shell and returns to the Connect screen.
 
 ![Session view](images/web-session.png)
 
@@ -65,8 +66,9 @@ which is what the `externalBin` entry in `tauri.conf.json` expects.
   Connector then persists its token in `~/.waystation/connector`.
 - Automatic start requires the content WebView to sit on the configured
   server's origin. A stored token is reused only when the shell-owned pairing
-  record `connector-pairing.json` (mode `0600`, in the app config directory)
-  names the same server; a fresh machine with no token or record may pair
+  record `connector-pairing.json` (mode `0600` on Unix-like hosts, in the
+  per-user app config directory) names the same server and the token's recorded
+  state server matches that origin; a fresh machine with no token or record may pair
   automatically on that origin. A token with no record, or a record for a
   different server, blocks auto-start and shows the pairing as needing repair.
   Changing the server stops the Connector and requires an explicit
@@ -204,10 +206,14 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
   Tauri opener plugin's `open_url` command, and the WebView does not navigate to
   external sites. The local Connect screen still uses the `open_external` app
   command for browser hand-offs such as Google sign-in.
-- The remote page's Tauri IPC globals are hidden after a private invoke
-  reference is captured, so the server-served client cannot call the rest of
-  the shell API. The installed desktop package must contain this remote
-  capability and the opener plugin.
+- The security boundary for the remote page is the scoped Tauri remote
+  capability, not page-script global hiding: Tauri injects
+  `window.__TAURI_INTERNALS__` into remote webviews and its property cannot be
+  deleted by page scripts. Non-local origins are refused custom app commands
+  and core IPC by the ACL, and the remote capability grants only the scoped
+  opener command plus the notification shim commands. `index.html` retains a
+  private opener reference for external links. The installed desktop package
+  must contain this remote capability and the opener plugin.
 - The content WebView is navigation-guarded: top-level http(s) navigation is
   allowed only to the configured server origin, an origin the local Connect
   screen explicitly authorized for the current hand-off, or bundled local
@@ -216,9 +222,10 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
 - The Connector state directory contains its bearer token. Keep it readable only
   by the user who runs the app.
 - The local settings file holds the last server origin and launch preferences,
-  not the Connector token or the account session; settings and the pairing
-  record are written mode `0600`. The Connector token stays in its own
-  `state.json`.
+  not the Connector token or the account session. On Unix-like hosts settings
+  and the pairing record are written mode `0600`; on Windows they live in the
+  per-user app config directory and inherit that profile's ACL. The Connector
+  token stays in its own `state.json` (mode `0600` on Unix-like hosts).
 - The server URL is user-supplied. Prefer HTTPS outside loopback/LAN and verify
   the certificate normally.
 

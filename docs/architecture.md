@@ -223,16 +223,21 @@ viewer/controller only.
   navigated inside the WebView. A monitor thread starts the Connector only when
   the content WebView is on the configured server's signed-in workspace. A
   stored token is reused only when the shell-owned pairing record
-  (`connector-pairing.json`, mode 0600) names that server; a fresh machine may
+  (`connector-pairing.json`, written mode 0600 on Unix-like hosts) names that
+  server and the Connector state records the token for that origin; a fresh machine may
   pair automatically on that origin, while a token without a matching record
   or a record for another server blocks auto-start until an explicit
   reconnect/re-pair. The monitor stops the Connector on sign-out; changing the
   server stops the Connector and requires an explicit reconnect/re-pair. The local settings page
-  has a **本机 Connector** pane for status and reconnects; settings and pairing
-  files are written 0600.
+  has a **本机 Connector** pane for status and reconnects; on Unix-like hosts
+  settings and pairing files are written 0600, while Windows stores them under
+  the per-user app config directory ACL.
 - The Android build uses the same Tauri project but sets `externalBin` to an
   empty list: it has no Connector sidecar and is a viewer/controller. It starts
   on a local Connect screen and then loads the configured Server's web client.
+  The Tauri navigation plugin hook enforces the same top-level navigation
+  allowlist on Android as on desktop (configured/authorized server origins and
+  bundled local pages only).
   Android's generated manifest and network security config disable cleartext
   traffic by default, allowing `http://` only for loopback server hosts and the
   app-local `tauri.localhost` asset origin that serves the bundled pages; the
@@ -533,7 +538,7 @@ PostgreSQL tables created by the embedded migrations:
 | Area | Tables |
 | --- | --- |
 | Accounts and auth | `users`, `devices`, `auth_refresh_tokens`, `email_verifications`, `oauth_identities`, `oauth_link_challenges`, `registration_codes` |
-| Audit | `audit_events` (append-only, user-scoped reads; no retention job yet) |
+| Audit | `audit_events` (append-only, user-scoped reads; pruned by `WAYSTATION_AUDIT_RETENTION`) |
 | Hosts and pairing | `connectors`, `pairing_codes`, `harnesses` |
 | Sessions and events | `agent_sessions`, `session_events`, `session_turn_index`, `session_event_coverage`, `session_runtime`, `session_view_sync`, `session_files`, `session_aliases` |
 | Queue | `session_queue`, `session_queue_assets` |
@@ -586,7 +591,8 @@ is no separate audit retention or export job.
   lets a slow or down Redis stall requests: calls are bounded to 200 ms and fall
   back to memory after a failure.
 - Connector WebSockets authenticate only with `Authorization: Bearer`; push
-  subscription endpoints must be https on an allowlisted push-service host;
+  subscription endpoints must be https on an allowlisted push-service host and
+  are revalidated before every delivery (invalid stored rows are dropped);
   static responses carry `nosniff`, a referrer policy and a non-script CSP.
 - The desktop content WebView is navigated only within the configured (or
   Connect-authorized) server origin and local pages, its remote Tauri capability
@@ -594,7 +600,9 @@ is no separate audit retention or export job.
   check/request/notify commands injected by Tauri's notification plugin, and the
   shell only starts the Connector when the content origin matches the
   configured server; a stored token is reused only when the shell-owned pairing
-  record names the same server. Settings and pairing files are 0600.
+  record names the same server and the Connector state records a token for that
+  origin. On Unix-like hosts settings and pairing files are 0600; Windows relies
+  on the per-user app config directory ACL.
 - The Android build disables cleartext traffic except for loopback server hosts
   and its app-local `tauri.localhost` asset origin, and the Connect screen
   requires HTTPS for non-loopback servers.
@@ -602,14 +610,17 @@ is no separate audit retention or export job.
   `WAYSTATION_*` variables, so control-plane credentials are not exposed to
   prompts or tools.
 - The Connector's state directory contains its bearer token (`state.json`, mode
-  0600), its runtime status (`status.json`, mode 0600) and its local index; they
+  0600 on Unix-like hosts), its runtime status (`status.json`, same mode) and
+  its local index; Windows relies on the per-user state directory ACL. They
   must be protected like any credential.
 - The login portal and the client are same-origin. A separately hosted client
   must be added to `WAYSTATION_ALLOWED_ORIGINS`.
 - A best-effort audit log records authentication, pairing, Host, queue, asset,
   file-download, push, session-archive and WebSocket-command actions with
-  user-scoped reads. It is not complete security telemetry, has no retention or
-  admin-wide API yet, and failed-login rows (null user) are not listable.
+  user-scoped reads, anonymous logout is rate-limited and not audited, and rows
+  older than the configured audit retention (`WAYSTATION_AUDIT_RETENTION`,
+  default 720h) are pruned. It is not complete security telemetry, has no
+  admin-wide API, and failed-login rows (null user) are not listable.
 - The production Docker deployment mounts the Docker socket **writable** into
   the in-stack Connector so it can remove its own container during host removal.
   That is a root-equivalent privilege on the host; see
@@ -624,8 +635,7 @@ is no separate audit retention or export job.
 - Multi-replica Server deployments.
 - Full-text transcript search: session search covers titles, working
   directories, native session ids and harness/host metadata only.
-- Audit-log retention, export or an administrator-wide audit view; there is no
-  audit retention job.
+- Audit-log export or an administrator-wide audit view.
 - A completion/status subscription RPC for the DSH Desktop Bridge; Stop calls
   `interruptSession`, while turn completion still relies on the native session
   scan or the 30-minute pending timeout.

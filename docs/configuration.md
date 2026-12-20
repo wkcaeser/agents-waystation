@@ -58,6 +58,15 @@ stored log and is re-materialized from the host the next time it is opened.
 If a Connector is too old to advertise the history relay capability, the server
 logs a warning and "load earlier" cannot page below the retained window.
 
+### Audit retention
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `WAYSTATION_AUDIT_RETENTION` | `720h` | Audit rows older than this are pruned by the periodic cleanup (30 days); `0` disables cleanup |
+
+Anonymous logout requests are rate-limited per IP and do not write audit rows;
+authenticated logout still records `auth.logout`.
+
 ### Email
 
 | Variable | Default | Notes |
@@ -148,11 +157,11 @@ not exceed it). The image cap must be positive, and `ASSET_URL_TTL` positive.
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `WAYSTATION_ALLOWED_ORIGINS` | empty (development: `http://localhost:5173`, `http://127.0.0.1:5173` and the Tauri origins) | Comma-separated origins for a separately hosted client. CORS matches them exactly; the realtime WebSocket allows their hosts. The web client served by the server is same-origin and needs no entry. The three Tauri origins are always allowed by CORS for the local Connect screen's native sign-in |
-| `WAYSTATION_TRUST_PROXY` | `false` | When true, the first `X-Forwarded-For` hop supplies the client IP used by rate limits. Enable only behind a reverse proxy you control; otherwise clients keep the proxy's address |
+| `WAYSTATION_TRUST_PROXY` | `false` | When true, the rightmost validated `X-Forwarded-For` hop supplies the client IP used by rate limits and audit rows (safe when one trusted reverse proxy appends the peer address). Enable only behind a reverse proxy you control; otherwise clients keep the proxy's address |
 | `WAYSTATION_RATE_LIMIT_ENABLED` | `true` | Fixed-window limits for login, registration, refresh, email verification, pairing, asset upload, WebSocket connects/commands and queue operations; Redis or in-memory |
 
 Rate-limit highlights (per client IP or user, fixed window): login 10/min,
-registration 5/10 min, refresh 60/min, app OAuth token exchange 30/min, email
+registration 5/10 min, refresh 60/min, logout 30/min, app OAuth token exchange 30/min, email
 verification 20/min, email resend 3/10 min, pairing-code creation 5/min,
 connector pairing 10/min, asset upload 30/min, WebSocket connect 30/min,
 WebSocket commands 120/min per user, and queue operations 30/min per session
@@ -162,6 +171,10 @@ The portal's login and registration form posts share the API scopes above. When
 Redis is configured, each rate-limit call has a 200 ms timeout; a failure opens
 a 5-second circuit breaker and uses the bounded in-memory counter instead of
 stalling requests.
+
+Push endpoint validation is enforced when a subscription is created **and**
+again before every delivery: stored rows whose endpoint no longer passes the
+allowlist are skipped and deleted instead of being sent.
 
 ### Logs, metrics and frames
 

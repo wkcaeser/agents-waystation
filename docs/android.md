@@ -59,6 +59,10 @@ root, and the Android shell loads that page.
   check/request/notify commands injected by Tauri's Notification shim). In a
   plain web browser the same client opens a new tab/window with
   `noopener,noreferrer`. The WebView does not navigate to external sites.
+  Top-level navigation is guarded by the same Tauri navigation plugin hook as
+  the desktop shell: http(s) targets must match the configured server origin,
+  an origin explicitly authorized by the local Connect screen, or bundled local
+  pages; custom and other schemes are refused as top-level navigations.
 - **Files preview in AW and save through Android's picker.** File mentions/links
   open AW's preview panel, which reads the authenticated `/api/file` route.
   Clicking a presented file card or a direct `/api/file?` link — and

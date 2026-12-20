@@ -23,7 +23,7 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
   PKCE 的深度链接（`waystation://oauth/callback`）返回应用，下载文件时则使用系统的「另存为」选择器。
 - **安全与审计。** 设备被撤销后其访问令牌立即失效；门户登录/注册表单与 API 共用限流；Connector WebSocket
   只接受 Authorization Bearer 令牌；推送端点必须是白名单推送服务主机上的 https 地址。Server 尽力记录按用户限定的审计事件
-  （尚无保留清理任务或管理员全局视图，登录失败行不可通过 API 查看）。桌面内容 WebView 带导航限制，其远程 Tauri 能力
+  （按 `WAYSTATION_AUDIT_RETENTION` 清理，没有管理员全局视图，登录失败行不可通过 API 查看）。桌面内容 WebView 带导航限制，其远程 Tauri 能力
   仅授予限定范围的 `opener:allow-open-url` 以及 Tauri 注入的 Notification 垫片所需的通知权限检查/请求/通知命令；
   Android 除环回主机和应用本地 `tauri.localhost` 资源源站外禁用明文传输。
 - **Web 客户端。** 在 `src/apps/client/vendor/dsh` 嵌入随项目维护的 DeepSeek Harness Web
@@ -121,7 +121,7 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
   重新构建或镜像客户端的方法见[开发](development.md)。
 - 附件仅使用本地磁盘存储；尚未实现对象存储。
 - 每个部署只运行一个 Server 进程；实时状态、应用交接码和推送发送均在进程内处理。
-- 审计日志存储在 PostgreSQL 中并随数据库备份；尚无保留清理或导出任务，登录失败行不可通过 API 查看，
+- 审计日志存储在 PostgreSQL 中并随数据库备份；尚无导出任务，超过 `WAYSTATION_AUDIT_RETENTION` 的行会被清理，登录失败行不可通过 API 查看，
   会话搜索只覆盖元数据而不搜索对话正文。
 
 <a name="project-policies"></a>

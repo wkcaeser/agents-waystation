@@ -55,8 +55,8 @@ Waystation takes the opposite path:
 - **Session search and audit log.** The server lists sessions with keyset
   pagination and searches titles, working directories, native session ids and
   harness/host metadata (never transcripts; archived sessions are excluded).
-  User actions are recorded in a user-scoped audit log; it has no retention
-  job yet.
+  User actions are recorded in a user-scoped audit log; rows older than
+  `WAYSTATION_AUDIT_RETENTION` are pruned.
 - **Cross-host workspaces.** Sessions are grouped by their canonical working
   directory, so the same directory reported by different harnesses stays in
   one workspace. Workspace titles name the reporting host, and list every host
@@ -210,7 +210,7 @@ tunnel.
 
 ![Connect screen](docs/images/connect-desktop.png)
 
-*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. A LAN origin must use HTTPS on Android; desktop can use a LAN or TLS origin.*
+*The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. Loopback addresses may use `http://`; LAN and public origins must use HTTPS in both shells.*
 
 > **Preview packaging.** Desktop installers are unsigned, and the CI Android APK
 > is signed with the repository's shared preview (debug) keystore. It is for
