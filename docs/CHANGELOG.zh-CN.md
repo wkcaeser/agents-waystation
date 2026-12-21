@@ -8,6 +8,14 @@
 
 ## 未发布
 
+### 2026-12-21 — 新会话切换过渡守卫
+
+- 已知新建会话控件（`新建会话`、`新会话`、`new session`/`chat`/`conversation`，以及工作区行中的变体）会在执行原版动作前被拦截。
+  页面会显示带 `正在打开新会话… / Opening a new session…` 提示药丸的全屏点击阻断过渡守卫，模糊旧输入区/IME 焦点，
+  并在守卫绘制后的两帧再重放原按钮点击。守卫会在同步 React/DOM 切换期间阻止点击落到仍可见的旧页面（包括文件下载卡片），
+  并在活动 `[data-conversation-session]` 变化后立即清除（4 秒兜底）。该修复针对一个并非 Android 专属、但在较慢
+  Android WebView 上更容易触发的时序/竞态问题。
+
 ### 2026-12-21 — Codex 自动化输入与 DSH 流式步骤对齐
 
 - **Codex 自动化触发输入。** 顶层 rollout `response_item` 中以 `<external_automation_run` 或 `<heartbeat` 开头的

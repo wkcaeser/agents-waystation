@@ -272,6 +272,17 @@ viewer/controller only.
   selection is handled without writing a session URL.
   Dialogs trap focus, close on Escape and restore focus; file paths and host
   rows are keyboard operable.
+- Known new-session controls (`新建会话`, `新会话`, `new session`/`chat`/
+  `conversation`, including workspace-row variants) are intercepted before the
+  stock action: a full-screen click-blocking transition guard with a subtle
+  `正在打开新会话… / Opening a new session…` pill is painted, the old
+  composer/IME focus is blurred, and the original button click is replayed
+  after two animation frames. The guard blocks taps from reaching the
+  still-visible old page (including file download cards) while the synchronous
+  React/DOM switch is pending and clears when the active
+  `[data-conversation-session]` changes, with a 4-second fallback. This
+  timing/race is not Android-only but is much easier to hit on slower Android
+  WebViews.
 - Auth recovery is tri-state: only a confirmed 401/403 (or missing credential)
   is an auth rejection; network failure, timeout, 5xx and 429 leave the session
   unverified with the retryable `auth_unverified` code and never redirect to

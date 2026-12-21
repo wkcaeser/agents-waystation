@@ -11,6 +11,20 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-21 — New-session transition guard
+
+- Known new-session controls (`新建会话`, `新会话`, `new session`/`chat`/
+  `conversation`, including workspace-row variants) are intercepted before the
+  stock action. A full-screen click-blocking transition guard with a subtle
+  `正在打开新会话… / Opening a new session…` pill is painted, the old
+  composer/IME focus is blurred, and the original button click is replayed
+  after two animation frames once the guard is visible. The guard blocks taps
+  from reaching the still-visible old page (including file download cards)
+  while the synchronous React/DOM switch is in progress and clears as soon as
+  the active `[data-conversation-session]` changes, with a 4-second fallback.
+  This fixes a timing/race that is not Android-only but is much easier to hit
+  on slower Android WebViews.
+
 ### 2026-12-21 — Codex automation input and DSH live step alignment
 
 - **Codex automation trigger input.** Top-level rollout `response_item` user
