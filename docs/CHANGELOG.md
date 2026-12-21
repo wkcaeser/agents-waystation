@@ -11,6 +11,24 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-21 — Draft URL cleanup and picker history guard
+
+- **Draft URL cleanup and popstate.** Route sync now replaces a stale
+  `/s/<previous-session>` URL with `/` whenever an ephemeral draft is selected,
+  not only while a pending deep link is being cancelled. A popstate to `/` while
+  a draft is active keeps the draft and no longer calls `clearMain`.
+- **Harness/model picker history guard.** Shared
+  `picker-history.ts` coordination tracks the picker's same-URL history entry
+  and a short 1.5-second rewind window around `history.back()` used by
+  Apply/Cancel close. Route sync ignores popstates while either is active,
+  preventing its earlier-registered window `popstate` listener from seeing the
+  stale `/s/<old-session>` URL and reopening the previous session behind the
+  draft. The picker releases the entry guard on UI close, Back, route change or
+  unmount, and clears the rewind after the suppressed popstate or timeout.
+  Regression tests cover draft URL cleanup, picker Apply/Cancel rewind, draft
+  retention on `/` popstate, and ignoring popstate while a picker entry is
+  active.
+
 ### 2026-12-21 — Session transition guard
 
 - The new-session guard is generalized to session switching in

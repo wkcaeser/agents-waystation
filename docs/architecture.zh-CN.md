@@ -173,6 +173,11 @@ Android 应用仅用于查看和控制。
   与 `/s/<id>` 同步，并规范化旧别名。待处理的深链只会被 2 秒意图窗口内发生在侧边栏容器中的会话/工作区控件上的真实用户手势取代，
   用户主动新建草稿会取消正在打开的深链并清理 `/s/<id>`；选择被清空时不会写入会话 URL。
   对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
+- 只要选中了临时草稿，路线同步就会把陈旧的 `/s/<上一会话>` URL 替换为 `/`；草稿激活时
+  popstate 到 `/` 会保留草稿而不调用 `clearMain`。Harness/模型选择器通过 `picker-history.ts`
+  协调其同 URL 历史条目和 `history.back()` 周围的短暂（1.5 秒）回退窗口；选择器条目激活或正在回退期间，
+  路线同步会忽略 popstate；选择器在 UI 关闭、返回、路由变化或卸载时释放条目守卫，并在被抑制的
+  popstate 后清除回退窗口。这样关闭选择器（包括 Apply/Cancel）时不会在新建草稿背后重新打开上一会话。
 - 会话切换守卫（`src/apps/client/src/aw-services/session-transition-guard.ts`，由 `installSessionTransitionGuard` 安装）
   拦截已知新建会话控件（`新建会话`、`新会话`、`new session`/`chat`/`conversation` 及工作区行变体）、
   侧边栏会话树行（`[data-row-key^="session:"]`，跳过已选行以及操作菜单或按钮等行内控件上的点击，并从行 key 取得已知目标 ID），

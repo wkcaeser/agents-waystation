@@ -272,6 +272,16 @@ viewer/controller only.
   selection is handled without writing a session URL.
   Dialogs trap focus, close on Escape and restore focus; file paths and host
   rows are keyboard operable.
+- Route sync replaces a stale `/s/<previous-session>` URL with `/` whenever an
+  ephemeral draft is selected, and a popstate to `/` with a draft selected keeps
+  the draft instead of calling `clearMain`. The harness/model picker
+  coordinates its same-URL history entry and a short (1.5-second) rewind window
+  around `history.back()` through `picker-history.ts`; route sync ignores
+  popstate while that picker entry is active or being rewound, and the picker
+  releases the entry guard on UI close, Back, route change or unmount and clears
+  the rewind after the suppressed popstate. This keeps closing the picker
+  (including Apply/Cancel) from reopening the previous session behind a
+  new-session draft.
 - The session transition guard (`src/apps/client/src/aw-services/session-transition-guard.ts`,
   installed via `installSessionTransitionGuard`) intercepts known new-session
   controls (`新建会话`, `新会话`, `new session`/`chat`/`conversation`, including

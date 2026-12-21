@@ -8,6 +8,18 @@
 
 ## 未发布
 
+### 2026-12-21 — 草稿 URL 清理与选择器历史守卫
+
+- **草稿 URL 清理与 popstate。** 只要当前选择是临时草稿，路线同步就会把陈旧的
+  `/s/<上一会话>` URL 替换为 `/`，不再只在取消待处理深链时才这样做。草稿激活时
+  popstate 到 `/` 会保留草稿，且不再调用 `clearMain`。
+- **Harness/模型选择器历史守卫。** 共享的 `picker-history.ts` 协调选择器打开时的同
+  URL 历史条目，以及 Apply/Cancel 关闭所用的 `history.back()` 周围短暂的 1.5 秒回退窗口。
+  任一状态激活时路线同步都会忽略 popstate，避免其较早注册的 window `popstate` 监听器
+  看到陈旧的 `/s/<上一会话>` URL 并在草稿背后重新打开上一会话。选择器在 UI 关闭、返回、
+  路由变化或卸载时释放条目守卫，并在被抑制的 popstate 或超时后清除回退窗口。回归测试覆盖
+  草稿 URL 清理、选择器 Apply/Cancel 回退、`/` popstate 保留草稿，以及选择器条目激活期间忽略 popstate。
+
 ### 2026-12-21 — 会话切换过渡守卫
 
 - 新建会话守卫泛化为会话切换守卫（`session-transition-guard.ts`，由 `installSessionTransitionGuard` 安装）：
