@@ -2,6 +2,7 @@ package internal
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -101,7 +102,8 @@ func OpenIndex(stateDir string) (*Index, error) {
 			latest_native_msg_id TEXT NOT NULL DEFAULT '',
 			updated_at_ms INTEGER NOT NULL,
 			source_state TEXT NOT NULL DEFAULT 'available',
-			native_turn_open TEXT NOT NULL DEFAULT ''
+			native_turn_open TEXT NOT NULL DEFAULT '',
+			native_turns_json TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE TABLE IF NOT EXISTS file_offsets (
 			path TEXT PRIMARY KEY,
@@ -124,6 +126,7 @@ func OpenIndex(stateDir string) (*Index, error) {
 			content_hash TEXT NOT NULL,
 			payload_json BLOB NOT NULL,
 			ordinal INTEGER NOT NULL,
+			turn_id TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (session_id, item_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS session_items_ordinal_idx ON session_items(session_id, ordinal)`,
@@ -214,6 +217,10 @@ func OpenIndex(stateDir string) (*Index, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(`ALTER TABLE session_items ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		_ = db.Close()
+		return nil, err
+	}
 	// Payload normalization changed with additive timestamps and native-image
 	// paths. Existing offsets/session items contain old payloads; clear only
 	// those caches so the next scan performs one full native rebuild. Sessions,
@@ -281,6 +288,38 @@ func OpenIndex(stateDir string) (*Index, error) {
 			return nil, txErr
 		}
 	}
+	// Codex native turn boundaries, item turn ids and display titles require a
+	// full rollout reparse; older cached offsets/items predate those fields.
+	const codexTurnNormalizationVersion = "native-turns-titles-v1"
+	var codexTurnVersion string
+	err = db.QueryRow(`SELECT value FROM index_meta WHERE key='codex_turn_normalization'`).Scan(&codexTurnVersion)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = db.Close()
+		return nil, err
+	}
+	if codexTurnVersion != codexTurnNormalizationVersion {
+		tx, txErr := db.Begin()
+		if txErr != nil {
+			_ = db.Close()
+			return nil, txErr
+		}
+		if _, txErr = tx.Exec(`DELETE FROM file_offsets WHERE session_id IN (SELECT session_id FROM sessions WHERE harness_kind='codex')`); txErr == nil {
+			_, txErr = tx.Exec(`DELETE FROM session_items WHERE session_id IN (SELECT session_id FROM sessions WHERE harness_kind='codex')`)
+		}
+		if txErr == nil {
+			_, txErr = tx.Exec(`INSERT INTO index_meta(key,value) VALUES('codex_turn_normalization',?)
+				ON CONFLICT(key) DO UPDATE SET value=excluded.value`, codexTurnNormalizationVersion)
+		}
+		if txErr != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, txErr
+		}
+		if txErr = tx.Commit(); txErr != nil {
+			_ = db.Close()
+			return nil, txErr
+		}
+	}
 	return &Index{db: db, outboxMaxRows: defaultOutboxMaxRows, outboxMaxBytes: defaultOutboxMaxBytes}, nil
 }
 
@@ -306,7 +345,7 @@ func ensureSessionControlColumns(db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	for _, column := range []string{"model", "reasoning_effort", "permission_mode", "native_turn_open"} {
+	for _, column := range []string{"model", "reasoning_effort", "permission_mode", "native_turn_open", "native_turns_json"} {
 		if _, ok := existing[column]; ok {
 			continue
 		}
@@ -455,18 +494,24 @@ func upsertSessionTx(tx *sql.Tx, session *ParsedSession) error {
 	if session.NativeTurnOpen {
 		nativeTurnOpen = "1"
 	}
-	_, err := tx.Exec(`INSERT INTO sessions(session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state,native_turn_open)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,harness_kind=excluded.harness_kind,path=excluded.path,title=excluded.title,cwd=excluded.cwd,model=excluded.model,reasoning_effort=excluded.reasoning_effort,permission_mode=excluded.permission_mode,latest_native_msg_id=excluded.latest_native_msg_id,updated_at_ms=excluded.updated_at_ms,source_state=excluded.source_state,native_turn_open=excluded.native_turn_open`,
-		session.SessionID, session.NativeSessionID, session.HarnessKind, session.Path, session.Title, session.Cwd, session.Model, session.ReasoningEffort, session.PermissionMode, session.LatestNativeMsgID, session.UpdatedAtMS, session.SourceState, nativeTurnOpen)
+	nativeTurnsJSON := ""
+	if len(session.NativeTurns) > 0 {
+		if encoded, err := json.Marshal(session.NativeTurns); err == nil {
+			nativeTurnsJSON = string(encoded)
+		}
+	}
+	_, err := tx.Exec(`INSERT INTO sessions(session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state,native_turn_open,native_turns_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,harness_kind=excluded.harness_kind,path=excluded.path,title=excluded.title,cwd=excluded.cwd,model=excluded.model,reasoning_effort=excluded.reasoning_effort,permission_mode=excluded.permission_mode,latest_native_msg_id=excluded.latest_native_msg_id,updated_at_ms=excluded.updated_at_ms,source_state=excluded.source_state,native_turn_open=excluded.native_turn_open,native_turns_json=excluded.native_turns_json`,
+		session.SessionID, session.NativeSessionID, session.HarnessKind, session.Path, session.Title, session.Cwd, session.Model, session.ReasoningEffort, session.PermissionMode, session.LatestNativeMsgID, session.UpdatedAtMS, session.SourceState, nativeTurnOpen, nativeTurnsJSON)
 	return err
 }
 
 func upsertSessionItemTx(tx *sql.Tx, sessionID string, item ParsedItem) error {
-	_, err := tx.Exec(`INSERT INTO session_items(session_id,item_id,kind,revision,content_hash,payload_json,ordinal)
-		VALUES(?,?,?,?,?,?,?)
-		ON CONFLICT(session_id,item_id) DO UPDATE SET kind=excluded.kind,revision=excluded.revision,content_hash=excluded.content_hash,payload_json=excluded.payload_json,ordinal=excluded.ordinal`,
-		sessionID, item.ItemID, item.Kind, item.Revision, item.ContentHash, item.PayloadJSON, item.Ordinal)
+	_, err := tx.Exec(`INSERT INTO session_items(session_id,item_id,kind,revision,content_hash,payload_json,ordinal,turn_id)
+		VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id,item_id) DO UPDATE SET kind=excluded.kind,revision=excluded.revision,content_hash=excluded.content_hash,payload_json=excluded.payload_json,ordinal=excluded.ordinal,turn_id=excluded.turn_id`,
+		sessionID, item.ItemID, item.Kind, item.Revision, item.ContentHash, item.PayloadJSON, item.Ordinal, item.TurnID)
 	return err
 }
 
@@ -486,7 +531,7 @@ func upsertFileOffsetTx(tx *sql.Tx, record FileOffsetRecord) error {
 // LoadSessions reconstructs the cached sessions and items after a Connector
 // restart. The caller fills in HarnessID from its current Codex root.
 func (i *Index) LoadSessions() ([]*ParsedSession, error) {
-	rows, err := i.db.Query(`SELECT session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state,native_turn_open FROM sessions`)
+	rows, err := i.db.Query(`SELECT session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state,native_turn_open,native_turns_json FROM sessions`)
 	if err != nil {
 		return nil, err
 	}
@@ -496,17 +541,21 @@ func (i *Index) LoadSessions() ([]*ParsedSession, error) {
 	for rows.Next() {
 		session := &ParsedSession{}
 		var nativeTurnOpen string
-		if err := rows.Scan(&session.SessionID, &session.NativeSessionID, &session.HarnessKind, &session.Path, &session.Title, &session.Cwd, &session.Model, &session.ReasoningEffort, &session.PermissionMode, &session.LatestNativeMsgID, &session.UpdatedAtMS, &session.SourceState, &nativeTurnOpen); err != nil {
+		var nativeTurnsJSON string
+		if err := rows.Scan(&session.SessionID, &session.NativeSessionID, &session.HarnessKind, &session.Path, &session.Title, &session.Cwd, &session.Model, &session.ReasoningEffort, &session.PermissionMode, &session.LatestNativeMsgID, &session.UpdatedAtMS, &session.SourceState, &nativeTurnOpen, &nativeTurnsJSON); err != nil {
 			return nil, err
 		}
 		session.NativeTurnOpen = nativeTurnOpen == "1"
+		if strings.TrimSpace(nativeTurnsJSON) != "" {
+			_ = json.Unmarshal([]byte(nativeTurnsJSON), &session.NativeTurns)
+		}
 		byID[session.SessionID] = session
 		order = append(order, session.SessionID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	itemRows, err := i.db.Query(`SELECT session_id,item_id,kind,revision,content_hash,payload_json,ordinal FROM session_items ORDER BY session_id,ordinal ASC`)
+	itemRows, err := i.db.Query(`SELECT session_id,item_id,kind,revision,content_hash,payload_json,ordinal,turn_id FROM session_items ORDER BY session_id,ordinal ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +563,7 @@ func (i *Index) LoadSessions() ([]*ParsedSession, error) {
 	for itemRows.Next() {
 		var sessionID string
 		var item ParsedItem
-		if err := itemRows.Scan(&sessionID, &item.ItemID, &item.Kind, &item.Revision, &item.ContentHash, &item.PayloadJSON, &item.Ordinal); err != nil {
+		if err := itemRows.Scan(&sessionID, &item.ItemID, &item.Kind, &item.Revision, &item.ContentHash, &item.PayloadJSON, &item.Ordinal, &item.TurnID); err != nil {
 			return nil, err
 		}
 		if session := byID[sessionID]; session != nil {
@@ -539,10 +588,16 @@ func (i *Index) MarkSessionMissing(sessionID string) error {
 }
 
 func (i *Index) SaveSession(session *ParsedSession) error {
-	_, err := i.db.Exec(`INSERT INTO sessions(session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,harness_kind=excluded.harness_kind,path=excluded.path,title=excluded.title,cwd=excluded.cwd,model=excluded.model,reasoning_effort=excluded.reasoning_effort,permission_mode=excluded.permission_mode,latest_native_msg_id=excluded.latest_native_msg_id,updated_at_ms=excluded.updated_at_ms,source_state=excluded.source_state`,
-		session.SessionID, session.NativeSessionID, session.HarnessKind, session.Path, session.Title, session.Cwd, session.Model, session.ReasoningEffort, session.PermissionMode, session.LatestNativeMsgID, session.UpdatedAtMS, session.SourceState)
+	nativeTurnsJSON := ""
+	if len(session.NativeTurns) > 0 {
+		if encoded, err := json.Marshal(session.NativeTurns); err == nil {
+			nativeTurnsJSON = string(encoded)
+		}
+	}
+	_, err := i.db.Exec(`INSERT INTO sessions(session_id,native_session_id,harness_kind,path,title,cwd,model,reasoning_effort,permission_mode,latest_native_msg_id,updated_at_ms,source_state,native_turns_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET native_session_id=excluded.native_session_id,harness_kind=excluded.harness_kind,path=excluded.path,title=excluded.title,cwd=excluded.cwd,model=excluded.model,reasoning_effort=excluded.reasoning_effort,permission_mode=excluded.permission_mode,latest_native_msg_id=excluded.latest_native_msg_id,updated_at_ms=excluded.updated_at_ms,source_state=excluded.source_state,native_turns_json=excluded.native_turns_json`,
+		session.SessionID, session.NativeSessionID, session.HarnessKind, session.Path, session.Title, session.Cwd, session.Model, session.ReasoningEffort, session.PermissionMode, session.LatestNativeMsgID, session.UpdatedAtMS, session.SourceState, nativeTurnsJSON)
 	return err
 }
 

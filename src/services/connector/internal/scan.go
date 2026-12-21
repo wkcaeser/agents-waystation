@@ -252,6 +252,27 @@ func (s *CodexScanner) Scan(ctx context.Context) (ScanResult, error) {
 		}
 	}
 	s.discoverCodexDBThreads(ctx, root, harnessID, seen)
+	if metas := loadAllCodexDBMeta(root); len(metas) > 0 {
+		for sessionID, session := range s.byID {
+			if session == nil {
+				continue
+			}
+			meta, ok := metas[session.NativeSessionID]
+			if !ok {
+				continue
+			}
+			title := applyCodexMetadataTitle(session.Title, meta)
+			if title == session.Title {
+				continue
+			}
+			updated := *session
+			updated.Title = title
+			s.byID[sessionID] = &updated
+			if updated.Path != "" {
+				s.byPath[updated.Path] = &updated
+			}
+		}
+	}
 	observed := map[string]struct{}{}
 	for _, id := range observedByPath {
 		observed[id] = struct{}{}

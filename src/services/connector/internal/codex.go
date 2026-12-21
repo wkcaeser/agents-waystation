@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,6 +31,17 @@ type ParsedItem struct {
 	ContentHash string
 	PayloadJSON []byte
 	Ordinal     int
+	TurnID      string
+}
+
+// ParsedTurn is one native turn boundary from Codex's rollout event stream or
+// thread_turns SQLite projection.
+type ParsedTurn struct {
+	TurnID         string
+	Status         string
+	StartedAtMS    int64
+	CompletedAtMS  int64
+	RolloutOrdinal int
 }
 
 type ParsedSession struct {
@@ -47,6 +59,7 @@ type ParsedSession struct {
 	UpdatedAtMS       int64
 	SourceState       string
 	Items             []ParsedItem
+	NativeTurns       []ParsedTurn
 	// NativeTurnOpen reports that the native log currently has an open turn
 	// (turn/start without a following turn/end). A live DSH turn must stay open
 	// across backfill/live publishes instead of being closed as completed.
@@ -72,14 +85,15 @@ type codexSessionMeta struct {
 }
 
 type codexEventPayload struct {
-	Type      string          `json:"type"`
-	ThreadID  string          `json:"thread_id"`
-	TurnID    string          `json:"turn_id"`
-	Item      json.RawMessage `json:"item"`
-	Info      json.RawMessage `json:"info"`
-	Completed int64           `json:"completed_at"`
-	Started   int64           `json:"started_at"`
-	Message   string          `json:"last_agent_message"`
+	Type        string          `json:"type"`
+	ThreadID    string          `json:"thread_id"`
+	TurnID      string          `json:"turn_id"`
+	Item        json.RawMessage `json:"item"`
+	Info        json.RawMessage `json:"info"`
+	StartedAt   float64         `json:"started_at"`
+	CompletedAt float64         `json:"completed_at"`
+	Reason      string          `json:"reason"`
+	Message     string          `json:"last_agent_message"`
 }
 
 type codexItem struct {
@@ -87,6 +101,7 @@ type codexItem struct {
 	ID          string          `json:"id"`
 	Role        string          `json:"role"`
 	Content     json.RawMessage `json:"content"`
+	Text        string          `json:"text"`
 	SummaryText []string        `json:"summary_text"`
 	Command     []string        `json:"command"`
 	Cwd         string          `json:"cwd"`
@@ -118,6 +133,9 @@ type codexParseState struct {
 	meta            codexSessionMeta
 	seenMeta        bool
 	items           []ParsedItem
+	turns           []ParsedTurn
+	turnIndex       map[string]int
+	currentTurnID   string
 	latestTS        time.Time
 	malformed       int64
 	model           string
@@ -253,7 +271,7 @@ func parseCodexSessionAppend(session *ParsedSession, deviceID, codexHome, path s
 }
 
 func newCodexParseState(fallback time.Time) *codexParseState {
-	return &codexParseState{latestTS: fallback}
+	return &codexParseState{latestTS: fallback, turnIndex: map[string]int{}}
 }
 
 func codexParseStateFromSession(session *ParsedSession, fallback time.Time) *codexParseState {
@@ -261,16 +279,126 @@ func codexParseStateFromSession(session *ParsedSession, fallback time.Time) *cod
 	if fallback.After(latest) {
 		latest = fallback
 	}
-	return &codexParseState{
+	state := &codexParseState{
 		meta:            codexSessionMeta{SessionID: session.NativeSessionID, Cwd: session.Cwd},
 		seenMeta:        true,
 		items:           append([]ParsedItem(nil), session.Items...),
+		turns:           append([]ParsedTurn(nil), session.NativeTurns...),
+		turnIndex:       map[string]int{},
 		latestTS:        latest,
 		model:           session.Model,
 		reasoningEffort: session.ReasoningEffort,
 		permissionMode:  session.PermissionMode,
 		turnOpen:        session.NativeTurnOpen,
 	}
+	for index, turn := range state.turns {
+		if strings.TrimSpace(turn.TurnID) != "" {
+			state.turnIndex[turn.TurnID] = index
+		}
+	}
+	if state.turnOpen && len(state.turns) > 0 {
+		last := state.turns[len(state.turns)-1]
+		if codexTurnStatusOpen(last.Status) || strings.TrimSpace(last.Status) == "" {
+			state.currentTurnID = last.TurnID
+		}
+	}
+	return state
+}
+
+func codexEpochMS(value float64) int64 {
+	if value <= 0 {
+		return 0
+	}
+	if value >= 1_000_000_000_000 {
+		return int64(value + 0.5)
+	}
+	return int64(value*1000 + 0.5)
+}
+
+func codexTurnStatusOpen(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "inprogress", "in_progress", "running":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *codexParseState) ensureTurn(turnID string, ordinal int, status string) *ParsedTurn {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return nil
+	}
+	if s.turnIndex == nil {
+		s.turnIndex = map[string]int{}
+	}
+	if index, ok := s.turnIndex[turnID]; ok {
+		return &s.turns[index]
+	}
+	if ordinal <= 0 {
+		ordinal = len(s.turns) + 1
+	}
+	s.turns = append(s.turns, ParsedTurn{
+		TurnID: turnID, Status: status, RolloutOrdinal: ordinal,
+	})
+	s.turnIndex[turnID] = len(s.turns) - 1
+	return &s.turns[len(s.turns)-1]
+}
+
+func (s *codexParseState) startTurn(payload codexEventPayload, env codexEnvelope) string {
+	turnID := strings.TrimSpace(payload.TurnID)
+	s.currentTurnID = turnID
+	if turnID == "" {
+		return ""
+	}
+	turn := s.ensureTurn(turnID, env.Ordinal, "inProgress")
+	if turn == nil {
+		return ""
+	}
+	turn.Status = "inProgress"
+	turn.StartedAtMS = codexEpochMS(payload.StartedAt)
+	if turn.StartedAtMS <= 0 {
+		turn.StartedAtMS = codexTimestampMS(env.Timestamp)
+	}
+	if env.Ordinal > 0 && turn.RolloutOrdinal <= 0 {
+		turn.RolloutOrdinal = env.Ordinal
+	}
+	return turnID
+}
+
+func (s *codexParseState) finishTurn(turnID string, status string, payload codexEventPayload, env codexEnvelope) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	turn := s.ensureTurn(turnID, env.Ordinal, status)
+	if turn == nil {
+		return
+	}
+	turn.Status = status
+	if started := codexEpochMS(payload.StartedAt); started > 0 {
+		turn.StartedAtMS = started
+	}
+	completed := codexEpochMS(payload.CompletedAt)
+	if completed <= 0 {
+		completed = codexTimestampMS(env.Timestamp)
+	}
+	turn.CompletedAtMS = completed
+	if s.currentTurnID == turnID {
+		s.currentTurnID = ""
+	}
+}
+
+func codexTimestampMS(value string) int64 {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return 0
+	}
+	return parsed.UnixMilli()
 }
 
 func (s *codexParseState) consumeLine(line []byte) {
@@ -314,10 +442,25 @@ func (s *codexParseState) consumeLine(line []byte) {
 		switch payload.Type {
 		case "task_started":
 			s.turnOpen = true
+			s.startTurn(payload, env)
 			s.observeTimestamp(env.Timestamp)
 			return
-		case "task_complete", "turn_aborted":
+		case "task_complete":
 			s.turnOpen = false
+			turnID := strings.TrimSpace(payload.TurnID)
+			if turnID == "" {
+				turnID = s.currentTurnID
+			}
+			s.finishTurn(turnID, "completed", payload, env)
+			s.observeTimestamp(env.Timestamp)
+			return
+		case "turn_aborted":
+			s.turnOpen = false
+			turnID := strings.TrimSpace(payload.TurnID)
+			if turnID == "" {
+				turnID = s.currentTurnID
+			}
+			s.finishTurn(turnID, "interrupted", payload, env)
 			s.observeTimestamp(env.Timestamp)
 			return
 		}
@@ -329,6 +472,20 @@ func (s *codexParseState) consumeLine(line []byte) {
 			return
 		}
 		item.Ordinal = env.Ordinal
+		turnID := strings.TrimSpace(payload.TurnID)
+		if turnID == "" {
+			turnID = s.currentTurnID
+		}
+		item.TurnID = turnID
+		if turnID != "" {
+			if _, ok := s.turnIndex[turnID]; !ok {
+				status := "completed"
+				if s.turnOpen && (s.currentTurnID == "" || s.currentTurnID == turnID) {
+					status = "inProgress"
+				}
+				s.ensureTurn(turnID, env.Ordinal, status)
+			}
+		}
 		s.items = append(s.items, item)
 		s.observeTimestamp(env.Timestamp)
 	}
@@ -363,6 +520,9 @@ func (s *codexParseState) build(deviceID, codexHome, path string) (*ParsedSessio
 		latestID = s.items[len(s.items)-1].ItemID
 	}
 	title := titleFromItems(s.items)
+	if meta := loadCodexDBMeta(codexHome, nativeID); strings.TrimSpace(meta.Title) != "" {
+		title = applyCodexMetadataTitle(title, meta)
+	}
 	if title == "" {
 		title = "Codex session " + shortID(nativeID)
 	}
@@ -375,6 +535,7 @@ func (s *codexParseState) build(deviceID, codexHome, path string) (*ParsedSessio
 		Path: path, Title: title, Cwd: s.meta.Cwd, Model: s.model, ReasoningEffort: s.reasoningEffort,
 		PermissionMode: s.permissionMode, LatestNativeMsgID: latestID,
 		UpdatedAtMS: s.latestTS.UnixMilli(), SourceState: sourceState, Items: s.items,
+		NativeTurns:    append([]ParsedTurn(nil), s.turns...),
 		NativeTurnOpen: s.turnOpen,
 	}, nil
 }
@@ -420,6 +581,11 @@ func normalizeCodexItem(raw json.RawMessage, ordinal int, createdAt string) (Par
 			role = "assistant"
 		}
 		blocks := codexContentBlocks(item.Content, role)
+		if len(blocks) == 0 && role == "assistant" && strings.TrimSpace(item.Text) != "" {
+			if cleaned, ok := sanitizeCodexAssistantText(item.Text); ok && strings.TrimSpace(cleaned) != "" {
+				blocks = []map[string]any{{"type": "text", "text": cleaned}}
+			}
+		}
 		if len(blocks) == 0 {
 			return ParsedItem{}, false
 		}
@@ -520,6 +686,14 @@ func codexContentBlocks(raw json.RawMessage, role string) []map[string]any {
 		switch strings.ToLower(c.Type) {
 		case "text", "input_text", "output_text":
 			if c.Text != "" {
+				if role == "assistant" {
+					cleaned, ok := sanitizeCodexAssistantText(c.Text)
+					if !ok || strings.TrimSpace(cleaned) == "" {
+						continue
+					}
+					blocks = append(blocks, map[string]any{"type": "text", "text": cleaned})
+					continue
+				}
 				blocks = append(blocks, map[string]any{"type": "text", "text": c.Text})
 				textParts = append(textParts, c.Text)
 			}
@@ -540,11 +714,155 @@ func codexContentBlocks(raw json.RawMessage, role string) []map[string]any {
 	}
 	if role == "user" {
 		trimmed := strings.TrimSpace(strings.Join(textParts, "\n\n"))
-		if strings.HasPrefix(trimmed, "<environment_context>") || strings.HasPrefix(trimmed, "<skills_instructions>") || strings.HasPrefix(trimmed, "<permissions instructions>") {
+		if codexSyntheticUserPrompt(trimmed) {
 			return nil
 		}
 	}
 	return blocks
+}
+
+func codexSyntheticUserPrompt(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"<environment_context", "<skills_instructions", "<permissions instructions",
+		"<external_automation_run", "<heartbeat", "<turn_aborted",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeCodexAssistantText reduces Codex automation wrappers to their
+// user-visible message and removes ::inbox-item remark directives.
+func sanitizeCodexAssistantText(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<heartbeat") {
+		openEnd := strings.IndexByte(trimmed, '>')
+		if openEnd < 0 {
+			return "", false
+		}
+		closeRel := strings.Index(strings.ToLower(trimmed[openEnd+1:]), "</heartbeat>")
+		if closeRel < 0 {
+			return "", false
+		}
+		inner := trimmed[openEnd+1 : openEnd+1+closeRel]
+		messages := codexHeartbeatMessages(inner)
+		if len(messages) == 0 {
+			return "", false
+		}
+		decoded := html.UnescapeString(strings.Join(messages, "\n\n"))
+		cleaned := stripCodexInboxDirectives(decoded)
+		if strings.TrimSpace(cleaned) == "" {
+			return "", false
+		}
+		return cleaned, true
+	}
+	if strings.Contains(text, "::inbox-item") {
+		return stripCodexInboxDirectives(text), true
+	}
+	return text, true
+}
+
+func codexHeartbeatMessages(inner string) []string {
+	lower := strings.ToLower(inner)
+	var out []string
+	offset := 0
+	for {
+		relStart := strings.Index(lower[offset:], "<message")
+		if relStart < 0 {
+			break
+		}
+		start := offset + relStart
+		relTagEnd := strings.IndexByte(lower[start:], '>')
+		if relTagEnd < 0 {
+			break
+		}
+		contentStart := start + relTagEnd + 1
+		relClose := strings.Index(lower[contentStart:], "</message>")
+		if relClose < 0 {
+			break
+		}
+		contentEnd := contentStart + relClose
+		message := inner[contentStart:contentEnd]
+		if strings.TrimSpace(message) != "" {
+			out = append(out, message)
+		}
+		offset = contentEnd + len("</message>")
+	}
+	return out
+}
+
+func stripCodexInboxDirectives(text string) string {
+	result := text
+	searchFrom := 0
+	changed := false
+	for {
+		rel := strings.Index(result[searchFrom:], "::inbox-item")
+		if rel < 0 {
+			break
+		}
+		index := searchFrom + rel
+		brace := index + len("::inbox-item")
+		for brace < len(result) && (result[brace] == ' ' || result[brace] == '\t') {
+			brace++
+		}
+		if brace >= len(result) || result[brace] != '{' {
+			searchFrom = index + len("::inbox-item")
+			continue
+		}
+		end := codexBalancedBraceEnd(result, brace)
+		if end < 0 {
+			break
+		}
+		result = result[:index] + result[end+1:]
+		changed = true
+		searchFrom = index
+	}
+	if changed {
+		return strings.TrimRight(result, " \t\r\n")
+	}
+	return result
+}
+
+func codexBalancedBraceEnd(text string, open int) int {
+	depth := 0
+	inQuote := false
+	escaped := false
+	for index := open; index < len(text); index++ {
+		ch := text[index]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuote = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return index
+			}
+		}
+	}
+	return -1
 }
 
 func truncateUTF8(value string, max int) string {

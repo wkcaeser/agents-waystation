@@ -497,6 +497,7 @@ func cloneParsedSession(session *ParsedSession) *ParsedSession {
 	}
 	cloned := *session
 	cloned.Items = append([]ParsedItem(nil), session.Items...)
+	cloned.NativeTurns = append([]ParsedTurn(nil), session.NativeTurns...)
 	return &cloned
 }
 
