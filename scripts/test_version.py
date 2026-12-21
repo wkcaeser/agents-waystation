@@ -19,10 +19,10 @@ class VersionCheckTests(unittest.TestCase):
         (connector_dir / "version.go").write_text(
             f'package internal\n\nconst ConnectorVersion = "{connector or version}"\n', encoding="utf-8"
         )
-        client_dir = root / "src/apps/client/src"
+        client_dir = root / "src/apps/client/src/aw-services"
         client_dir.mkdir(parents=True)
-        (client_dir / "aw-services.client.ts").write_text(
-            f"const BRAND_VERSION = '{client or version}'\n", encoding="utf-8"
+        (client_dir / "brand.ts").write_text(
+            f"export const BRAND_VERSION = '{client or version}'\n", encoding="utf-8"
         )
         return root
 
@@ -46,7 +46,7 @@ class VersionCheckTests(unittest.TestCase):
         errors = version.check(root)
         self.assertEqual(len(errors), 2)
         self.assertTrue(any("version.go" in error for error in errors))
-        self.assertTrue(any("aw-services.client.ts" in error for error in errors))
+        self.assertTrue(any("aw-services/brand.ts" in error for error in errors))
 
     def test_empty_version_rejected(self):
         root = self.make_tree()

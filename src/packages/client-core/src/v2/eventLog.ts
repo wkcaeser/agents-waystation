@@ -15,17 +15,22 @@ import { EVENT_TYPES, expectedBodyCase, isKnownEventType } from "./types";
 /** Default cap for the recent (live) window kept in memory for one open session. */
 export const DEFAULT_MAX_EVENTS = 2000;
 /**
- * The fetched "earlier" region is **unlimited by default**, matching DSH Web:
- * every event the user explicitly loads through `Load earlier` stays in memory,
- * so the window can walk back to the native start of an arbitrarily long
- * session. Memory therefore grows with the history the user asked for; the
- * recent live tail is still bounded by `maxEvents`.
+ * Default cap for the fetched "earlier" region (events loaded through
+ * `Load earlier`). Normal sessions are far below this; the cap only exists so
+ * an extremely long session cannot grow the client heap without bound while
+ * the user keeps paging back. Once it is reached `prependEvents` evicts the
+ * oldest retained earlier events and reports `limitReached: true`, and the
+ * store clears `hasOlder` so the UI stops offering a no-op Load earlier.
  *
- * Deployments that need a hard ceiling can pass
- * `EventLogLimits.maxEarlierEvents` (a finite number of events); they can also
- * observe `EventLogStore.windowStats` and the one-time large-window warning to
- * choose one. `limitReached` in `PrependEventsResult` is only ever true when
- * such an explicit finite cap is configured.
+ * Pass `EventLogLimits.maxEarlierEvents: Infinity` to opt back into the old
+ * truly-unlimited behavior, or a smaller finite number for a tighter budget.
+ */
+export const DEFAULT_MAX_EARLIER_EVENTS = 50_000;
+
+/**
+ * Explicit opt-out value for `maxEarlierEvents`: passing this preserves the
+ * old truly-unlimited Load-earlier behavior. The default is bounded by
+ * {@link DEFAULT_MAX_EARLIER_EVENTS}.
  */
 export const UNLIMITED_EARLIER_EVENTS = Number.POSITIVE_INFINITY;
 
@@ -33,8 +38,9 @@ export interface EventLogLimits {
   /** Cap on retained recent-window events (excludes the earlier region). */
   maxEvents?: number;
   /**
-   * Optional cap on events that may precede the initial window start. Omit (or
-   * pass a non-finite value) for the default unlimited earlier region.
+   * Cap on events that may precede the initial window start. Omit for the
+   * default bounded budget ({@link DEFAULT_MAX_EARLIER_EVENTS}); pass
+   * `Infinity` for a truly unlimited earlier region.
    */
   maxEarlierEvents?: number;
 }
@@ -169,10 +175,10 @@ export function validateConversationEvent(event: ConversationEvent | null | unde
  *   * `getWindow()` is sorted by seq and contiguous (no holes);
  *   * replaying the same events is a no-op (event_id/seq idempotency);
  *   * the recent (live) tail is bounded by `maxEvents`; the earlier region
- *     loaded through fetch(prepend) is unlimited by default (DSH-Web-like), so
- *     memory grows with the history the user explicitly loads. A deployment may
- *     set a finite `EventLogLimits.maxEarlierEvents`; only then can a prepend
- *     report `limitReached` and clear `hasOlder`.
+ *     loaded through fetch(prepend) has its own budget, bounded by default to
+ *     `DEFAULT_MAX_EARLIER_EVENTS` (pass `maxEarlierEvents: Infinity` to opt
+ *     out). When the budget is reached a prepend reports `limitReached` and
+ *     clears `hasOlder`.
  *   * dropping the earliest retained live-tail event flips `hasOlder` to true
  *     so the UI can refetch it.
  */
@@ -190,6 +196,7 @@ export class EventLogStore {
   private readonly maxEvents: number;
   private readonly maxEarlierEvents: number;
   private approxBytes = 0;
+  private revisionValue = 0;
   private readonly validateEvents: boolean;
   private readonly gapHandler: ((gap: EventGap) => void) | undefined;
   readonly sessionId: string;
@@ -200,13 +207,18 @@ export class EventLogStore {
     // The earlier region has its own budget (it may exceed the recent-window
     // cap): a streaming session needs far more fetched history than live tail
     // events, and clamping it to maxEvents was what dead-ended Load earlier.
-    // Undefined (or non-finite) means "Load earlier is unlimited" (DSH-Web-like);
-    // only an explicit finite budget enables the limitReached signal.
+    // Undefined uses the bounded default; explicit Infinity opts back into
+    // unlimited Load earlier. Any other non-finite/invalid value also falls
+    // back to the bounded default instead of growing without limit.
     const earlierLimit = options.limits?.maxEarlierEvents;
     this.maxEarlierEvents =
-      earlierLimit === undefined || !Number.isFinite(earlierLimit)
-        ? UNLIMITED_EARLIER_EVENTS
-        : Math.max(0, Math.floor(earlierLimit));
+      earlierLimit === undefined
+        ? DEFAULT_MAX_EARLIER_EVENTS
+        : earlierLimit === Number.POSITIVE_INFINITY
+          ? Number.POSITIVE_INFINITY
+          : Number.isFinite(earlierLimit)
+            ? Math.max(0, Math.floor(earlierLimit))
+            : DEFAULT_MAX_EARLIER_EVENTS;
     this.validateEvents = options.validate ?? true;
     this.gapHandler = options.onGap;
     this.sessionId = options.sessionId ?? "";
@@ -229,6 +241,11 @@ export class EventLogStore {
   /** True when the Server holds events before the earliest retained seq. */
   get hasOlder(): boolean {
     return this.older;
+  }
+
+  /** Monotonic revision bumped on every mutation that changes the fold input. */
+  get revision(): number {
+    return this.revisionValue;
   }
 
   get size(): number {
@@ -278,6 +295,8 @@ export class EventLogStore {
       this.replaceAll([], 0n, 0n);
       this.older = hasOlder;
       this.coverageValue = coverage;
+      this.lastPrependLimitReached = false;
+      this.revisionValue += 1;
       return;
     }
 
@@ -307,6 +326,7 @@ export class EventLogStore {
     this.older = hasOlder;
     this.coverageValue = coverage;
     this.trimWindow();
+    this.revisionValue += 1;
   }
 
   /**
@@ -354,6 +374,7 @@ export class EventLogStore {
     if (appliedEvents.length > 0) {
       if (wasEmpty) this.windowStartSeq = appliedEvents[0]!.seq;
       this.trimWindow();
+      this.revisionValue += 1;
     }
     if (gap) {
       onGap?.(gap);
@@ -375,10 +396,12 @@ export class EventLogStore {
     if (this.validateEvents) for (const event of list) validateConversationEvent(event);
 
     if (this.events.length === 0) {
+      const previousOlder = this.older;
       const result = this.appendEvents(list);
       if (result.gap) throw result.gap;
       this.older = hasMore || this.older;
       this.lastPrependLimitReached = false;
+      if (this.older !== previousOlder && result.applied === 0) this.revisionValue += 1;
       return { applied: result.applied, duplicate: result.duplicate, limitReached: false };
     }
 
@@ -420,6 +443,7 @@ export class EventLogStore {
       }
     }
 
+    const previousOlder = this.older;
     const trim = this.trimWindow();
     const limitReached = trim.earlierEvicted;
     // When the earlier budget evicted the page we just prepended, the window
@@ -427,6 +451,7 @@ export class EventLogStore {
     // button whose clicks silently do nothing.
     this.older = limitReached ? false : hasMore;
     this.lastPrependLimitReached = limitReached;
+    if (fresh.length > 0 || this.older !== previousOlder) this.revisionValue += 1;
     return { applied: fresh.length, duplicate, limitReached };
   }
 
@@ -435,6 +460,7 @@ export class EventLogStore {
     this.replaceAll([], 0n, 0n);
     this.older = false;
     this.coverageValue = undefined;
+    this.revisionValue += 1;
   }
 
   private replaceAll(events: ConversationEvent[], baseSeq: bigint, windowStartSeq: bigint): void {

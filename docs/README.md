@@ -8,53 +8,46 @@ process on each machine you own runs Codex CLI, Claude Code, DeepSeek Harness
 (DSH) or ACP agents; the web client is served by the server at its origin root,
 with optional desktop and Android shells.
 
-**Status: 0.1.1 preview, protocol v2.** Interfaces and deployment details can
+**Status: 0.1.2 preview, protocol v2.** Interfaces and deployment details can
 still change, and the source tree is the authoritative reference when a document
 drifts.
 
-The [0.1.1 release notes](releases/v0.1.1.md) describe the current release; the
+The [0.1.2 release notes](releases/v0.1.2.md) describe the current release; the
 [changelog](CHANGELOG.md) records released and unreleased changes. The root
 [README](../README.md) and [README.en.md](../README.en.md) are concise quick
 starts. This directory is the long-form reference set, grouped below by the
 task you are trying to finish.
 
-## What the preview currently implements
+## What this preview covers
 
 - **Clients and distribution.** The server serves the web client at its origin
   root. Windows/macOS desktop shells bundle a Connector sidecar; the Android
   shell has no sidecar and loads the server's web client. Official packages
   default to the hosted instance at <https://aw.wkcaeser.top> and can be
-  repointed on the Connect screen. Android Google sign-in returns to the app
-  through a PKCE deep link (`waystation://oauth/callback`), and Android file
-  downloads use the system save-as picker.
-- **Web client.** It embeds vendored DeepSeek Harness Web `0.3.0-rc.3` (28
-  browser packages plus the single Vite shell) under `src/apps/client/vendor/dsh`.
-  `scripts/vendor-dsh.mjs` re-mirrors that tree and applies the recorded patches;
-  the first-screen gzip budget is 2 MB and `scripts/aw-boot-audit.mjs` checks a
-  built client's boot entries and mounts. AW adapts the DSH 0.3 session contract
-  (history loading and deferred `consumeOlder`, retain facets, pending-submission
-  attachments, `remote.$stream`/`sessionStatus`, `toolResults`, session events
-  and Cordis 4.2 session scope) and keeps its own searchable model picker, with
-  provider groups and a bottom sheet on phones. Codex choices come from the
-  selected Host's local CLI. AW brands the sidebar and new-session hero through
-  stock slots; a guarded chat build overlay supplies the AW glyph during
-  active reasoning while retaining the stock status and timer. See the
-  [feature inventory](DSH_WEB_FEATURES.md).
-- **Files and links.** Markdown file links (`fileMention`/`fileLink` buttons and
-  `dsh-resource://file/...` resources) open AW's preview panel backed by
-  `/api/file`: text or images, relative paths resolved from the session working
-  directory, line targeting, Download, and mobile-responsive width. Host file
-  downloads stream through `/api/file` and the Connector; Android uses its
-  save-as picker. External http(s) links open a new browser tab/window in the
-  web client and, on desktop and Android, go through the Tauri opener plugin's
-  `open_url` command to the system default browser (remote capability scoped to
-  `http://`/`https://`), never inside the WebView.
-- **DSH bridge.** `turn/start` and `turn/end` are explicit turn boundaries;
-  failed turns retain their error (for example `429 RATE_LIMIT`), and synthetic
-  or continuation turns without a human user message start their own turn. The
-  Server re-materializes a window that receives events after a closed turn's
-  `turn/end`, and the Connector keeps fresh item ordinals while carrying over
-  old revisions during a DSH cache rebuild.
+  repointed on the Connect screen. Desktop installers are unsigned; the Android
+  APK is a preview build signed with the project preview (debug) key, and v0.1.2
+  uses a different key from v0.1.1, so uninstall the old APK before upgrading.
+  See [Desktop](desktop.md) and [Android](android.md).
+- **Server, Connector, and sessions.** Native agent session stores stay
+  authoritative; the Connector discovers them and relays commands and older
+  history on demand. PostgreSQL is required, Redis is optional, attachments use
+  local disk, and one server process serves one deployment. See
+  [Architecture](architecture.md) and [Operations](operations.md).
+- **Accounts, security, and audit.** Access tokens and realtime connections are
+  bound to a device and stop working when it is revoked. The server records a
+  best-effort, user-scoped audit log, pruned by `WAYSTATION_AUDIT_RETENTION`;
+  there is no administrator-wide view, and failed-login rows are not listable.
+  Session search covers metadata only. See [Security](security.md).
+- **Web client and embedded DSH Web.** The web client embeds the vendored
+  DeepSeek Harness Web `0.3.0-rc.3` tree and adds browser push settings, session
+  search, `/s/<id>` URL sync, and the AW-owned model/Harness picker. See the
+  [embedded DSH Web feature inventory](DSH_WEB_FEATURES.md) and
+  [Development](development.md) for builds and vendoring.
+- **Build and checks.** `make check` covers repository checks, the vendored DSH
+  integrity manifest, the first-screen budget gate, version and protocol drift,
+  Go tests/vet and TypeScript tests; `make test-race` runs the Go race suite.
+  The full Playwright suite is manual on the self-hosted `waystation-e2e`
+  runner. See [Development](development.md).
 
 ## Start here
 
@@ -65,7 +58,7 @@ task you are trying to finish.
 | Pair a machine and run an agent on it | [Getting started](getting-started.md) |
 | Build or use the desktop app | [Desktop app](desktop.md) |
 | Build or use the Android app | [Android app](android.md) |
-| Find downloads and upgrade instructions | [0.1.1 release notes](releases/v0.1.1.md) |
+| Find downloads and upgrade instructions | [0.1.2 release notes](releases/v0.1.2.md) |
 
 ## Run and operate
 
@@ -109,9 +102,11 @@ is no cluster mode: see [Operations](operations.md#single-instance).
 - The web client is Chinese-first (zh-CN) with an English locale available.
   The project architecture, client feature inventory, upgrade checklist, and
   Change Log are maintained in both languages.
-- Desktop installers are unsigned. The Android APK produced by CI is signed
-  with the repository's shared preview (debug) keystore; it is for
-  preview/testing only, not a production-signed release. There is no iOS build.
+- Desktop installers are unsigned. The Android APK produced by CI is a preview
+  build signed with the project preview (debug) key; it is for preview/testing
+  only, not a production-signed release. v0.1.2 uses a different Android signing
+  key from v0.1.1, so uninstall the v0.1.1 APK before installing this one. There
+  is no iOS build.
 - The server serves the web client at its origin, so server/web updates need no
   client reinstall. The desktop package bundles a Connector sidecar and needs
   reinstalling only when that sidecar or the native shell changes; the Android
@@ -122,6 +117,10 @@ is no cluster mode: see [Operations](operations.md#single-instance).
 - Attachments use local disk only; object storage is not implemented.
 - One server process per deployment; realtime state, hand-off codes and push
   delivery are in-process.
+- The audit log lives in PostgreSQL and is included in database backups; it has
+  no export job, rows older than `WAYSTATION_AUDIT_RETENTION` are pruned,
+  failed-login rows are not visible through the API, and session search covers
+  metadata only, not transcript content.
 
 ## Project policies
 

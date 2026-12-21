@@ -55,9 +55,6 @@ func (s *Server) serveConnectorWS(w http.ResponseWriter, r *http.Request) {
 		token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	}
 	if token == "" {
-		token = r.URL.Query().Get("token")
-	}
-	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "connector token required", false, "")
 		return
 	}
@@ -75,12 +72,20 @@ func (s *Server) serveConnectorWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(int64(s.cfg.MaxFrameBytes))
-	defer ws.Close(websocket.StatusNormalClosure, "closed")
+	// serveConnectorWSV2 closes the socket asynchronously through the connector
+	// connection's RemoveConnector path, or synchronously on a handshake error
+	// before a connection is registered. A second outer defer Close would wait
+	// for the async close handshake and keep this handler blocked.
 	s.serveConnectorWSV2(r.Context(), ws, connector, device)
 }
 
 func (s *Server) handleClientCommand(ctx context.Context, c *clientConnV2, cmd *waystationv2.CommandFrame, requestID string) {
 	ctx = frameContext(ctx, requestID)
+	if err := s.revalidateClientAuth(ctx, c, true); err != nil {
+		c.enqueueError(requestID, "unauthorized", "authentication expired", false)
+		c.close(websocket.StatusPolicyViolation, "authentication expired")
+		return
+	}
 	if !s.allowCommandRateLimit(ctx, c, requestID) {
 		return
 	}
@@ -154,6 +159,13 @@ func (s *Server) handleClientCommand(ctx context.Context, c *clientConnV2, cmd *
 	if !created {
 		s.handleExistingCommand(ctx, c, record, hostID, sessionID, kind, payload, cmd.GetClientMessageId(), requestID)
 		return
+	}
+	// Audit the accepted command from its metadata only; payloads may contain
+	// prompt text or attachments and are never copied into the audit log.
+	if action := auditActionForCommand(kind); action != "" {
+		s.auditConn(ctx, c, c.userID, action, "command", record.ID, map[string]any{
+			"commandId": record.ID, "kind": kind, "hostId": hostID, "sessionId": sessionID,
+		})
 	}
 	if s.metrics != nil {
 		s.metrics.CommandsCreated.WithLabelValues(kind).Inc()

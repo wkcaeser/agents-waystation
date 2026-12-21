@@ -275,7 +275,20 @@ func NewProvisionalAssistantDeltaEvent(harnessKind, sessionID, turnID, stepID, a
 
 // NewAssistantMessageEvent builds the settlement of one step's assistant output.
 func NewAssistantMessageEvent(harnessKind, sessionID, messageKey, turnKey, stepKey, attemptID string, content []*waystationv2.ContentBlock, usage *waystationv2.TokenUsage, interrupted bool, stopReason string, ordinal string, ts int64) *waystationv2.ConversationEvent {
-	event := newEvent(nativeEventID(harnessKind, sessionID, "assistant:"+messageKey), EventAssistantMessage, ts,
+	return newAssistantMessageEvent(harnessKind, sessionID, messageKey, messageKey, turnKey, stepKey, attemptID, content, usage, interrupted, stopReason, ordinal, ts)
+}
+
+// NewAssistantMessagePartEvent builds one split part of an assistant
+// settlement. eventKey distinguishes the part's event id while messageKey is
+// the logical streamed message identity; part0 therefore keeps the unsplit
+// message id so streamed deltas settle in place instead of leaving a dangling
+// streaming bubble.
+func NewAssistantMessagePartEvent(harnessKind, sessionID, eventKey, messageKey, turnKey, stepKey, attemptID string, content []*waystationv2.ContentBlock, usage *waystationv2.TokenUsage, interrupted bool, stopReason string, ordinal string, ts int64) *waystationv2.ConversationEvent {
+	return newAssistantMessageEvent(harnessKind, sessionID, eventKey, messageKey, turnKey, stepKey, attemptID, content, usage, interrupted, stopReason, ordinal, ts)
+}
+
+func newAssistantMessageEvent(harnessKind, sessionID, eventKey, messageKey, turnKey, stepKey, attemptID string, content []*waystationv2.ContentBlock, usage *waystationv2.TokenUsage, interrupted bool, stopReason string, ordinal string, ts int64) *waystationv2.ConversationEvent {
+	event := newEvent(nativeEventID(harnessKind, sessionID, "assistant:"+eventKey), EventAssistantMessage, ts,
 		&waystationv2.EventBody{Event: &waystationv2.EventBody_AssistantMessage{AssistantMessage: &waystationv2.AssistantMessage{Content: content, Usage: usage, Interrupted: interrupted, StopReason: stopReason}}})
 	event.TurnId = nativeTurnID(harnessKind, sessionID, turnKey)
 	event.StepId = nativeStepID(harnessKind, sessionID, stepKey)

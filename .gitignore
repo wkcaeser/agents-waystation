@@ -28,8 +28,8 @@ htmlcov/
 node_modules/
 .next/
 out/
-dist/
-dist-dev/
+/dist/
+/dist-dev/
 build/
 coverage/
 *.tsbuildinfo

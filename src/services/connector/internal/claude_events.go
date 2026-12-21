@@ -114,9 +114,10 @@ func claudeSessionEvents(session *ParsedSession, ctx converterContext) ([]*Event
 		synth = append(synth, *converted)
 	}
 	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "claude"), session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 
@@ -139,7 +140,12 @@ func claudeSynthItem(item ParsedItem, lastTS int64, renderedAssistant map[string
 		}
 		switch role {
 		case "user":
-			return &SynthItem{Kind: SynthUser, TS: ts, Ordinal: ordinal, Blocks: blocks, LocalAssets: assets}, ts
+			return &SynthItem{
+				Kind: SynthUser, TS: ts, Ordinal: ordinal,
+				Blocks: blocks, LocalAssets: assets,
+				NativeIdentity: strings.TrimSpace(item.ItemID),
+				TurnKey:        claudeTurnKey(item.ItemID),
+			}, ts
 		case "assistant":
 			// Keep the parsed item id as the message identity: existing
 			// transcripts already published rows under these ids, and the
@@ -147,6 +153,7 @@ func claudeSynthItem(item ParsedItem, lastTS int64, renderedAssistant map[string
 			return &SynthItem{
 				Kind: SynthAssistantText, TS: ts, Ordinal: ordinal,
 				Blocks: blocks, LocalAssets: assets, MessageKey: item.ItemID,
+				StepKey: claudeMessageStepKey(payload.MessageID),
 			}, ts
 		default:
 			// Unknown roles are not conversation bubbles; keep the native
@@ -172,6 +179,7 @@ func claudeSynthItem(item ParsedItem, lastTS int64, renderedAssistant map[string
 		return &SynthItem{
 			Kind: SynthAssistantReasoning, TS: ts, Ordinal: ordinal,
 			Blocks: []*waystationv2.ContentBlock{block}, MessageKey: item.ItemID,
+			StepKey: claudeMessageStepKey(messageID),
 		}, ts
 	case "tool_call":
 		var payload claudeEventToolCallPayload
@@ -183,6 +191,7 @@ func claudeSynthItem(item ParsedItem, lastTS int64, renderedAssistant map[string
 		// native time (or the session fallback) so ts stays positive.
 		return &SynthItem{
 			Kind: SynthToolCall, TS: lastTS, Ordinal: ordinal,
+			StepKey: claudeMessageStepKey(payload.MessageID),
 			ToolCall: SynthToolCallInfo{
 				CallID:    payload.CallID,
 				Name:      payload.ToolName,
@@ -330,8 +339,28 @@ func claudeUnknownSynthItem(item ParsedItem, nativeType string, ts int64) *Synth
 	}
 	return &SynthItem{
 		Kind: SynthUnknown, TS: ts, Ordinal: stableOrdinal(int64(item.Ordinal)),
-		NativeType: nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
+		NativeIdentity: strings.TrimSpace(item.ItemID),
+		NativeType:     nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
 	}
+}
+
+// claudeTurnKey anchors a user-opened turn to the native transcript item id.
+func claudeTurnKey(itemID string) string {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return ""
+	}
+	return "claude_turn:" + itemID
+}
+
+// claudeMessageStepKey groups the reasoning/text/tool rows of one Claude model
+// response (shared message.id) in one step. Empty keeps positional grouping.
+func claudeMessageStepKey(messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return ""
+	}
+	return "claude_msg:" + messageID
 }
 
 // claudeEventBlocks maps parsed message blocks to wire blocks and records local

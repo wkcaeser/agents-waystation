@@ -15,6 +15,7 @@ const (
 	rateLimitScopeLogin         = "auth.login"
 	rateLimitScopeRegister      = "auth.register"
 	rateLimitScopeRefresh       = "auth.refresh"
+	rateLimitScopeLogout        = "auth.logout"
 	rateLimitScopeAppOAuthToken = "auth.app_oauth_token"
 	rateLimitScopeEmailVerify   = "auth.email_verify"
 	rateLimitScopeEmailResend   = "auth.email_resend"
@@ -41,6 +42,7 @@ type rateLimitRules struct {
 	Login         rateLimitRule
 	Register      rateLimitRule
 	Refresh       rateLimitRule
+	Logout        rateLimitRule
 	AppOAuthToken rateLimitRule
 	EmailVerify   rateLimitRule
 	EmailResend   rateLimitRule
@@ -58,6 +60,7 @@ func defaultRateLimitRules() rateLimitRules {
 		Login:         rateLimitRule{Limit: 10, Window: time.Minute},
 		Register:      rateLimitRule{Limit: 5, Window: 10 * time.Minute},
 		Refresh:       rateLimitRule{Limit: 60, Window: time.Minute},
+		Logout:        rateLimitRule{Limit: 30, Window: time.Minute},
 		AppOAuthToken: rateLimitRule{Limit: 30, Window: time.Minute},
 		EmailVerify:   rateLimitRule{Limit: 20, Window: time.Minute},
 		EmailResend:   rateLimitRule{Limit: 3, Window: 10 * time.Minute},
@@ -78,18 +81,73 @@ type rateLimitDecision struct {
 	RetryAfter time.Duration
 }
 
+const (
+	defaultRateLimitRedisTimeout    = 200 * time.Millisecond
+	defaultRateLimitBreakerCooldown = 5 * time.Second
+)
+
+// rateLimitRemoteStore is the Redis-backed fixed-window counter used by the
+// rate limiter. It is an interface so tests can inject slow/failing stores.
+type rateLimitRemoteStore interface {
+	Enabled() bool
+	IncrWindow(ctx context.Context, key string, window time.Duration) (int64, time.Duration, error)
+}
+
 type rateLimiter struct {
-	cache   *Cache
+	cache   rateLimitRemoteStore
 	enabled bool
 	memory  *memoryRateLimiter
 	now     func() time.Time
+	// redisTimeout bounds one Redis round trip; breakerCooldown is how long the
+	// in-memory fallback is used after a Redis failure before probing again.
+	redisTimeout    time.Duration
+	breakerCooldown time.Duration
+	breakerMu       sync.Mutex
+	breakerOpenTill time.Time
 }
 
 func newRateLimiter(cache *Cache, enabled bool) *rateLimiter {
-	return &rateLimiter{
-		cache: cache, enabled: enabled, memory: newMemoryRateLimiter(defaultRateLimitMemoryEntries),
-		now: time.Now,
+	limiter := &rateLimiter{
+		enabled: enabled, memory: newMemoryRateLimiter(defaultRateLimitMemoryEntries),
+		now: time.Now, redisTimeout: defaultRateLimitRedisTimeout,
+		breakerCooldown: defaultRateLimitBreakerCooldown,
 	}
+	if cache != nil {
+		limiter.cache = cache
+	}
+	return limiter
+}
+
+func (l *rateLimiter) currentTime() time.Time {
+	if l != nil && l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+// redisCircuitClosed reports whether a Redis attempt is allowed right now. Once
+// a call fails the breaker stays open for breakerCooldown, then permits a probe
+// so a recovered Redis is used again.
+func (l *rateLimiter) redisCircuitClosed() bool {
+	l.breakerMu.Lock()
+	defer l.breakerMu.Unlock()
+	return l.breakerOpenTill.IsZero() || !l.currentTime().Before(l.breakerOpenTill)
+}
+
+func (l *rateLimiter) markRedisFailure() {
+	cooldown := l.breakerCooldown
+	if cooldown <= 0 {
+		cooldown = defaultRateLimitBreakerCooldown
+	}
+	l.breakerMu.Lock()
+	l.breakerOpenTill = l.currentTime().Add(cooldown)
+	l.breakerMu.Unlock()
+}
+
+func (l *rateLimiter) markRedisSuccess() {
+	l.breakerMu.Lock()
+	l.breakerOpenTill = time.Time{}
+	l.breakerMu.Unlock()
 }
 
 // allow uses Redis when available and a bounded in-memory fallback otherwise.
@@ -100,16 +158,28 @@ func (l *rateLimiter) allow(ctx context.Context, scope, key string, rule rateLim
 		return rateLimitDecision{Allowed: true, Limit: rule.Limit}
 	}
 	redisKey := "rl:" + scope + ":" + key
-	if l.cache != nil && l.cache.Enabled() {
-		count, retryAfter, err := l.cache.IncrWindow(ctx, redisKey, rule.Window)
+	if l.cache != nil && l.cache.Enabled() && l.redisCircuitClosed() {
+		timeout := l.redisTimeout
+		if timeout <= 0 {
+			timeout = defaultRateLimitRedisTimeout
+		}
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		count, retryAfter, err := l.cache.IncrWindow(callCtx, redisKey, rule.Window)
+		cancel()
 		if err == nil {
+			l.markRedisSuccess()
 			return rateLimitDecisionFor(count, retryAfter, rule)
+		}
+		// A caller-cancelled request is not evidence that Redis is down; only
+		// trip the breaker when the parent context is still alive.
+		if ctx.Err() == nil {
+			l.markRedisFailure()
 		}
 	}
 	retryAfter := rule.Window
 	count := int64(0)
 	if l.memory != nil {
-		count, retryAfter = l.memory.incr(redisKey, rule.Window, l.now())
+		count, retryAfter = l.memory.incr(redisKey, rule.Window, l.currentTime())
 	}
 	return rateLimitDecisionFor(count, retryAfter, rule)
 }
@@ -272,14 +342,19 @@ func (s *Server) allowCommandRateLimit(ctx context.Context, c *clientConnV2, req
 // clientIP returns the peer address by default. X-Forwarded-For is honored
 // only when WAYSTATION_TRUST_PROXY is explicitly enabled, and only for valid
 // IP literals; otherwise an attacker could rotate the rate-limit key at will.
+// The deployment contract is one trusted reverse proxy that appends the real
+// peer address to any client-supplied X-Forwarded-For value. Only the rightmost
+// hop is therefore trusted: a spoofed leftmost value can never select the
+// rate-limit key or audit IP.
 func (s *Server) clientIP(r *http.Request) string {
 	if r == nil {
 		return "unknown"
 	}
 	if s.cfg.TrustProxy {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			first := strings.TrimSpace(strings.Split(forwarded, ",")[0])
-			if ip := net.ParseIP(first); ip != nil {
+			parts := strings.Split(forwarded, ",")
+			rightmost := strings.TrimSpace(parts[len(parts)-1])
+			if ip := net.ParseIP(rightmost); ip != nil {
 				return ip.String()
 			}
 		}

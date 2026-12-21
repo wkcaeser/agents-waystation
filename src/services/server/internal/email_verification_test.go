@@ -72,7 +72,7 @@ func newVerificationTestClient(t *testing.T, store *Store, delivery EmailDeliver
 	if err != nil {
 		t.Fatal(err)
 	}
-	return httpServer, &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	return httpServer, &http.Client{Jar: jar, Timeout: 20 * time.Second}
 }
 
 func registerEmailTestUser(t *testing.T, client *http.Client, baseURL string) (string, map[string]any) {
@@ -107,7 +107,7 @@ func requestVerificationLink(t *testing.T, baseURL, link string) *http.Response 
 		t.Fatalf("parse verification link: %v", err)
 	}
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: 20 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

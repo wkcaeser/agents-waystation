@@ -329,7 +329,8 @@
         window.location.href = target;
       }
 
-      async function startBrowserGoogleSignIn(platform) {
+      async function startBrowserGoogleSignIn(platform, navSeq) {
+        var nav = navSeq === undefined ? ++navigationSeq : navSeq;
         var origin = server.replace(/\/+$/, '');
         if (!origin) {
           showMessage('请先填写服务器地址。');
@@ -344,9 +345,17 @@
           showMessage('无法初始化 Google 登录，请重试。');
           return;
         }
+        if (nav !== navigationSeq) return;
         storageSet(OAUTH_PKCE_KEY, JSON.stringify({
           v: 1, verifier: verifier, state: state, server: origin, at: Date.now()
         }));
+        // Remember the server before the user leaves for the browser, so the
+        // desktop shell's navigation trust and the Connector monitor already
+        // see the target server when the callback returns. An older shell
+        // without the command keeps working because the exchange below also
+        // retries the save.
+        try { await rememberServerOnHost(origin); } catch (_) {}
+        if (nav !== navigationSeq) return;
         showGoogleFallback(platform);
         var target = origin + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform) +
           '&redirect_uri=' + encodeURIComponent(OAUTH_CALLBACK_URI) +
@@ -389,6 +398,11 @@
       }
 
       async function onOAuthCallback(rawUrl) {
+        // Every callback (valid, invalid, or access_denied) supersedes any
+        // previous exchange and any pending login/register/auto-resume chain.
+        cancelAutoContinue();
+        var seq = ++oauthExchangeSeq;
+        var nav = navigationSeq;
         var payload = parseOAuthCallbackUrl(rawUrl);
         if (!payload) {
           showCredentials();
@@ -402,8 +416,6 @@
             : ('Google 登录失败：' + (payload.description || payload.error)));
           return;
         }
-        cancelAutoContinue();
-        var seq = ++oauthExchangeSeq;
         var pending = readPendingPkce();
         if (!pending) {
           showCredentials();
@@ -449,15 +461,22 @@
               code_verifier: pending.verifier
             })
           });
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           var body = await response.json().catch(function () { return {}; });
-          if (seq !== oauthExchangeSeq) return;
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           if (!response.ok) throw new Error(tokenErrorText(body, response.status));
           if (!body.next) throw new Error('服务器没有返回登录地址');
           storageSet(SERVER_KEY, pendingServer);
-          rememberServerOnHost(pendingServer);
+          try {
+            await rememberServerOnHost(pendingServer);
+          } catch (error) {
+            if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
+            throw new Error('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           window.location.href = pendingServer + body.next;
         } catch (error) {
-          if (seq !== oauthExchangeSeq) return;
+          if (seq !== oauthExchangeSeq || nav !== navigationSeq) return;
           showCredentials();
           showGoogleFallback(shellPlatform());
           showMessage('Google 登录未完成：' + (error && error.message ? error.message : String(error)));
@@ -470,35 +489,71 @@
         return true;
       };
 
-      // Loopback/LAN servers are reached over plain http; anything public
-      // defaults to https so a typed bare host never lands on the http->https
-      // redirect (which turns a login POST into a GET and drops the form).
-      function isLocalHost(value) {
-        var host = String(value || '').split('/')[0].split(':')[0].toLowerCase();
-        if (!host) return false;
-        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') return true;
-        if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true;
-        if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)) return true;
-        if (/\.local$/.test(host) || /\.lan$/.test(host)) return true;
-        return false;
+      // Plain http is allowed only for the two loopback spellings used for
+      // local servers (localhost and 127.0.0.1). Anything
+      // else, including LAN addresses and other loopback aliases, must use
+      // https so credentials and session cookies never cross a network in
+      // cleartext. Android's network security config also permits only its
+      // app-local tauri.localhost asset origin for the bundled pages.
+      function isLoopbackHost(value) {
+        var raw = String(value || '').trim().toLowerCase();
+        if (!raw) return false;
+        var host = raw;
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
+          try { host = new URL(host).hostname; } catch (_) { return false; }
+        } else {
+          var slash = host.indexOf('/');
+          if (slash >= 0) host = host.slice(0, slash);
+          var at = host.lastIndexOf('@');
+          if (at >= 0) host = host.slice(at + 1);
+          if (host.charAt(0) === '[') {
+            var close = host.indexOf(']');
+            if (close >= 0) host = host.slice(0, close + 1);
+          } else {
+            var colon = host.indexOf(':');
+            if (colon >= 0 && host.indexOf(':', colon + 1) < 0) host = host.slice(0, colon);
+          }
+        }
+        host = host.replace(/^\[|\]$/g, '');
+        return host === 'localhost' || host === '127.0.0.1';
       }
 
-      // Keep the existing normalization: only http(s), no credentials, no
-      // query/fragment, trailing slashes trimmed.
+      // Bare hosts default to https except loopback, so a typed hostname never
+      // lands on an http->https redirect (which would turn a login POST into a
+      // GET and drop the form).
       function normalize(raw) {
         var value = (raw || '').trim();
         if (!value) return '';
         if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-          value = (isLocalHost(value) ? 'http://' : 'https://') + value;
+          value = (isLoopbackHost(value) ? 'http://' : 'https://') + value;
         }
         var url;
         try { url = new URL(value); } catch (_) { return ''; }
         if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
         if (!url.hostname) return '';
         if (url.username || url.password) return '';
+        if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) return '';
         url.hash = ''; url.search = '';
         var path = url.pathname.replace(/\/+$/, '');
         return url.origin + path;
+      }
+
+      // Explains why a typed address was rejected; normalize() folds the same
+      // rules into the empty-string invalid result used by stored values.
+      function serverAddressError(raw) {
+        var value = (raw || '').trim();
+        if (!value) return '请先填写服务器地址。';
+        var probe = /^[a-z][a-z0-9+.-]*:\/\//i.test(value)
+          ? value
+          : (isLoopbackHost(value) ? 'http://' : 'https://') + value;
+        var url;
+        try { url = new URL(probe); } catch (_) { return '请输入有效的服务器地址。'; }
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return '请输入有效的 http(s) 服务器地址。';
+        if (!url.hostname || url.username || url.password) return '请输入有效的 http(s) 服务器地址。';
+        if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+          return '非本机服务器必须使用 https://（仅 localhost、127.0.0.1 允许 http://，用于本机测试）。';
+        }
+        return '';
       }
 
       function platformDefault() {
@@ -567,31 +622,63 @@
         if (browser) browser.dataset.platform = platform;
       }
 
-      function openGoogleBrowser() {
+      function openGoogleBrowser(navSeq) {
+        var nav = navSeq === undefined ? navigationSeq : navSeq;
         var fallback = document.getElementById('googleFallback');
         var platform = (fallback && fallback.dataset && fallback.dataset.platform) || shellPlatform();
         var target = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
         hostInvoke('open_external', { url: target }).catch(function () {
+          if (nav !== navigationSeq) return;
           window.location.href = target;
         });
         showMessage('已打开浏览器，完成 Google 授权后把页面上的 8 位登录码填到下面。', true);
       }
 
-      function submitGoogleCode() {
+      async function submitGoogleCode() {
         var input = document.getElementById('googleCode');
         var code = (input && input.value ? input.value : '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
         if (code.length < 8) {
           showMessage('请输入浏览器页面上的 8 位登录码。');
           return;
         }
+        var nav = ++navigationSeq;
+        googleAttemptNav = 0;
         storageSet(SERVER_KEY, server);
-        rememberServerOnHost(server);
+        try {
+          await rememberServerOnHost(server);
+        } catch (error) {
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          return;
+        }
+        if (nav !== navigationSeq) return;
         window.location.href = server.replace(/\/+$/, '') + '/auth/app/boot?code=' + encodeURIComponent(code);
       }
 
-      var googleBusy = false;
+      var googleAttemptNav = 0;
+      function finishGoogleAttempt(nav) {
+        if (googleAttemptNav === nav) googleAttemptNav = 0;
+      }
 
-      async function signInWithGoogle(platform) {
+      async function signInWithGoogle(platform, navSeq) {
+        if (navSeq === undefined && googleAttemptNav !== 0) return;
+        var nav = navSeq === undefined ? ++navigationSeq : navSeq;
+        if (googleAttemptNav !== 0 && googleAttemptNav !== nav) return;
+        googleAttemptNav = nav;
+        try {
+          await rememberServerOnHost(server);
+        } catch (error) {
+          finishGoogleAttempt(nav);
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          return;
+        }
+        if (nav !== navigationSeq) {
+          finishGoogleAttempt(nav);
+          return;
+        }
         var nativeClientId = platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID;
         // The desktop plugin's token exchange needs the installed-app client
         // secret; without both identifiers the browser hand-off is the only
@@ -602,14 +689,36 @@
           // Inside the Android shell the browser hand-off returns through the
           // waystation:// deep link; anywhere else it stays the legacy code page.
           if (platform === 'android' && hostInvokeAvailable()) {
-            await startBrowserGoogleSignIn(platform);
+            await startBrowserGoogleSignIn(platform, nav);
+            finishGoogleAttempt(nav);
             return;
           }
+          if (hostInvokeAvailable()) {
+            // Never navigate the desktop shell's embedded WebView to Google:
+            // the content webview stays on the configured server and Google
+            // refuses embedded OAuth anyway. Use the system browser and the
+            // 8-character code hand-back.
+            if (nav !== navigationSeq) {
+              finishGoogleAttempt(nav);
+              return;
+            }
+            showGoogleFallback(platform);
+            openGoogleBrowser(nav);
+            finishGoogleAttempt(nav);
+            return;
+          }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
+          finishGoogleAttempt(nav);
           window.location.href = server.replace(/\/+$/, '') + '/api/v1/auth/google/start?app=' + encodeURIComponent(platform);
           return;
         }
-        if (googleBusy) return;
-        googleBusy = true;
+        if (nav !== navigationSeq || googleAttemptNav !== nav) {
+          finishGoogleAttempt(nav);
+          return;
+        }
         showMessage('正在打开 Google 登录…', true);
         var payload = {
           clientId: platform === 'android' ? GOOGLE_ANDROID_CLIENT_ID : GOOGLE_DESKTOP_CLIENT_ID,
@@ -629,6 +738,10 @@
             var nativeMessage = nativeError && nativeError.message ? nativeError.message : String(nativeError);
             throw new Error('NATIVE ' + nativeMessage);
           }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
           var idToken = tokens && tokens.idToken;
           if (!idToken) throw new Error('Google 没有返回 ID token');
           var response = await fetch(server.replace(/\/+$/, '') + '/api/v1/auth/google/native', {
@@ -637,14 +750,28 @@
             body: JSON.stringify({ idToken: idToken, platform: platform })
           });
           var body = await response.json().catch(function () { return {}; });
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
           if (!response.ok) throw new Error(googleErrorText(body));
           if (!body.next) throw new Error('服务器没有返回登录地址');
           storageSet(SERVER_KEY, server);
-          rememberServerOnHost(server);
+          try {
+            await rememberServerOnHost(server);
+          } catch (error) {
+            throw new Error('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          if (nav !== navigationSeq) {
+            finishGoogleAttempt(nav);
+            return;
+          }
+          finishGoogleAttempt(nav);
           window.location.href = body.next;
         } catch (error) {
           console.error('Google sign-in failed', error);
-          googleBusy = false;
+          finishGoogleAttempt(nav);
+          if (nav !== navigationSeq) return;
           var reason = error && error.message ? error.message : String(error);
           showGoogleFallback(platform);
           if (/^NATIVE /.test(reason)) {
@@ -657,12 +784,11 @@
             // ROM, missing OAuth client). On Android the browser hand-off now
             // returns by itself through the PKCE deep link.
             if (platform === 'android') {
-              googleBusy = false;
-              await startBrowserGoogleSignIn(platform);
+              await startBrowserGoogleSignIn(platform, nav);
               return;
             }
             showMessage('App 内 Google 登录不可用，已为你打开浏览器登录；授权完把页面上的 8 位登录码填回来即可。', true);
-            openGoogleBrowser();
+            openGoogleBrowser(nav);
             return;
           }
           showMessage('Google 登录未完成：' + reason);
@@ -684,12 +810,39 @@
       }
       // The desktop shell keeps the last server in its settings so a later
       // launch reopens it directly even after a crash; Android reuses the
-      // localStorage address below.
+      // localStorage address below. Resolves only once the shell has stored
+      // it, so navigation cannot race the trust update.
       function rememberServerOnHost(serverUrl) {
-        if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
-          try {
-            window.__TAURI_INTERNALS__.invoke('remember_server', { serverUrl: serverUrl }).catch(function () {});
-          } catch (_) {}
+        if (!hostInvokeAvailable()) return Promise.resolve();
+        try {
+          return Promise.resolve(hostInvoke('remember_server', { serverUrl: serverUrl }));
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      }
+      // Runtime-only resume grant for the content WebView. The shell allows
+      // automatic resume only for a server the user explicitly saved on this
+      // page (saveAddress) or already remembered via remember_server. It is
+      // never persisted as the configured server by itself.
+      function rememberResumeServerOnHost(serverUrl) {
+        if (!hostInvokeAvailable()) return Promise.resolve();
+        try {
+          return Promise.resolve(hostInvoke('remember_resume_server', { serverUrl: serverUrl })).catch(function () {});
+        } catch (_) {
+          return Promise.resolve();
+        }
+      }
+      // Runtime-only navigation grant for the shell's content WebView. The
+      // shell only grants it for a server it already knows (configured,
+      // paired, or remembered as the resume target); callers must treat a
+      // rejection as "do not navigate".
+      function authorizeServerNavigation(serverUrl) {
+        if (!hostInvokeAvailable()) return Promise.resolve(true);
+        try {
+          return Promise.resolve(hostInvoke('authorize_navigation', { serverUrl: serverUrl }))
+            .then(function () { return true; }, function () { return false; });
+        } catch (_) {
+          return Promise.resolve(false);
         }
       }
       function showMessage(text, notice) {
@@ -698,22 +851,29 @@
       }
       function clearMessage() { showMessage(''); }
 
-      var saved = normalize(storageGet(SERVER_KEY));
+      var rawSaved = (storageGet(SERVER_KEY) || '').trim();
+      var saved = normalize(rawSaved);
       var query = null;
       try { query = new URLSearchParams(location.search); } catch (_) {}
-      var preset = normalize((query && query.get('server')) || '');
-      // A locally recorded address always wins over the preset/default.
-      var server = saved || preset || platformDefault();
+      // Only the locally recorded address or the platform default is used.
+      // A `?server=` query parameter is deliberately ignored: it must never
+      // prefill, auto-resume, authorize navigation or persist a server.
+      var server = saved || normalize(platformDefault()) || '';
+      var savedAddressRejected = rawSaved !== '' && saved === '';
       var autoContinueTimer = 0;
       var autoLoginWatchdog = 0;
       var autoContinueSeq = 0;
+      var autoContinueActive = false;
+      // Shared navigation generation across login/Google/register/cancel so a
+      // slow async chain cannot navigate over a newer user choice.
+      var navigationSeq = 0;
       // The screen resumes whenever a real address was recorded: the server
       // cookie is the only source of truth for "signed in", so password,
       // native Google and the one-time code are all remembered without this
       // page tracking which method was used. `pick` (the tray's Change server
       // action) and `resume=failed` (the server handed an unauthenticated app
       // window back) keep this screen instead of bouncing to the server again.
-      var hasServer = saved !== '' || preset !== '';
+      var hasServer = saved !== '';
       function queryFlag(name, value) {
         return !!query && query.get(name) === value;
       }
@@ -774,6 +934,9 @@
 
       function cancelAutoContinue() {
         // Invalidate a probe that is still in flight.
+        autoContinueActive = false;
+        navigationSeq += 1;
+        googleAttemptNav = 0;
         autoContinueSeq += 1;
         oauthExchangeSeq += 1;
         if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
@@ -819,7 +982,8 @@
       }
 
       function startAutoContinue() {
-        if (!server || !hasServer || resumeBlocked) { showCredentials(); return; }
+        if (!server || !hasServer || resumeBlocked) { autoContinueActive = false; showCredentials(); return; }
+        autoContinueActive = true;
         showAutoLogin();
         var seq = ++autoContinueSeq;
         autoContinueTimer = setTimeout(function () {
@@ -827,6 +991,7 @@
           resumeReachable(function (reachable) {
             if (seq !== autoContinueSeq) return;
             if (!reachable) {
+              autoContinueActive = false;
               clearWatchdog();
               connecting.hidden = true;
               showCredentials();
@@ -839,8 +1004,21 @@
             // back here with ?resume=failed. `replace` keeps this screen out of
             // the WebView history: a back gesture from the workspace should
             // leave the app, not replay the resume.
-            window.location.replace(server.replace(/\/+$/, '') +
-              '/login?next=%2F&origin=' + encodeURIComponent(selfOrigin()));
+            rememberResumeServerOnHost(server).then(function () {
+              return authorizeServerNavigation(server);
+            }).then(function (authorized) {
+              if (seq !== autoContinueSeq) return;
+              if (!authorized) {
+                autoContinueActive = false;
+                clearWatchdog();
+                connecting.hidden = true;
+                showCredentials();
+                showMessage('无法确认服务器导航授权，请重新登录。', true);
+                return;
+              }
+              window.location.replace(server.replace(/\/+$/, '') +
+                '/login?next=%2F&origin=' + encodeURIComponent(selfOrigin()));
+            });
           });
         }, AUTO_CONTINUE_DELAY_MS);
         // The navigation replaces this document; if we are still here after the
@@ -849,8 +1027,12 @@
         clearWatchdog();
         autoLoginWatchdog = setTimeout(function () {
           autoLoginWatchdog = 0;
-          if (!autoContinueTimer) return;
-          autoContinueTimer = 0;
+          if (!autoContinueActive) return;
+          autoContinueActive = false;
+          // Invalidate any slow remember_resume_server/authorize_navigation
+          // chain and stop the probe timer before showing the password form.
+          autoContinueSeq += 1;
+          if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = 0; }
           connecting.hidden = true;
           showCredentials();
           showMessage('自动登录没有完成，请重新登录。', true);
@@ -859,6 +1041,14 @@
 
       function saveAddress() {
         var raw = (serverInput.value || '').trim();
+        if (raw) {
+          var addressError = serverAddressError(raw);
+          if (addressError) {
+            showMessage(addressError);
+            revealEditor();
+            return;
+          }
+        }
         var normalized = normalize(raw);
         if (raw && !normalized) {
           showMessage('请输入有效的 http(s) 服务器地址。');
@@ -878,17 +1068,22 @@
           server = normalized;
           hasServer = true;
           storageSet(SERVER_KEY, normalized);
+          // Explicit user save: let the shell remember this origin as a valid
+          // auto-resume target. Failure on an older shell is harmless because
+          // remember_server still runs before any normal login/navigation.
+          void rememberResumeServerOnHost(normalized);
           clearMessage();
         }
         renderServer();
         collapseEditor();
       }
 
-      function submitLogin() {
+      async function submitLogin() {
         cancelAutoContinue();
-        var normalized = normalize(serverEditor.hidden ? server : serverInput.value);
+        var rawAddress = serverEditor.hidden ? server : serverInput.value;
+        var normalized = normalize(rawAddress);
         if (!normalized) {
-          showMessage('请输入有效的 http(s) 服务器地址。');
+          showMessage(serverAddressError(rawAddress) || '请输入有效的 http(s) 服务器地址。');
           revealEditor();
           return;
         }
@@ -911,7 +1106,16 @@
         // session, so the next launch resumes through /login. Remembering the
         // account only pre-fills the address for the same server.
         rememberAccount(emailValue, normalized);
-        rememberServerOnHost(normalized);
+        var nav = ++navigationSeq;
+        try {
+          await rememberServerOnHost(normalized);
+        } catch (error) {
+          if (nav === navigationSeq) {
+            showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+          }
+          return;
+        }
+        if (nav !== navigationSeq) return;
         clearMessage();
         loginPost.submit();
       }
@@ -935,7 +1139,13 @@
       cancelConnect.addEventListener('click', cancelAutoContinue);
       login.addEventListener('click', submitLogin);
       var googleBrowser = document.getElementById('googleBrowser');
-      if (googleBrowser) googleBrowser.addEventListener('click', openGoogleBrowser);
+      if (googleBrowser) {
+        googleBrowser.addEventListener('click', function () {
+          cancelAutoContinue();
+          var nav = ++navigationSeq;
+          openGoogleBrowser(nav);
+        });
+      }
       var googleCodeSubmit = document.getElementById('googleCodeSubmit');
       if (googleCodeSubmit) googleCodeSubmit.addEventListener('click', submitGoogleCode);
       var googleCodeInput = document.getElementById('googleCode');
@@ -945,10 +1155,12 @@
         });
       }
       google.addEventListener('click', function () {
+        if (googleAttemptNav !== 0) return;
         cancelAutoContinue();
-        var normalized = normalize(serverEditor.hidden ? server : serverInput.value);
+        var rawAddress = serverEditor.hidden ? server : serverInput.value;
+        var normalized = normalize(rawAddress);
         if (!normalized) {
-          showMessage('请输入有效的 http(s) 服务器地址。');
+          showMessage(serverAddressError(rawAddress) || '请输入有效的 http(s) 服务器地址。');
           revealEditor();
           return;
         }
@@ -956,7 +1168,9 @@
         storageSet(SERVER_KEY, normalized);
         renderServer();
         collapseEditor();
-        signInWithGoogle(shellPlatform());
+        var nav = ++navigationSeq;
+        googleAttemptNav = nav;
+        void signInWithGoogle(shellPlatform(), nav);
       });
 
       function onEnter(event) {
@@ -964,6 +1178,34 @@
       }
       email.addEventListener('keydown', onEnter);
       password.addEventListener('keydown', onEnter);
+
+      register.addEventListener('click', function (event) {
+        cancelAutoContinue();
+        if (!hostInvokeAvailable() || !server) return;
+        event.preventDefault();
+        var nav = ++navigationSeq;
+        storageSet(SERVER_KEY, server);
+        renderServer();
+        void (async function () {
+          try {
+            await rememberServerOnHost(server);
+          } catch (error) {
+            if (nav === navigationSeq) {
+              showMessage('无法保存服务器地址：' + (error && error.message ? error.message : String(error)));
+            }
+            return;
+          }
+          if (nav !== navigationSeq) return;
+          var authorized = await authorizeServerNavigation(server);
+          if (nav !== navigationSeq) return;
+          if (!authorized) {
+            if (nav === navigationSeq) showMessage('无法确认服务器导航授权，请重新登录。');
+            return;
+          }
+          if (nav !== navigationSeq) return;
+          window.location.href = server.replace(/\/+$/, '') + '/register';
+        })();
+      });
 
       if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function' &&
           !/Android/i.test(navigator.userAgent)) {
@@ -975,13 +1217,13 @@
 
       // Any deliberate interaction cancels a pending auto-continue.
       card.addEventListener('pointerdown', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       }, true);
       email.addEventListener('focus', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       });
       password.addEventListener('focus', function () {
-        if (autoContinueTimer) cancelAutoContinue();
+        if (autoContinueActive || autoContinueTimer) cancelAutoContinue();
       });
 
       // If the WebView restores this document from its back/forward cache, the
@@ -993,7 +1235,11 @@
 
       renderServer();
       if (!server) { revealEditor(); } else { collapseEditor(); }
-      if (resumeFailed) showMessage('自动登录没有完成，请重新登录。', true);
+      if (savedAddressRejected) {
+        showMessage('已保存的服务器地址不安全：非本机服务器必须使用 https://，请重新填写。');
+      } else if (resumeFailed) {
+        showMessage('自动登录没有完成，请重新登录。', true);
+      }
       var changeNotice = document.getElementById('changeNotice');
       if (changeServerMode && changeNotice) {
         changeNotice.hidden = false;

@@ -21,6 +21,19 @@ func (r *Runtime) dshWebOwns(sessionID string) bool {
 	return ok && selection.Web
 }
 
+// persistDSHWebOwnership records that DSH Web is the session writer before a
+// prompt is sent through it. Once set, send paths fail closed when DSH Web is
+// transiently unavailable instead of falling back to the headless CLI or
+// Desktop Bridge and creating a second writer.
+func (r *Runtime) persistDSHWebOwnership(sessionID string) {
+	if sessionID == "" || r.dshWebOwns(sessionID) {
+		return
+	}
+	selection, _ := r.selectionForSession(sessionID)
+	selection.Web = true
+	r.persistSelection(sessionID, selection)
+}
+
 func (r *Runtime) dshWebSendAvailable(ctx context.Context) bool {
 	return r.dshWeb != nil && r.dshWebAvailable(ctx)
 }
@@ -101,6 +114,10 @@ func (r *Runtime) runDSHWebResume(ctx context.Context, commandID, requestID stri
 	if !r.dshWebAvailable(ctx) {
 		return codexRunResult{}, &commandError{Code: "dsh_web_unavailable", Err: errors.New("DSH Web is unavailable")}
 	}
+	// Persist single-writer ownership before the prompt can reach DSH Web: a
+	// crash or a later DSH Web outage must leave the session owned by Web,
+	// never silently switched to the headless CLI.
+	r.persistDSHWebOwnership(session.SessionID)
 	// No wall-clock cap on an agent turn: explicit Stop still cancels runCtx.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

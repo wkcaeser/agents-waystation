@@ -415,30 +415,170 @@ export function foldSession(
   };
 
   /**
+   * Find the existing turn a terminal event belongs to. Terminal events never
+   * create a turn: a stray `turn/end`/`step/end` without a matching start is
+   * left over from an identity-scheme replay and must not become an empty
+   * completed turn in the transcript. Legacy events without a turn id match by
+   * ordinal hint; an unmatched hint is an orphan end and is ignored rather
+   * than closing whichever turn happened to be most recent.
+   */
+  const existingTurnForEnd = (event: ConversationEvent): TurnAcc | null => {
+    if (event.turnId) return turnByKey.get(event.turnId) ?? null;
+    const hint = turnIndexHint(event);
+    if (hint !== null) {
+      for (const candidate of turns) {
+        if (candidate.index === hint) return candidate;
+      }
+      // The event carries an explicit ordinal but no retained turn has that
+      // ordinal: it is an orphan end (for example from a replayed identity
+      // migration). Ignoring it is safer than closing whichever turn happened
+      // to be most recent, which would overwrite that turn's status and end
+      // time with another turn's boundary.
+      return null;
+    }
+    return lastTurnRef.current;
+  };
+
+  /** Find the existing step a terminal event belongs to without creating one. */
+  const existingStepForEnd = (turn: TurnAcc, event: ConversationEvent): StepAcc | null => {
+    const naturalId = event.stepId;
+    if (naturalId) return turn.stepByKey.get(naturalId) ?? null;
+    const hint = stepIndexHint(event);
+    if (hint === null) return null;
+    for (const candidate of turn.steps) {
+      if (candidate.index === hint) return candidate;
+    }
+    return null;
+  };
+
+  /**
    * A live-streamed DSH attempt publishes deltas under the provisional id
    * `stream:<turnId>:<stepId>`; the durable assistant/message settlement then
    * carries the log's real message id. Adopt the provisional message into the
    * settlement identity instead of appending a second bubble, and keep the
    * provisional key aliased so late deltas cannot resurrect it.
    */
+  const removeImplicitTurnIfEmpty = (turn: TurnAcc): void => {
+    if (turn.turnId !== "__implicit") return;
+    if (
+      turn.messages.length > 0 ||
+      turn.steps.length > 0 ||
+      turn.toolCalls.length > 0 ||
+      turn.attempts.length > 0
+    ) {
+      return;
+    }
+    for (const notice of notices.values()) {
+      if (notice.turnId === turn.turnId) return;
+    }
+    const index = turns.indexOf(turn);
+    if (index >= 0) turns.splice(index, 1);
+    if (turnByKey.get(turn.turnId) === turn) turnByKey.delete(turn.turnId);
+    if (lastTurnRef.current === turn) lastTurnRef.current = null;
+  };
+
+  /**
+   * Move a message to the durable turn that owns it. Deltas without turn
+   * coordinates can be anchored at the previous turn (or an implicit
+   * placeholder) before `turn/start` arrives; the durable settlement then
+   * names the real turn and must carry the streamed parts/identity with it.
+   */
+  const moveMessageToTurn = (message: MessageAcc, turn: TurnAcc): void => {
+    if (message.turn === turn) return;
+    const previous = message.turn;
+    const oldIndex = previous.messages.indexOf(message);
+    if (oldIndex >= 0) previous.messages.splice(oldIndex, 1);
+    for (const [key, value] of [...previous.messageById]) {
+      if (value === message) previous.messageById.delete(key);
+    }
+    message.turn = turn;
+    if (!turn.messages.includes(message)) turn.messages.push(message);
+    for (const [key, value] of assistantByKey) {
+      if (value === message) turn.messageById.set(key, message);
+    }
+    // An implicit placeholder may still hold only step/attempt scaffolding
+    // created before the durable settlement named the real turn. The settled
+    // turn already created its step from the settlement event, so drop the
+    // placeholder steps and carry attempt diagnostics over instead of letting
+    // them keep the phantom turn alive.
+    if (
+      previous.turnId === "__implicit" &&
+      previous.messages.length === 0 &&
+      previous.toolCalls.length === 0
+    ) {
+      previous.steps.length = 0;
+      previous.stepByKey.clear();
+      for (const attempt of previous.attempts) {
+        attempt.turn = turn;
+        turn.attempts.push(attempt);
+      }
+      previous.attempts.length = 0;
+    }
+    if (lastTurnRef.current === previous) lastTurnRef.current = turn;
+    removeImplicitTurnIfEmpty(previous);
+  };
+
+  /**
+   * Durable settlement identity adoption for an existing streamed message:
+   * move it to the settled turn when the delta was anchored elsewhere, and
+   * let the settlement's step coordinate win.
+   */
+  const adoptSettlementMessage = (
+    message: MessageAcc,
+    turn: TurnAcc,
+    event: ConversationEvent,
+  ): void => {
+    const moving = message.turn !== turn;
+    if (event.stepId !== "") {
+      if (message.stepId !== event.stepId) message.stepId = event.stepId;
+    } else if (moving && message.stepId !== "") {
+      // The old step id belongs to the previous turn and would not match any
+      // step in the settled turn.
+      message.stepId = "";
+    }
+    if (moving) moveMessageToTurn(message, turn);
+  };
+
   const adoptStreamedMessage = (event: ConversationEvent, turn: TurnAcc, step: StepAcc | null): MessageAcc | null => {
     if (event.type !== "assistant/message" || event.messageId === "" || step === null) return null;
     const provisionalKey = `stream:${turn.turnId}:${step.stepId}`;
     const provisional = assistantByKey.get(provisionalKey);
-    if (provisional === undefined || provisional.messageId === event.messageId) return null;
+    if (
+      provisional === undefined ||
+      // A provisional message can be adopted at most once. Later split
+      // settlement parts must become their own parts instead of re-keying and
+      // overwriting part0's content.
+      provisional.settlementContent !== null ||
+      provisional.messageId !== provisionalKey ||
+      provisional.messageId === event.messageId
+    ) {
+      return null;
+    }
+    const previousId = provisional.messageId;
     assistantByKey.set(event.messageId, provisional);
-    turn.messageById.delete(provisional.messageId);
-    turn.messageById.set(event.messageId, provisional);
+    if (provisional.turn === turn) turn.messageById.delete(previousId);
     provisional.messageId = event.messageId;
+    if (provisional.turn !== turn) moveMessageToTurn(provisional, turn);
+    turn.messageById.set(event.messageId, provisional);
     return provisional;
   };
 
   const assistantMessage = (event: ConversationEvent, turn: TurnAcc, step: StepAcc | null): MessageAcc => {
     const adopted = adoptStreamedMessage(event, turn, step);
-    if (adopted !== null) return adopted;
+    if (adopted !== null) {
+      // The provisional id already named this turn's step; keep any existing
+      // step identity unless the settlement names a different one.
+      if (event.type === "assistant/message" && event.stepId !== "" && adopted.stepId !== event.stepId) {
+        adopted.stepId = event.stepId;
+      }
+      return adopted;
+    }
     const key = event.messageId || `${turn.turnId}|${event.stepId || "0"}|assistant`;
     let message = assistantByKey.get(key);
-    if (message) return message;
+    if (message) {
+      if (event.type === "assistant/message") adoptSettlementMessage(message, turn, event);
+      return message;
+    }
     message = {
       messageId: event.messageId || key,
       role: "assistant",
@@ -612,7 +752,8 @@ export function foldSession(
         break;
       }
       case "turnEnd": {
-        const turn = ensureTurn(event);
+        const turn = existingTurnForEnd(event);
+        if (turn === null) break;
         turn.index = body.event.value.turnIndex;
         turn.indexKnown = true;
         turn.status = turnStatusFromReason(body.event.value.reason);
@@ -635,8 +776,9 @@ export function foldSession(
         break;
       }
       case "stepEnd": {
-        const turn = ensureTurn(event);
-        const step = ensureStep(turn, event);
+        const turn = existingTurnForEnd(event);
+        if (turn === null) break;
+        const step = existingStepForEnd(turn, event);
         if (step) {
           step.status = "ended";
           step.index = body.event.value.stepIndex;

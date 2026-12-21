@@ -14,7 +14,11 @@ import (
 )
 
 type Config struct {
-	ServerURL               string
+	ServerURL string
+	// ServerURLExplicit records whether --server or WAYSTATION_SERVER_URL
+	// supplied the URL for this run (as opposed to falling back to state.json or
+	// the built-in default). It is runtime-only and never persisted.
+	ServerURLExplicit       bool
 	Token                   string
 	PairCode                string
 	StateDir                string
@@ -51,7 +55,12 @@ type Config struct {
 	// /host inside a Docker connector). It makes disk collection report the
 	// host's mounts instead of the container's overlay root.
 	HostRoot string
+	// NoticeMaxWait optionally caps how long a NoNoticeTTL approval/question
+	// notice stays open. Zero (the default) preserves wait-until-answered.
+	NoticeMaxWait time.Duration
 }
+
+const defaultConnectorServerURL = "http://127.0.0.1:8080"
 
 // configFlags owns the flag values shared by run and the finite CLI
 // subcommands. Keeping one definition guarantees that a flag accepted by one
@@ -85,7 +94,7 @@ func newConfigFlagSet(name string, output io.Writer) (*flag.FlagSet, *configFlag
 	}
 	values := &configFlags{}
 	cfg := &values.cfg
-	cfg.ServerURL = envOr("WAYSTATION_SERVER_URL", "http://127.0.0.1:8080")
+	cfg.ServerURL = envOr("WAYSTATION_SERVER_URL", defaultConnectorServerURL)
 	if strings.TrimSpace(os.Getenv("WAYSTATION_SERVER_URL")) != "" {
 		values.serverURLSet = true
 	}
@@ -124,6 +133,8 @@ func newConfigFlagSet(name string, output io.Writer) (*flag.FlagSet, *configFlag
 	fs.DurationVar(&cfg.MetricsInterval, "metrics-interval", envDuration("WAYSTATION_METRICS_INTERVAL", 5*time.Second), "host resource summary interval")
 	fs.BoolVar(&cfg.MetricsDisabled, "metrics-disabled", envBool("WAYSTATION_METRICS_DISABLED", false), "disable host resource monitoring")
 	fs.StringVar(&cfg.HostRoot, "host-root", strings.TrimSpace(os.Getenv("WAYSTATION_HOST_ROOT")), "read-only host filesystem root for Docker deployments (e.g. /host)")
+	cfg.NoticeMaxWait = envDuration("WAYSTATION_NOTICE_MAX_WAIT", 0)
+	fs.DurationVar(&cfg.NoticeMaxWait, "notice-max-wait", cfg.NoticeMaxWait, "optional maximum wait for approval/question notices without a harness TTL (0 = wait until answered)")
 	fs.Var(&values.roots, "workspace-root", "allowed working directory root (repeatable; default: user home)")
 	return fs, values
 }
@@ -149,6 +160,7 @@ func (v *configFlags) finalize() (Config, error) {
 			cfg.ServerURL = state.ServerURL
 		}
 	}
+	cfg.ServerURLExplicit = v.serverURLSet
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if cfg.ServerURL == "" {
 		return cfg, errors.New("server URL is required")
@@ -174,6 +186,9 @@ func (v *configFlags) finalize() (Config, error) {
 	}
 	if cfg.OutboxMaxBytes <= 0 {
 		cfg.OutboxMaxBytes = defaultOutboxMaxBytes
+	}
+	if cfg.NoticeMaxWait < 0 {
+		cfg.NoticeMaxWait = 0
 	}
 	if cfg.MetricsInterval <= 0 {
 		cfg.MetricsInterval = 5 * time.Second

@@ -121,7 +121,14 @@ func (r *Runtime) enrichDSHWebCatalog(ctx context.Context, scan *ScanResult) {
 	if strings.TrimSpace(catalog.Default.ReasoningEffort) != "" {
 		parsed.Defaults["reasoningEffort"] = catalog.Default.ReasoningEffort
 	}
-	for _, capability := range []string{"create", "send", "interrupt", "resume", "selection", "steer"} {
+	webCapabilities := []string{"create", "send", "interrupt", "resume", "selection", "steer"}
+	if r.dshBridge != nil {
+		// The configured Desktop Bridge owns DSH prompts. Stop is available
+		// through its interruptSession RPC, but there is still no steer RPC, so
+		// do not re-advertise steer that the scanner withheld.
+		webCapabilities = []string{"create", "send", "interrupt", "resume", "selection"}
+	}
+	for _, capability := range webCapabilities {
 		parsed.Capabilities[capability] = true
 	}
 	encodedCatalog, _ := json.Marshal(catalog)
@@ -137,7 +144,7 @@ func (r *Runtime) enrichDSHWebCatalog(ctx context.Context, scan *ScanResult) {
 	}
 	harness.CatalogJson = string(encoded)
 	harness.ConfigRevision = revision
-	for _, capability := range []string{"create", "send", "interrupt", "resume", "selection", "steer"} {
+	for _, capability := range webCapabilities {
 		if !containsString(harness.GetCapabilities(), capability) {
 			harness.Capabilities = append(harness.Capabilities, capability)
 		}

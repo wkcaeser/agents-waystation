@@ -251,6 +251,7 @@ func (s *Server) handleAppBoot(w http.ResponseWriter, r *http.Request) {
 	s.clearOAuthLinkCookie(w)
 	s.setAuthCookies(w, r, accessToken, refreshToken)
 	s.triggerRefreshTokenCleanup()
+	s.audit(r.Context(), user.ID, auditActionLogin, "user", user.ID, map[string]any{"via": "app_boot"}, r)
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
@@ -453,6 +454,7 @@ func (s *Server) handleNativeLinkConfirm(w http.ResponseWriter, r *http.Request)
 	if _, err := s.store.MarkEmailVerified(r.Context(), linked.ID); err != nil {
 		s.requestLogger(r.Context()).Warn("mark email verified after native link", "error", err)
 	}
+	s.audit(r.Context(), linked.ID, auditActionGoogleLink, "user", linked.ID, map[string]any{"provider": "google", "via": "native"}, r)
 	name, kind := s.appDevice(platform)
 	device, err := s.store.UpsertViewerDevice(r.Context(), linked.ID, "", name, kind)
 	if err != nil {

@@ -61,9 +61,7 @@ func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request, user Us
 		s.writeQueueError(w, err)
 		return
 	}
-	if s.metrics != nil {
-		s.metrics.QueueDepth.WithLabelValues(sessionID).Set(float64(len(snapshot.Items)))
-	}
+	s.recordQueueDepth(sessionID, len(snapshot.Items))
 	writeJSON(w, http.StatusOK, queueSnapshotView(snapshot))
 }
 
@@ -117,6 +115,9 @@ func (s *Server) handleQueueAdd(w http.ResponseWriter, r *http.Request, user Use
 		s.broadcastQueueSnapshot(r.Context(), sessionID, "enqueue")
 		s.kickQueue(sessionID)
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueAdd, "session", sessionID, map[string]any{
+		"itemId": result.Item.ID, "revision": result.Revision, "prepend": body.Prepend, "created": result.Created,
+	}, r)
 	writeJSON(w, status, map[string]any{"item": queueItemView(result.Item), "revision": result.Revision})
 }
 
@@ -158,6 +159,9 @@ func (s *Server) handleQueueUpdate(w http.ResponseWriter, r *http.Request, user 
 		s.writeQueueError(w, err)
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueUpdate, "session", sessionID, map[string]any{
+		"itemId": result.Item.ID, "revision": result.Revision,
+	}, r)
 	s.broadcastQueueSnapshot(r.Context(), sessionID, "edit")
 	s.kickQueue(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{"item": queueItemView(result.Item), "revision": result.Revision})
@@ -196,6 +200,9 @@ func (s *Server) handleQueueRemove(w http.ResponseWriter, r *http.Request, user 
 		s.writeQueueError(w, err)
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueRemove, "session", sessionID, map[string]any{
+		"itemId": itemID, "revision": newRevision, "all": all,
+	}, r)
 	s.broadcastQueueSnapshot(r.Context(), sessionID, "remove")
 	s.kickQueue(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{"revision": newRevision})
@@ -225,6 +232,9 @@ func (s *Server) handleQueueRetry(w http.ResponseWriter, r *http.Request, user U
 		s.writeQueueError(w, err)
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueRetry, "session", sessionID, map[string]any{
+		"itemId": result.Item.ID, "revision": result.Revision,
+	}, r)
 	s.broadcastQueueSnapshot(r.Context(), sessionID, "retry")
 	s.kickQueue(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{"item": queueItemView(result.Item), "revision": result.Revision})
@@ -296,6 +306,9 @@ func (s *Server) handleQueueSteer(w http.ResponseWriter, r *http.Request, user U
 		s.writeQueueError(w, err)
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueSteer, "session", sessionID, map[string]any{
+		"itemId": itemID, "commandId": command.ID, "revision": claimed.Revision,
+	}, r)
 	s.broadcastQueueSnapshot(r.Context(), sessionID, "steer")
 	waiter := s.registerQueueWaiter(command.ID)
 	defer s.dropQueueWaiter(command.ID)
@@ -447,6 +460,9 @@ func (s *Server) handleQueueRemoveAll(w http.ResponseWriter, r *http.Request, us
 		s.writeQueueError(w, err)
 		return
 	}
+	s.audit(r.Context(), user.ID, auditActionQueueRemove, "session", sessionID, map[string]any{
+		"all": true, "revision": newRevision,
+	}, r)
 	s.broadcastQueueSnapshot(r.Context(), sessionID, "remove")
 	writeJSON(w, http.StatusOK, map[string]any{"revision": newRevision})
 }

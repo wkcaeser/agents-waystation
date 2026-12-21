@@ -29,7 +29,7 @@ func (r *Runtime) applyClaudeControlSelections(scan *ScanResult) {
 		controls[id] = control
 	}
 	r.mu.Unlock()
-	for _, session := range scan.Sessions {
+	for index, session := range scan.Sessions {
 		if session.HarnessKind != "claude" {
 			continue
 		}
@@ -37,14 +37,22 @@ func (r *Runtime) applyClaudeControlSelections(scan *ScanResult) {
 		if !ok {
 			continue
 		}
-		if session.Model == "" {
-			session.Model = control.Model
+		if session.Model != "" && session.ReasoningEffort != "" && session.PermissionMode != "" {
+			continue
 		}
-		if session.ReasoningEffort == "" {
-			session.ReasoningEffort = control.ReasoningEffort
+		updated := cloneParsedSession(session)
+		if updated.Model == "" {
+			updated.Model = control.Model
 		}
-		if session.PermissionMode == "" {
-			session.PermissionMode = control.PermissionMode
+		if updated.ReasoningEffort == "" {
+			updated.ReasoningEffort = control.ReasoningEffort
+		}
+		if updated.PermissionMode == "" {
+			updated.PermissionMode = control.PermissionMode
+		}
+		scan.Sessions[index] = updated
+		if scan.ByID != nil && scan.ByID[updated.SessionID] == session {
+			scan.ByID[updated.SessionID] = updated
 		}
 	}
 }

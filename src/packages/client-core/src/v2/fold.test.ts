@@ -34,6 +34,76 @@ describe("foldSession", () => {
     expect(vm.runtime.state).toBe("idle");
   });
 
+  it("ignores stray step/end and turn/end boundaries that have no matching start", () => {
+    // A connector identity-scheme replay can leave a new step/end and turn/end
+    // whose start boundaries were rejected as duplicates. They must not be
+    // synthesized into an empty completed turn (which rendered a second
+    // "已完成，用时 1 秒" row below the real answer).
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "turn-a" }),
+      fx.userMessageEvent(2, "question", { turnId: "turn-a", rpcId: "rpc-1" }),
+      fx.stepStartEvent(3, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.assistantMessageEvent(4, "answer", { turnId: "turn-a", stepId: "step-a", messageId: "msg-a" }),
+      fx.stepEndEvent(5, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.turnEndEvent(6, 0, "completed", { turnId: "turn-a" }),
+      fx.stepEndEvent(7, 1, 1, { turnId: "turn-b", stepId: "step-b" }),
+      fx.turnEndEvent(8, 1, "completed", { turnId: "turn-b" }),
+    ]);
+
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.turnId).toBe("turn-a");
+    expect(vm.turns[0]!.status).toBe("completed");
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+  });
+
+  it("does not create a step from a step/end with an unknown step id", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "turn-a" }),
+      fx.stepStartEvent(2, 0, 0, { turnId: "turn-a", stepId: "step-a" }),
+      fx.stepEndEvent(3, 0, 0, { turnId: "turn-a", stepId: "step-missing" }),
+      fx.turnEndEvent(4, 0, "completed", { turnId: "turn-a" }),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+    expect(vm.turns[0]!.steps[0]!.stepId).toBe("step-a");
+  });
+
+  it("ignores a legacy orphan turn/end without turnId instead of closing the previous turn", () => {
+    // Legacy events may have no turn_id at all. An orphan turn/end whose
+    // ordinal matches no retained turn must not fall back to the most recent
+    // turn and overwrite its status/end time.
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0),
+      fx.userMessageEvent(2, "legacy question", { rpcId: "rpc-legacy" }),
+      fx.turnEndEvent(3, 0, "completed"),
+      fx.stepEndEvent(4, 1, 1),
+      fx.turnEndEvent(5, 1, "aborted"),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    const turn = vm.turns[0]!;
+    expect(turn.status).toBe("completed");
+    expect(turn.reason).toBe("completed");
+    expect(turn.endSeq).toBe(3);
+    expect(turn.endedAt).toBe(fx.TEST_TS_BASE + 3);
+    expect(turn.steps).toHaveLength(0);
+    expect(vm.runtime.state).toBe("idle");
+  });
+
+  it("still closes a legacy turn when the ordinal hint matches", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0),
+      fx.userMessageEvent(2, "legacy question", { rpcId: "rpc-legacy-2" }),
+      fx.stepStartEvent(3, 0, 0),
+      fx.stepEndEvent(4, 0, 0),
+      fx.turnEndEvent(5, 0, "completed"),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    expect(vm.turns[0]!.status).toBe("completed");
+    expect(vm.turns[0]!.endSeq).toBe(5);
+    expect(vm.turns[0]!.steps).toHaveLength(1);
+    expect(vm.turns[0]!.steps[0]!.status).toBe("ended");
+  });
+
   it("streams assistant deltas and lets assistant/message settle the same message_id", () => {
     const base = [
       fx.turnStartEvent(1, 0, { turnId: "t" }),
@@ -350,6 +420,149 @@ describe("foldSession", () => {
     ]);
     expect(late.turns[0]!.assistantMessages).toHaveLength(1);
     expect(late.turns[0]!.assistantMessages[0]!.text).toBe("hello world");
+  });
+
+  it("does not re-adopt a streamed message for a later split settlement part", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "t" }),
+      fx.stepStartEvent(2, 0, 0, { turnId: "t", stepId: "s" }),
+      fx.assistantDeltaEvent(3, "part0 streamed", {
+        turnId: "t",
+        stepId: "s",
+        messageId: "stream:t:s",
+      }),
+      // Oversized settlement split into part0 (streamed message id adopted)
+      // and part1 (own `:part1` id).
+      fx.assistantMessageEvent(4, "part0", { turnId: "t", stepId: "s", messageId: "m0" }),
+      fx.assistantMessageEvent(5, "part1", { turnId: "t", stepId: "s", messageId: "m0:part1" }),
+      fx.stepEndEvent(6, 0, 0, { turnId: "t", stepId: "s" }),
+      fx.turnEndEvent(7, 0, "completed", { turnId: "t" }),
+    ]);
+    const turn = vm.turns[0]!;
+    const messages = turn.assistantMessages;
+    expect(messages.map((message) => message.messageId)).toEqual(["m0", "m0:part1"]);
+    expect(messages.map((message) => message.text)).toEqual(["part0", "part1"]);
+    expect(messages.map((message) => message.status)).toEqual(["settled", "settled"]);
+    expect(messages.map((message) => message.text).join("")).toBe("part0part1");
+    expect(turn.steps[0]!.messageIds).toEqual(["m0", "m0:part1"]);
+  });
+
+  it("consumes the provisional alias even when part0 keeps the streamed id", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "t" }),
+      fx.stepStartEvent(2, 0, 0, { turnId: "t", stepId: "s" }),
+      fx.assistantDeltaEvent(3, "streamed", {
+        turnId: "t",
+        stepId: "s",
+        messageId: "stream:t:s",
+      }),
+      fx.assistantMessageEvent(4, "part0", { turnId: "t", stepId: "s", messageId: "stream:t:s" }),
+      fx.assistantMessageEvent(5, "part1", {
+        turnId: "t",
+        stepId: "s",
+        messageId: "stream:t:s:part1",
+      }),
+      fx.stepEndEvent(6, 0, 0, { turnId: "t", stepId: "s" }),
+      fx.turnEndEvent(7, 0, "completed", { turnId: "t" }),
+    ]);
+    const turn = vm.turns[0]!;
+    const messages = turn.assistantMessages;
+    expect(messages.map((message) => message.messageId)).toEqual(["stream:t:s", "stream:t:s:part1"]);
+    expect(messages.map((message) => message.text)).toEqual(["part0", "part1"]);
+    expect(messages.map((message) => message.status)).toEqual(["settled", "settled"]);
+    expect(turn.steps[0]!.messageIds).toEqual(["stream:t:s", "stream:t:s:part1"]);
+  });
+
+  it("reparents an ACP delta anchored before turn/start into its settled turn", () => {
+    // ACP streaming deltas carry no turn/step coordinates. When the delta
+    // arrives before turn/start it is anchored to an implicit placeholder
+    // turn; the durable settlement names the real turn and step and must move
+    // the message there instead of leaving a phantom turn or splitting part1.
+    const vm = foldSession([
+      fx.assistantDeltaEvent(1, "hel", { messageId: "m-acp" }),
+      fx.assistantDeltaEvent(2, "lo", { messageId: "m-acp" }),
+      fx.turnStartEvent(3, 0, { turnId: "t-acp" }),
+      fx.stepStartEvent(4, 0, 0, { turnId: "t-acp", stepId: "s-acp" }),
+      fx.assistantMessageEvent(5, "hello", { turnId: "t-acp", stepId: "s-acp", messageId: "m-acp" }),
+      fx.stepEndEvent(6, 0, 0, { turnId: "t-acp", stepId: "s-acp" }),
+      fx.turnEndEvent(7, 0, "completed", { turnId: "t-acp" }),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    const turn = vm.turns[0]!;
+    expect(turn.turnId).toBe("t-acp");
+    expect(turn.status).toBe("completed");
+    expect(turn.assistantMessages).toHaveLength(1);
+    const message = turn.assistantMessages[0]!;
+    expect(message.messageId).toBe("m-acp");
+    expect(message.text).toBe("hello");
+    expect(message.status).toBe("settled");
+    expect(message.stepId).toBe("s-acp");
+    expect(turn.steps).toHaveLength(1);
+    expect(turn.steps[0]!.messageIds).toEqual(["m-acp"]);
+  });
+
+  it("moves a delta anchored to the previous turn into the newly started turn", () => {
+    const vm = foldSession([
+      fx.turnStartEvent(1, 0, { turnId: "t-old" }),
+      fx.userMessageEvent(2, "old", { turnId: "t-old", rpcId: "rpc-old" }),
+      fx.assistantMessageEvent(3, "old answer", { turnId: "t-old", stepId: "s-old", messageId: "m-old" }),
+      fx.turnEndEvent(4, 0, "completed", { turnId: "t-old" }),
+      // The next answer's delta arrives before its turn/start; with no
+      // coordinates it anchors to t-old.
+      fx.assistantDeltaEvent(5, "new ans", { messageId: "m-new" }),
+      fx.turnStartEvent(6, 1, { turnId: "t-new" }),
+      fx.stepStartEvent(7, 1, 0, { turnId: "t-new", stepId: "s-new" }),
+      fx.assistantMessageEvent(8, "new answer", { turnId: "t-new", stepId: "s-new", messageId: "m-new" }),
+      fx.stepEndEvent(9, 1, 0, { turnId: "t-new", stepId: "s-new" }),
+      fx.turnEndEvent(10, 1, "completed", { turnId: "t-new" }),
+    ]);
+    expect(vm.turns).toHaveLength(2);
+    const oldTurn = vm.turns.find((turn) => turn.turnId === "t-old")!;
+    const newTurn = vm.turns.find((turn) => turn.turnId === "t-new")!;
+    expect(oldTurn.assistantMessages.map((message) => message.messageId)).toEqual(["m-old"]);
+    expect(newTurn.assistantMessages.map((message) => message.messageId)).toEqual(["m-new"]);
+    expect(newTurn.assistantMessages[0]!.text).toBe("new answer");
+    expect(newTurn.assistantMessages[0]!.status).toBe("settled");
+    expect(newTurn.assistantMessages[0]!.stepId).toBe("s-new");
+    expect(newTurn.steps).toHaveLength(1);
+    expect(newTurn.steps[0]!.messageIds).toEqual(["m-new"]);
+    expect(oldTurn.steps).toHaveLength(1);
+    expect(oldTurn.steps[0]!.messageIds).toEqual(["m-old"]);
+  });
+
+  it("cleans implicit step/attempt scaffolding when the placeholder's only message moves", () => {
+    const vm = foldSession([
+      // Delta + attempt before any turn/start: both land on `__implicit`.
+      fx.assistantDeltaEvent(1, "streamed", {
+        messageId: "m-scaffold",
+        stepId: "s-old",
+      }),
+      fx.assistantAttemptEvent(2, "failed", {
+        attemptId: "a-old",
+        stepId: "s-old",
+        errorMessage: "retry",
+      }),
+      fx.turnStartEvent(3, 0, { turnId: "t-real" }),
+      fx.stepStartEvent(4, 0, 0, { turnId: "t-real", stepId: "s-new" }),
+      fx.assistantMessageEvent(5, "final", {
+        turnId: "t-real",
+        stepId: "s-new",
+        messageId: "m-scaffold",
+      }),
+      fx.stepEndEvent(6, 0, 0, { turnId: "t-real", stepId: "s-new" }),
+      fx.turnEndEvent(7, 0, "completed", { turnId: "t-real" }),
+    ]);
+    expect(vm.turns).toHaveLength(1);
+    const turn = vm.turns[0]!;
+    expect(turn.turnId).toBe("t-real");
+    expect(turn.steps).toHaveLength(1);
+    expect(turn.steps[0]!.stepId).toBe("s-new");
+    expect(turn.steps[0]!.messageIds).toEqual(["m-scaffold"]);
+    expect(turn.assistantMessages).toHaveLength(1);
+    expect(turn.assistantMessages[0]!.text).toBe("final");
+    expect(turn.assistantMessages[0]!.stepId).toBe("s-new");
+    expect(vm.attempts).toHaveLength(1);
+    expect(vm.attempts[0]).toMatchObject({ attemptId: "a-old", turnId: "t-real" });
   });
 
   it("keeps running when a stale idle runtime frame races an open turn", () => {

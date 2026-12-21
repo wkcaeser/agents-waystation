@@ -7,7 +7,13 @@ request and response fields are camelCase. Realtime traffic uses protocol v2
 
 - Browser requests authenticate with the HttpOnly `ws_session` cookie.
 - API clients may send `Authorization: Bearer <accessToken>`.
-- Connector routes authenticate with the paired Connector token.
+- Connector routes authenticate with the paired Connector token in the
+  `Authorization: Bearer` header. The Connector WebSocket rejects
+  `?token=` query-string credentials.
+- Access tokens are bound to a device; a token whose device has been revoked is
+  rejected on REST and realtime requests.
+- A realtime socket is bound to the device claimed by its access token or
+  ticket; see [Realtime (WTP v2)](#realtime-wtp-v2).
 - Errors use one envelope; the optional `detail` is intended for operators.
 
 ```json
@@ -84,7 +90,17 @@ These routes return HTML or redirects, not JSON.
 
 Registration returns `201`, login `200`. `POST /api/v1/devices/pairing-code`
 requires a verified email and is rejected with `email_verification_required`
-otherwise.
+otherwise. Access tokens carry the issuing device id. Revoking the device makes
+its access tokens fail on each use and makes refresh rotation fail, so the
+device's access and refresh credentials stop working together.
+
+`POST /api/v1/auth/refresh` returns `401 invalid_refresh_token` when the refresh
+cookie is missing, expired, revoked or belongs to a revoked device. A client
+should treat a `401`/`403` response as a confirmed auth rejection; network
+failures, timeouts, `429` and `5xx` are transient, and the web client reports
+them as the retryable `auth_unverified` state without clearing the session or
+redirecting to login. The web client sends one refresh POST per 401 cycle and
+reuses its outcome for 1 second.
 
 ### Mobile PKCE hand-off
 
@@ -119,7 +135,7 @@ flow without PKCE parameters still uses the 8-character code page
 | GET | `/api/v1/hosts/{id}/details` | — | On-demand process/accelerator/Docker view from the online Connector |
 | PATCH | `/api/v1/hosts/{id}` | `{name}` | Rename a Host; name is at most 64 characters |
 | DELETE | `/api/v1/hosts/{id}` | — | Remove a Host and its derived rows; returns `{ok, uninstalled}` |
-| POST | `/api/v1/realtime/ticket` | `{hostId, deviceId?}` | Mint a single-use 60-second WTP ticket for that online Host; returns `{ticket, expiresAt, expiresIn, hostId, url, protocol}` |
+| POST | `/api/v1/realtime/ticket` | `{hostId, deviceId?}` | Mint a single-use 60-second WTP ticket for that online Host; omitting `deviceId` derives the access-token device, a supplied device is validated/created (403 `device_forbidden`/`device_revoked`); returns `{ticket, expiresAt, expiresIn, hostId, url, protocol}` |
 | GET | `/api/present.host` | — | Stock client host probe; always reports `{name:"Waystation", available:false, fileManager:null}` |
 
 `uninstalled` is `true` only when an online Connector advertised
@@ -151,7 +167,7 @@ behaviors backed by `/api/file`; they are not separate API endpoints.
 
 | Method | Path | Body / query | Purpose |
 | --- | --- | --- | --- |
-| GET | `/api/v1/sessions` | `hostId?` | `{sessions:[...]}` with runtime status (up to 100) |
+| GET | `/api/v1/sessions` | `hostId?`, `query?` (alias `q?`), `limit?`, `cursor?` | `{sessions:[...], nextCursor?}` with runtime status; keyset pagination |
 | GET | `/api/v1/sessions/{id}` | — | Session detail, runtime and (when enabled) the queue snapshot |
 | POST | `/api/v1/sessions/{id}/read` | `{seq}` | Advance the shared read cursor |
 | POST | `/api/v1/sessions/{id}/archive` | — | Archive |
@@ -169,6 +185,22 @@ behaviors backed by `/api/file`; they are not separate API endpoints.
 `host_queue_disabled` when `WAYSTATION_HOST_QUEUE=0`. The queue snapshot lists
 only queued and failed rows. See [Durable send queue](queue.md) for limits,
 states, steering rules and every queue error code.
+
+### Session list search and pagination
+
+`GET /api/v1/sessions` returns one page of the account's active sessions,
+ordered by native update time (newest first, sessions without one last), then
+server update time and id. `limit` defaults to 100 and clamps to 200; `cursor`
+is the opaque `nextCursor` from the previous page. The response omits
+`nextCursor` on the last page. An invalid cursor returns `400 invalid_request`.
+
+- `query` (or its alias `q`) does a case-insensitive substring match over the
+  session title, working directory, native session id, harness kind and display
+  name, and Host name and hostname. Transcript content is never searched.
+- Archived sessions and sessions whose harness is disabled are excluded from
+  both the list and search results.
+- `hostId` narrows the result to one owned Host. The search endpoint does not
+  return a match snippet; clients may render the session row as usual.
 
 ### Harnesses, canonical sessions and aliases
 
@@ -196,10 +228,48 @@ states, steering rules and every queue error code.
 | POST | `/api/v1/push/subscriptions` | `{endpoint, keys:{p256dh, auth}}` | Register a browser push subscription; 201 |
 | DELETE | `/api/v1/push/subscriptions` | `{endpoint}` or `?endpoint=` | Remove a subscription |
 
+`POST /api/v1/push/subscriptions` validates the endpoint before storing it: it
+must be an `https://` URL on an allowlisted push-service host, with no embedded
+credentials, IP literal or local/private name. The built-in allowlist covers
+FCM, Mozilla, Apple and Windows notification services, and
+`WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` appends comma-separated host or
+`*.suffix` patterns. A rejected endpoint returns `400 invalid_request` with the
+reason (for example `push endpoint must use https` or `push endpoint host is not
+an allowed push service`). Every stored subscription is revalidated immediately
+before a notification is sent; rows that no longer pass the allowlist (for
+example from an older server) are skipped and deleted.
+
 Push requires VAPID keys to survive a Server restart; without configured keys
 the Server uses ephemeral keys and warns. Notifications are sent only when the
 account has no online browser, and payloads are `{title, body, tag, url}`. The
-client registers the shipped `/sw.js` service worker.
+client registers the shipped `/sw.js` service worker; the account settings
+dialog exposes the enable/disable control and its states.
+
+## Audit log
+
+| Method | Path | Query | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/audit` | `limit?`, `cursor?`, `action?` | The signed-in user's audit timeline, newest first |
+
+The response is `{events:[...], nextCursor?}`. `limit` defaults to 50 and
+clamps to 200; `cursor` is the opaque value from the previous page, omitted
+`nextCursor` marks the last page, and `action` filters by exact action name.
+Each event has `{id, action, resourceType, resourceId, metadata, createdAt}`;
+client IP and user agent are stored server-side but not returned. The list is
+always scoped to the authenticated account, and rows without a user id (such as
+failed password logins) are not returned. There is no export or
+administrator-wide view yet. Rows older than `WAYSTATION_AUDIT_RETENTION`
+(default `720h`) are pruned periodically; anonymous logout calls are IP-rate-
+limited and do not write audit rows. Audit writes are best-effort and never change
+the response of the action they record. Stable action names include
+`auth.login`, `auth.login_failed`, `auth.register`, `auth.logout`,
+`auth.email_verified`, `auth.google_link`, `device.pairing_code.create`,
+`connector.pair`, `host.rename`, `host.delete`, `session.archive`,
+`session.unarchive`, `queue.add`, `queue.update`, `queue.remove`,
+`queue.retry`, `queue.steer`, `asset.upload`, `asset.delete`, `file.download`,
+`push.subscribe`, `push.unsubscribe`, `command.create_session`,
+`command.send_message`, `command.interrupt_session`, `command.respond_notice`
+and `command.update_selection`.
 
 ## Assets (attachments)
 
@@ -227,8 +297,19 @@ asset store that is not writable answers `503 asset_storage_unavailable`.
 The browser socket is authenticated by the first frame (`auth`), which carries
 a ticket or access token and the device id. The HTTP handshake can also carry
 the session cookie. A realtime ticket is single-use, valid for 60 seconds and
-bound to the Host id named in the auth frame. Unauthenticated sockets are closed
-with a policy violation.
+bound to the Host id named in the auth frame; that expiry is checked only when
+the ticket is consumed at authentication and does not close the established
+socket. Unauthenticated sockets are closed
+with a policy violation. The access token or ticket's claimed device is
+authoritative: a differing `auth.device_id` is ignored (the credential device
+is used and no client device is provisioned), and a claimed device missing from
+`devices` is rejected (credentials without a device claim keep the legacy
+viewer-provisioning behavior; an omitted `device_id` resolves to the claimed
+device). Idle sockets are
+revalidated at `min(30s, access-token expiry)`; transient store lookup errors keep
+the socket open, while revoked or expired credentials close it. Connector
+sockets authenticate from the `Authorization: Bearer` header (not a query
+parameter).
 
 ### Client → Server frames
 
@@ -272,7 +353,11 @@ Every command has a client-supplied `command_id`; the Server treats it as the
 idempotency key and returns the outcome as `command_result`. The command frame
 also carries `session_id`, `host_id`, `harness_id` and `client_message_id`; a
 create command names the harness and a send carries the client message id that
-the durable queue uses to correlate the prompt.
+the durable queue uses to correlate the prompt. A command is marked dispatched
+only after the Connector's writer queue accepts the frame; if the socket was
+closed or full, the command is not marked dispatched, a queued row reverts to
+`queued`, and the result reports `host_offline` truthfully instead of losing
+the row.
 
 ### Subscribe, replay and older pages
 
@@ -281,6 +366,39 @@ the durable queue uses to correlate the prompt.
   it; a cursor that is too far behind or outside the window gets a fresh
   snapshot instead. If a replay detects a hole in the retained log, the Server
   sends `resync` so the client re-subscribes from a snapshot.
+- While the initial snapshot/replay is being sent, live events for the
+  subscription are held in a bounded pending buffer (256 frames or 2 MiB) and
+  then flushed in order after the snapshot/runtime/queue frames. If that buffer
+  overflows, the Server closes the socket with a policy-violation status so the
+  client reconnects and resynchronizes instead of missing events silently.
+  Event frames are chunked to the frame byte budget, and live broadcasts never
+  block ingest.
+- Tail materialization for an empty window uses a priming gate with per-
+  subscriber claims. A Connector advertising `events.materialization.final`
+  completes only on `EventBatch.Final` (10-second initial/escape timeout
+  extended on chunks, with an in-flight watchdog). If the watchdog expires
+  with a chunk still in flight, the Server removes the gate immediately without
+  DB I/O, records a repair obligation/epoch in memory and a bounded-retry
+  worker persists `needs_repair`; no unlocked fallback snapshot is broadcast.
+  While the old multi-chunk stream is still open, reset/rebuild and a new gate
+  wait until that stream ends (its `Final` for Final-capable Connectors,
+  idle/quiescence for legacy Connectors, or Connector loss); old chunks and
+  `Final` never close or clear the repair gate. Repair then resets/materializes
+  and publishes a `Final` snapshot; a successful `Final` clears speculative `needs_repair` only while
+  the gate still exists, the epoch is unchanged and no watchdog repair is owed.
+  An accepted materialization re-arms the initial timeout/generation; a
+  legacy Connector without
+  that capability completes about two seconds after its last chunk becomes
+  idle. The no-relay full-backfill fallback
+  sends a non-pending snapshot. Releasing one failed subscriber's claim does not
+  open another subscriber's gate, and only the last unrequested claim publishes
+  a refreshed non-pending snapshot. On Connector reconnect, subscribed empty
+  windows are re-armed for materialization and healthy subscribed windows are
+  tail-reconciled.
+- Ingest/materialization identity conflicts (including an open step re-described
+  under a scoped id) set `session_event_coverage.needs_repair`; the Server resets
+  and re-materializes the window for active subscribers without requiring a
+  resubscribe. Replay and identity checks only run against retained events.
 - `fetch(before_seq, limit, cursor)` reads older events. Inside the retained
   window it pages PostgreSQL; below the window it relays a native page from the
   Connector (`history.relay.v1`); those events are streamed, not stored, and
@@ -294,14 +412,20 @@ the durable queue uses to correlate the prompt.
 - `transient_delta` carries live text that may never be persisted; clients drop
   it on reconnect and recover the same content from the periodic durable
   `assistant/delta` checkpoint.
+- The reserved snapshot, coverage, turn index and event reads for one
+  subscription run in a single repeatable-read transaction, so the window it
+  carries matches its coverage even while ingest continues. Per-session writes
+  are committed and broadcast under one session lock, so subscribers observe
+  strictly increasing `seq`.
 
 ### Capabilities and errors
 
 The Server advertises protocol capabilities in `hello`, and the full list
 (including `host.desktop` and `connector.wss`) in `GET /api/v1/meta`: see the
 list above. A Connector advertises `steer`, `conversation.v2`,
-`history.relay.v1`, `uninstall.v1`, `host.file.v1`, `host.metrics.v1` and
-`host.metrics.details.v1`, plus optional section capabilities such as
+`history.relay.v1`, `uninstall.v1`, `host.file.v1`, `host.metrics.v1`,
+`host.metrics.details.v1` and `events.materialization.final`, plus optional
+section capabilities such as
 `host.metrics.docker` and the vendor GPU capabilities.
 
 Realtime errors use the same `{code,message,retryable}` shape inside an `error`
@@ -313,6 +437,24 @@ frame. Common codes include `invalid_frame`, `invalid_command`, `unauthorized`,
 carry the Connector's failure code, for example `session_busy`,
 `invalid_payload` or `unsupported_capability`.
 
+After a Connector hello, pending commands are redispatched once it publishes
+its first complete non-delta `SessionSnapshot` (`Complete=true`), with a
+10-second fallback.
+
+`unauthorized`/`unauthenticated` error frames and authentication policy closes
+start the client's single-flight auth recovery. A confirmed rejection (or a
+second rejection after a successful refresh) is terminal: the client stops
+reconnecting and redirects to login. A transient refresh or probe failure
+(network, timeout, 5xx or 429) is reported as retryable `auth_unverified` and
+reconnects with backoff instead of logging out; a failed recovery reconnect or
+socket connect timeout closes the stale socket and arms that backoff. Auth HTTP
+probes/refresh time out after 8 seconds each, recovery verification
+(`ensureAuth` + `me`) has one 8-second total deadline, and a concurrent connect
+during transient recovery returns retryable `reconnect_pending` unless called
+with `retryNow` (session creation does). `protocol_mismatch` is always
+terminal. Other policy closes such as command rate limiting and slow-consumer
+closes are transient and reconnect with backoff.
+
 ## Common HTTP error codes
 
 | Code | Typical status | Meaning |
@@ -321,6 +463,8 @@ carry the Connector's failure code, for example `session_busy`,
 | `unauthenticated` | 401 | No valid cookie, bearer token or ticket |
 | `invalid_credentials` | 401 | Wrong email/password |
 | `forbidden` | 403 | Authenticated but not allowed |
+| `device_forbidden` | 403 | Supplied realtime-ticket device does not belong to the account |
+| `device_revoked` | 403 | Supplied realtime-ticket device has been revoked |
 | `not_found` | 404 | Resource missing or not visible to this account |
 | `session_not_found` | 404 | Session missing or not owned by this account |
 | `host_not_found` | 404 | Host missing or not owned by this account |

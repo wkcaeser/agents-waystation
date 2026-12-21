@@ -290,7 +290,7 @@ func claudeRequestContainsImage(body, want []byte) bool {
 // proxy settings, and Claude config directory before running the attachment
 // probe. The CLI must talk only to the loopback mock with disposable values.
 func claudeProbeEnv(baseURL, configDir, tempDir string) []string {
-	env := os.Environ()
+	env := childProcessEnv()
 	out := make([]string, 0, len(env)+8)
 	for _, item := range env {
 		key := item
@@ -637,7 +637,7 @@ func claudeStreamText(raw json.RawMessage) string {
 }
 
 func claudeEnv(claudeHome string) []string {
-	env := os.Environ()
+	env := childProcessEnv()
 	if strings.TrimSpace(claudeHome) == "" {
 		return env
 	}

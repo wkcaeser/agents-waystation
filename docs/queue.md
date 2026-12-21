@@ -19,9 +19,9 @@ dispatcher disappear and the queue routes answer `404 host_queue_disabled`.
   prompt. Switching sessions, restarting the app, reconnecting the Connector or
   restarting the Server does not lose it.
 - **One turn at a time.** The Server dispatches only the mailbox head and only
-  when the runtime is dispatchable (`idle` or `error`) and the durable event log
-  has no open turn, so the queue never starts a second queued turn while one is
-  active.
+  when the runtime is dispatchable (`idle`, `error` or `interrupted`) and the
+  durable event log has no open turn, so the queue never starts a second queued
+  turn while one is active.
 - **Durable, replayable state.** Every mutation is appended to the session log as
   a `queue_state` event and broadcast as a `queue` frame, so a late-joining
   device rebuilds the same inbox from the same stream it uses for the transcript.
@@ -29,7 +29,17 @@ dispatcher disappear and the queue routes answer `404 host_queue_disabled`.
   becomes the dispatched message's `client_message_id`; the dispatch command id
   is itself the delivery idempotency key. The Connector preserves the native
   user-message identity so the Server can prove delivery from the durable event
-  log even when a command result is lost.
+  log even when a command result is lost. DSH Web receives the stable client
+  message id as its prompt `requestId`: UUID ids are kept verbatim and other
+  stable ids are mapped to a deterministic UUIDv5, so a redelivery cannot start
+  a second turn. The DSH Desktop Bridge uses the stable client message id as
+  its dedupe key where available.
+- **Truthful dispatch.** The Server marks a row `dispatched` only after the
+  owning Connector's writer queue accepts the command frame. If the socket is
+  closed or its buffer is full, the command is not marked dispatched, the row
+  reverts to `queued` and the dispatch is reported as `host_offline` instead of
+  the row disappearing. Connector command results are accepted only for the
+  reporting Host and user.
 
 ## Queue states
 
@@ -77,7 +87,12 @@ text and surface an `invalid_payload` failure that can be edited.
   host reconnect, idle runtime/event updates and command results. A session
   with no runtime status or `unknown` runtime never dispatches; `error` runtime
   is dispatchable so one failed turn does not stall the mailbox, provided the
-  durable log has no open turn.
+  durable log has no open turn. `interrupted` (for example a runtime downgraded
+  when the Connector disconnected) is likewise dispatchable once the log has no
+  open turn, so a disconnect cannot leave the queue permanently blocked.
+- After a Connector hello, pending commands (including queued dispatch) wait
+  for its first complete non-delta session snapshot (`Complete=true`) with a
+  10-second fallback, so a send does not race the initial scan.
 - Dispatch claims the head row with a 60-second lease and sends one command.
   The next row is dispatched only after the previous turn settles (no active
   dispatch row and no open turn).
@@ -100,11 +115,72 @@ text and surface an `invalid_payload` failure that can be edited.
 - DSH Web receives the stable client message id as the prompt `requestId` (its
   native dedupe key), and the Connector preserves the native user-message
   `rpcId`, so a reconnect cannot deliver the same queued prompt as a duplicate
-  turn. DSH `turn/start`/`turn/end` records become canonical turn boundaries: a
+  turn. Non-UUID stable ids become a deterministic UUIDv5. DSH Web ownership is
+  persisted before a prompt; a Web-owned session fails closed when DSH Web is
+  temporarily unavailable instead of falling back to the CLI or Bridge.
+  DSH `turn/start`/`turn/end` records become canonical turn boundaries: a
   failed turn keeps its error reason, and a synthetic continuation turn without
   a human user message starts its own turn. The dispatcher's open-turn check
   therefore sees the real turn state instead of a failed turn still blocking or
   a continuation folding into a closed turn.
+- **DSH Desktop Bridge interrupts through `interruptSession`.** While a Bridge
+  is configured, DSH advertises `interrupt` when the protocol-2.x bridge
+  reports it. Stop calls `interruptSession` with the platform and native
+  session ids; success releases the pending run and reports `interrupted`,
+  while failure leaves the pending turn and timer intact and returns a mapped
+  error. An accepted Bridge turn stays pending until the native session
+  settles or a 30-minute timeout; completion still relies on the native scan
+  because the bridge has no completion stream. Stop is command-sequence scoped:
+  it cancels sends received before the Stop and does not pre-cancel a later
+  independent send; the baseline is refreshed from the native session before
+  `StartTurn`. A Stop arriving during `StartTurn` waits for startup to settle
+  and interrupts only an accepted turn; a pre-acceptance Stop cancels staging
+  and prevents the turn from launching without sending an interrupt. `steer`
+  stays unavailable while the
+  Bridge owns prompts.
+
+### Connector outbox acknowledgements
+
+The Connector's durable v2 outbox is separate from the Server mailbox but
+shares the same delivery contract:
+
+- `accepted` deletes the durable row. Empty and unknown ack states are not
+  treated as delivery; the row stays for replay after reconnect.
+- A `rejected` ack with a retryable code (`server_busy`, `retryable`,
+  `internal`, `upsert_failed`, `unavailable`, `overloaded`, `timeout`,
+  `deadline_exceeded`)
+  keeps the row and retries it after exponential backoff (500 ms base,
+  30-second cap), reusing the original batch id so the Server deduplicates.
+  Later batches for that session wait behind the retried head, so per-session
+  order is preserved.
+- At most one unacked durable event batch is in flight per session (transient
+  delta frames are excluded from this barrier). Later event batches stay
+  durable until the head is acknowledged. Pending/in-flight markers are set
+  before the frame is handed to the writer, acknowledgements clear them and
+  wake the flush loop immediately, and orphan markers left by a fast
+  acknowledgement are pruned. A stale frame from an old peer marks the session
+  backlog so later frames do not overtake it; a completion from a closed prior
+  connection is not marked in flight on the new connection.
+- Metadata `upsert_failed` rejections retry with backoff rather than
+  quarantining. Harness/session metadata snapshots are globally ordered per
+  kind while an older snapshot is in flight or awaiting retry.
+- A permanent rejection (for example `event_too_large`) quarantines the row via
+  the additive `outbox.quarantined` column: it remains stored for diagnostics
+  (bounded to 1,000 rows, excluded from the active queue and trim budget) but
+  leaves the active ordering rotation so later frames for that session can
+  proceed. It is not retried automatically. A permanently rejected event batch
+  records an `outbox_resync` marker and triggers an immediate coalesced
+  full-window materialization resync; later session event frames are held
+  until that resync is accepted. The resync uses `Materialization=true` and
+  `Final`; the durable marker clears only when a complete replay pass has all
+  replay materialization batches acknowledged. A fast permanent rejection or
+  trim during a pass aborts it, discards partial replay rows and keeps/rebuilds
+  the durable marker, so rejected, partial or trimmed replay chunks cannot be
+  mistaken for acceptance. Each connection rebuilds in-memory resync state
+  from durable markers and rows, trimmed replay rows are replayed again, and
+  resync replay stays ahead of later event rows across restart.
+  `status` and `doctor` report the quarantined count as `outboxQuarantined`
+  and can read an index.db schema from before the quarantine column existed.
 
 ## Editing, removing and steering
 
@@ -204,12 +280,16 @@ An item looks like:
 | Situation | Behavior |
 | --- | --- |
 | Host or Connector offline | Dispatch is deferred; the row stays `queued`. Steer answers `503 host_offline`. |
+| Connector writer buffer full or socket closing | The frame was not accepted, so the command is never marked dispatched; the row returns to `queued` and dispatch retries later. |
 | Connector restarts mid-dispatch | The lease expires after 60s or the command result is unknown. Durable user-message evidence marks the row `done`; otherwise it is re-queued while attempts remain and finally resolved through the `needs_attention` compensation path. |
 | Server restarts | The startup sweep recovers stale leases and resumes dispatch. The command id prevents a double send. |
 | Turn fails | The `error` runtime still counts as dispatchable when the log has no open turn, so the next row is not stuck. |
+| Connector disconnects mid-turn | While the Host is offline, busy runtimes are unconditionally downgraded to `interrupted` under the session lock with server time and `source='server'`; a connector-authored runtime update later overwrites the server-sourced row regardless of clock skew; `interrupted` is dispatchable when the log has no open turn, so the mailbox resumes instead of stalling. |
 | Stale client revision | `409 queue_revision_conflict`; the client refreshes the snapshot. |
 | Turn ends before a steer request | `409 session/not-running`; benign, the row stays queued. |
 | DSH synthetic continuation turn | It becomes its own turn, and the failed turn before it keeps its error reason, so queue dispatch follows the real turn state. |
+| DSH Web temporarily unavailable on a Web-owned session | The send fails closed; it is not retried through the headless CLI or Desktop Bridge. |
+| Stop on a DSH Bridge-owned turn | Calls the Bridge 2.x `interruptSession` RPC. Success releases the pending run and reports `interrupted`; failure leaves the pending turn and timer intact and returns a mapped error. |
 | Connector rejects an attachment-only prompt | A harness that requires text returns `invalid_payload`; the row becomes `failed`, so edit it to add text or remove it. |
 
 ## Configuration and observability
@@ -218,13 +298,16 @@ An item looks like:
 | --- | --- | --- |
 | `WAYSTATION_HOST_QUEUE` | `1` | Enable the durable queue, `queue.v2` + `steer` capabilities and the dispatcher; `0` disables them and the routes answer 404 |
 | `WAYSTATION_QUEUE_RETENTION` | `168h` | How long terminal rows are kept before cleanup; `0` disables cleanup |
+| `WAYSTATION_NOTICE_MAX_WAIT` (Connector, also `--notice-max-wait`) | `0` | Caps how long an approval/question notice without a harness TTL stays open; `0` waits until answered. When set, an unanswered notice expires with a reason and the harness responder is notified of the timeout |
 
 Disabling the queue does not delete existing rows: they remain in the database
 and stop dispatching until the feature is re-enabled.
 
 Metrics:
 
-- `waystation_queue_depth{session_id}` — inbox-visible rows per session.
+- `waystation_queue_depth` — one unlabeled gauge with the total inbox-visible
+  queue rows across sessions. Individual per-session counts are aggregated in
+  memory so the metric has bounded cardinality.
 - `waystation_queue_dispatch_total{result}` — dispatch attempts by result.
 - `waystation_queue_wait_seconds` — time from enqueue to dispatch.
 - `waystation_queue_conflict_total` — revision conflicts returned.

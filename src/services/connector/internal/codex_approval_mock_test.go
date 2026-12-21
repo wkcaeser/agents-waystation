@@ -25,7 +25,7 @@ func TestRealCodexApprovalMock(t *testing.T) {
 	if os.Getenv("WAYSTATION_CODEX_APPROVAL_MOCK") != "1" {
 		t.Skip("set WAYSTATION_CODEX_APPROVAL_MOCK=1 to run the real Codex approval smoke")
 	}
-	t.Setenv("WAYSTATION_MOCK_KEY", "waystation-mock-key")
+	t.Setenv("AW_MOCK_KEY", "waystation-mock-key")
 	server := newCodexResponsesMock(t)
 	codexHome := writeMockCodexHome(t, server.URL+"/v1")
 	nonce := "QA-GW42-" + time.Now().Format("150405.000")
@@ -169,7 +169,7 @@ func TestRealCodexFullAccessSkipsApproval(t *testing.T) {
 	if os.Getenv("WAYSTATION_CODEX_APPROVAL_MOCK") != "1" {
 		t.Skip("set WAYSTATION_CODEX_APPROVAL_MOCK=1 to run the real Codex approval smoke")
 	}
-	t.Setenv("WAYSTATION_MOCK_KEY", "waystation-mock-key")
+	t.Setenv("AW_MOCK_KEY", "waystation-mock-key")
 	server := newCodexResponsesMock(t)
 	codexHome := writeMockCodexHome(t, server.URL+"/v1")
 	cwd := t.TempDir()
@@ -268,7 +268,7 @@ suppress_unstable_features_warning = true
 [model_providers.waystation-mock]
 name = "Waystation Mock"
 base_url = "` + baseURL + `"
-env_key = "WAYSTATION_MOCK_KEY"
+env_key = "AW_MOCK_KEY"
 wire_api = "responses"
 `
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {

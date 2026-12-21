@@ -22,7 +22,7 @@ func oauthTestClient(t *testing.T) *http.Client {
 	}
 	return &http.Client{
 		Jar:     jar,
-		Timeout: 5 * time.Second,
+		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

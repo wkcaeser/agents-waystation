@@ -164,6 +164,7 @@ func (s *Server) handleRenameHost(w http.ResponseWriter, r *http.Request, user U
 		return
 	}
 	s.requestLogger(r.Context()).Info("host renamed", "host_id", hostID, "name", name)
+	s.audit(r.Context(), user.ID, auditActionHostRename, "host", hostID, map[string]any{"name": name}, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": map[string]any{"id": hostID, "name": name}})
 }
 
@@ -264,5 +265,6 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, user U
 		s.hubV2.RemoveConnector(connector)
 	}
 	s.requestLogger(r.Context()).Info("host removed", "host_id", hostID, "connector_uninstall_requested", uninstalled)
+	s.audit(r.Context(), user.ID, auditActionHostDelete, "host", hostID, map[string]any{"uninstalled": uninstalled}, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uninstalled": uninstalled})
 }

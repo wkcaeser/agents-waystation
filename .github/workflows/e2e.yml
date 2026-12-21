@@ -1,0 +1,148 @@
+name: e2e
+
+# Manual maintainer workflow for the real Playwright integration suite
+# (e2e/v2). It is not part of the PR CI: the isolated stack (scripts/e2e-stack.sh)
+# needs Docker Compose Postgres/Redis, the built client, an installed DeepSeek
+# Harness with initialized web/headless profiles, and the `codex` and `claude`
+# CLIs on PATH (the stack waits for all three harness kinds). See e2e/README.md.
+#
+# Runs on the dedicated self-hosted runner labeled `waystation-e2e`. Dispatch it
+# with a focused spec list (default) or `full: true` for the whole suite.
+
+on:
+  workflow_dispatch:
+    inputs:
+      specs:
+        description: "Space-separated Playwright spec paths when full is false"
+        required: false
+        default: "e2e/v2/flow.spec.ts e2e/v2/new-session.spec.ts e2e/v2/queue-send.spec.ts"
+        type: string
+      full:
+        description: "Run the complete e2e/v2 suite instead of the focused specs"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: Playwright e2e (isolated stack)
+    runs-on: [self-hosted, waystation-e2e]
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: |
+            src/services/server/go.sum
+            src/services/connector/go.sum
+            src/packages/protocol/go.sum
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.15.0"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Check stack prerequisites
+        run: |
+          set -euo pipefail
+          # e2e-stack.sh prepends these directories for the DSH CLI.
+          export PATH="$HOME/.local/node24/bin:$HOME/.local/bin:$PATH"
+          for bin in docker go node pnpm dsh codex claude; do
+            if ! command -v "$bin" >/dev/null 2>&1; then
+              echo "::error::waystation-e2e runner is missing $bin (see e2e/README.md)" >&2
+              exit 1
+            fi
+          done
+          docker compose version >/dev/null
+          dsh_home="${SRC_DSH_HOME:-$HOME/.dsh}"
+          test -d "$dsh_home/profiles/web/node_modules" || {
+            echo "::error::missing DSH web profile node_modules under $dsh_home/profiles/web (see e2e/README.md)" >&2
+            exit 1
+          }
+          test -d "$dsh_home/profiles/headless/node_modules" || {
+            echo "::error::missing DSH headless profile node_modules under $dsh_home/profiles/headless" >&2
+            exit 1
+          }
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
+      - name: Build client
+        run: pnpm --filter @waystation/client build
+
+      - name: Start PostgreSQL and Redis
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose.dev.yml up -d postgres redis
+          for _ in $(seq 1 30); do
+            if docker compose -f deploy/compose.dev.yml exec -T postgres pg_isready -U waystation -d waystation >/dev/null 2>&1 \
+               && docker compose -f deploy/compose.dev.yml exec -T redis redis-cli ping 2>/dev/null | grep -q PONG; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::PostgreSQL/Redis did not become ready" >&2
+          exit 1
+
+      - name: Reset and start isolated stack
+        run: |
+          set -euo pipefail
+          ./scripts/e2e-stack.sh reset
+          WAYSTATION_MOCK_HARNESS=1 ./scripts/e2e-stack.sh up
+          ./scripts/e2e-stack.sh status
+
+      - name: Run full Playwright suite
+        if: ${{ inputs.full }}
+        run: pnpm exec playwright test
+
+      - name: Run focused Playwright specs
+        if: ${{ !inputs.full }}
+        env:
+          E2E_SPECS: ${{ inputs.specs }}
+        run: |
+          set -euo pipefail
+          read -r -a specs <<< "$E2E_SPECS"
+          if [ "${#specs[@]}" -eq 0 ]; then
+            echo "::error::specs input is empty; pass spec paths or set full=true" >&2
+            exit 1
+          fi
+          pnpm exec playwright test "${specs[@]}"
+
+      - name: Stop isolated stack
+        if: always()
+        run: ./scripts/e2e-stack.sh down || true
+
+      - name: Upload e2e logs and artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          # DSH logs are deliberately excluded: they contain the isolated DSH
+          # Web launch token. Server/connector/mock logs carry no credentials.
+          path: |
+            /tmp/waystation-e2e/logs/server.log
+            /tmp/waystation-e2e/logs/connector.log
+            /tmp/waystation-e2e/logs/mock-llm.jsonl
+            /tmp/waystation-e2e/logs/mock-llm.out
+            test-results/
+          if-no-files-found: ignore

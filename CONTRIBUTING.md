@@ -57,8 +57,8 @@ cp .env.example .env
 # The server refuses to start with the example value.
 
 make db-up             # PostgreSQL on 127.0.0.1:55432, Redis on 127.0.0.1:56379
-make dev-server        # terminal 1: http://127.0.0.1:8080
 make build-client      # bundle the web client into src/apps/client/dist
+make dev-server        # terminal 1: http://127.0.0.1:8080
 make dev-connector     # terminal 2: run this host's Connector
 ```
 
@@ -92,20 +92,35 @@ start from an empty database, remove the volume explicitly.
 3. `node scripts/check-connect-oauth.mjs` — Connect page PKCE/Google hand-off
    regression checks (start URL, deep-link callback exchange, state/expiry
    rejection, cold-start storage and old-server fallback).
-4. Version consistency — `python3 scripts/version.py --check` and
+4. Vendor integrity — `make check-vendor` recomputes every file hash under
+   `src/apps/client/vendor/dsh/{packages,web-shell}` and compares it with
+   `vendor/dsh/INTEGRITY.json`. Never hand-edit the mirrored tree; change a
+   recorded patch and regenerate.
+5. First-screen budget gate — `node scripts/test-build-budget.mjs` checks the
+   production build's 2 MB gzip gate and `--allow-budget-overrun` behavior.
+6. Version consistency — `python3 scripts/version.py --check` and
    `python3 scripts/test_version.py` compare `version.json` with every mirrored
    manifest (see [Release process](#release-process)).
-5. Protocol drift — `buf lint`, `buf generate`, and `git diff --exit-code` on
+7. Protocol drift — `buf lint`, `buf generate`, and `git diff --exit-code` on
    `src/packages/protocol/gen`. Stale generated bindings fail the check; run
    `make protocol` and commit the result.
-6. Go — `go test` and `go vet` for `src/services/server` and
+8. Go — `go test` and `go vet` for `src/services/server` and
    `src/services/connector`.
-7. TypeScript — typecheck for `@waystation/protocol-bindings`,
+9. TypeScript — typecheck for `@waystation/protocol-bindings`,
    `@waystation/client-core`, and `@waystation/client`; Vitest for
    `client-core` and the client.
 
-`make test` runs only steps 6 and 7 (Go tests/vet, TypeScript typecheck and
+`make test` runs only steps 8 and 9 (Go tests/vet, TypeScript typecheck and
 tests) when you want a faster inner loop. It does not replace `make check`.
+
+Useful focused checks:
+
+| Target | Effect |
+| --- | --- |
+| `make test-race` | Go suites with the race detector; set `WAYSTATION_TEST_DB_URL` so database tests run |
+| `make check-vendor` | Offline verification of the vendored DSH tree against `INTEGRITY.json` |
+| `make check-vendor-replay` | Mirror the pinned DSH release from npm into a temp directory, replay patches and verify (network; no repo writes) |
+| `make check-boot` | Production client build plus the Playwright boot audit (needs Chromium) |
 
 Database-backed Go tests use `WAYSTATION_TEST_DB_URL`; without it they skip the
 database parts, which still counts as a pass. Start `make db-up` and export the
@@ -140,8 +155,10 @@ load-earlier and phone-width queue failures) can reach the test database.
 
 See [e2e/README.md](e2e/README.md) for the ports, seeded sessions, and the
 additional `make chaos`, `make audit`, `make e2e-perf`, and `make e2e-soak`
-targets. **Public CI does not run Playwright** — no browser suite runs on a
-pull request — so run it locally when your change affects the client, realtime
+targets. **Public pull-request CI does not run the full Playwright E2E suite**
+(it does run the offline boot audit); the full suite is available through the
+manual `e2e.yml` workflow on the self-hosted `waystation-e2e` runner or
+locally. Run it locally when your change affects the client, realtime
 transport, or the host queue, and say in the PR that you did.
 
 ### Protocol changes
@@ -159,7 +176,16 @@ transport, or the host queue, and say in the PR that you did.
 
 - Add or update unit tests for every behavior change. A bug fix needs a test
   that fails before the fix.
+- Client changes should cover the relevant search, push-settings, routing/URL
+  sync, slot-lifecycle, accessibility and connection-fatal paths as
+  appropriate; reusable tests live next to the modules under
+  `src/apps/client/src`.
+- Database concurrency, subscription ordering, delivery and migration changes
+  should be checked with `make test-race` as well as the normal suite.
 - Realtime, queue, or client changes must run the integration stack above.
+- Changes under `src/apps/client/vendor/dsh` must be expressed as patches and
+  verified with `make check-vendor`; use `make check-vendor-replay` before
+  adopting a new DSH release.
 - Mocks are not verification. State honestly which operating systems, devices,
   shells, and real harnesses you exercised, and which you did not (see the PR
   template's "not verified" line).
@@ -212,37 +238,48 @@ See [MAINTAINERS.md](MAINTAINERS.md) for how decisions and releases are made.
 ## Release process
 
 This is the short version for contributors; maintainers do the actual release.
+The full workflow, commands and verification steps are in
+[Development](docs/development.md#release-procedure).
 
-- `version.json` is the source of truth for the app version (currently `0.1.1`
-  preview, protocol `2`). Mirrored literals must match it, and `make check`
-  enforces them:
+- `version.json` is the source of truth for the app version, channel and
+  protocol (currently `0.1.2` preview, protocol `2`). Mirrored literals must
+  match it, and `make check` enforces them:
   - `src/apps/shell-desktop/src-tauri/tauri.conf.json`
   - `src/apps/shell-desktop/src-tauri/Cargo.toml`
   - `src/services/connector/internal/version.go` (`ConnectorVersion`)
-  - `src/apps/client/src/aw-services.client.ts` (`BRAND_VERSION`)
-- Add release notes at `docs/releases/<tag>.md` (for example
-  `docs/releases/v0.1.1.md`). The release workflow refuses to publish without
-  that file.
-- Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`; maintainers
-  can also dispatch the workflow with its `tag` and optional pre-release inputs.
-  The workflow checks that `version.json` equals the tag, runs `make check`,
-  builds the Server and Connector binaries for six `os/arch` targets, generates
-  `artifact-manifest.json` and `SHA256SUMS`, and creates a **draft** GitHub
-  release.
+  - `src/apps/client/src/aw-services/brand.ts` (`BRAND_VERSION`)
+- Add release notes at `docs/releases/<tag>.md` (including the `v`; for example
+  `docs/releases/v0.1.2.md`). The release workflow's draft job refuses to run
+  without that file and uses it as the release body.
+- Pushing a `v*` tag triggers `.github/workflows/release.yml` (forced tag
+  updates are skipped); maintainers can also dispatch the workflow with `tag`,
+  optional `prerelease` and `build_only` inputs. The workflow checks that
+  `version.json` equals the tag, runs `make check` against PostgreSQL, builds
+  the 12 Go binaries (Server and Connector for `linux`/`darwin`/`windows` ×
+  `amd64`/`arm64`), generates `artifact-manifest.json` and `SHA256SUMS` for
+  those binaries, and creates a **draft** GitHub release. `build_only` stops
+  after validation and builds.
 - The 12 Go assets are named `<os>-<arch>_waystation-server[.exe]` and
   `<os>-<arch>_waystation-connector[.exe]` for `linux`/`darwin`/`windows` ×
-  `amd64`/`arm64`. The Windows installer and Android APK come from the manual
-  `.github/workflows/desktop-mobile.yml` workflow, not from the tag; the
-  published assets are
-  `waystation-<version>-x64-windows-setup.exe` and
-  `waystation-<version>-arm64-android.apk`. A complete release carries 14
-  artifacts (the 12 Go binaries plus those two packages); attach the packages,
-  regenerate `artifact-manifest.json` and `SHA256SUMS` so they cover all 14,
-  review the draft, and publish it. The macOS arm64 build from the manual
-  workflow is a workflow artifact and is not part of the published 0.1.1
-  release.
+  `amd64`/`arm64`. The Windows installer
+  (`waystation-<version>-x64-windows-setup.exe`, per-user NSIS, unsigned) and
+  Android APK (`waystation-<version>-arm64-android.apk`, arm64, signed with the
+  shared preview/debug keystore) come from the manual
+  `.github/workflows/desktop-mobile.yml` workflow, not from the tag.
+- **Published asset policy:** a complete release carries 14 artifacts — the 12
+  Go binaries, the Windows NSIS installer and the Android APK — all built from
+  the same release tag commit. The draft from `release.yml` initially has only
+  the 12 Go binaries plus a manifest and checksums covering them. Build the
+  Windows and Android packages from that same tag/commit, attach them to the
+  draft, regenerate `artifact-manifest.json` and `SHA256SUMS` so they cover all
+  14 artifacts, verify the checksums and `gitSha`, review the draft, and publish
+  it. Do not publish a draft that lacks either package. The macOS arm64 build
+  from the manual workflow is a workflow artifact and is not part of the
+  published set.
 - Deploy the Server and the web client from the same commit: the client is
-  served by the server and the two are released as a compatible pair.
+  served by the Server and the two are released as a compatible pair. Use the
+  same release's Connector binaries for Hosts, and reinstall the desktop package
+  only when its bundled Connector sidecar or the native shell changes.
 
 ## Security
 

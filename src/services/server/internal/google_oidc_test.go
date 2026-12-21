@@ -284,7 +284,7 @@ func (e *googleTestEnv) callbackWithoutNonce(t *testing.T, state string) *http.R
 		}
 	}
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

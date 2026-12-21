@@ -111,6 +111,42 @@ func TestCodexSessionEventsSequence(t *testing.T) {
 	}
 }
 
+func TestCodexSteerKeepsNativeTurnAndAbortedOutcome(t *testing.T) {
+	home := t.TempDir()
+	const threadID = "01a1b4fe-2111-7ae3-b52f-0a08b5adc4b3"
+	path := writeRolloutFile(t, home, "rollout-"+threadID+".jsonl",
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"`+threadID+`","cwd":"/tmp"}}`,
+		`{"timestamp":"2026-12-18T10:00:01Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"active-turn"}}`,
+		`{"timestamp":"2026-12-18T10:00:02Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","turn_id":"active-turn","item":{"type":"UserMessage","id":"first-user","content":[{"type":"text","text":"Inspect the build"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:03Z","ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"active-turn","item":{"type":"AgentMessage","id":"initial-answer","content":[{"type":"text","text":"Checking the build"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:04Z","ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"active-turn","item":{"type":"UserMessage","id":"steer-user","content":[{"type":"text","text":"Focus on the failing test"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:05Z","ordinal":5,"type":"event_msg","payload":{"type":"item_completed","turn_id":"active-turn","item":{"type":"CommandExecution","id":"test-call","command":["go","test"],"status":"completed","aggregatedOutput":"test failed","exitCode":0}}}`,
+		`{"timestamp":"2026-12-18T10:00:06Z","ordinal":6,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"active-turn","reason":"interrupted"}}`,
+	)
+	session, err := ParseCodexSession("dev-1", home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drafts, err := codexSessionEvents(session, converterContext{FallbackTS: session.UpdatedAtMS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convRequireEventTypes(t, drafts, []string{
+		EventTurnStart, EventUserMessage, EventStepStart, EventAssistantMessage, EventStepEnd,
+		EventUserMessage, EventStepStart, EventToolCall, EventToolResult, EventStepEnd, EventTurnEnd,
+	})
+	convRequireValid(t, drafts)
+	turnID := nativeTurnID("codex", session.SessionID, "active-turn")
+	for _, draft := range drafts {
+		if got := draft.Event.GetTurnId(); got != turnID {
+			t.Fatalf("%s belongs to turn %q, want native turn %q", draft.Event.GetType(), got, turnID)
+		}
+	}
+	if end := convFindEvent(drafts, EventTurnEnd).GetBody().GetTurnEnd(); end.GetReason() != TurnReasonAborted {
+		t.Fatalf("turn end = %q, want aborted", end.GetReason())
+	}
+}
+
 // TestCodexSessionEventsFailedTool covers the failed-command flag: a non-zero
 // exit code is a tool error even when the native status word says completed.
 func TestCodexSessionEventsFailedTool(t *testing.T) {

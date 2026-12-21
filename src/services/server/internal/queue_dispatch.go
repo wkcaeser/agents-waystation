@@ -39,14 +39,16 @@ func (s *Server) queueRuntimeActive(ctx context.Context, sessionID string) bool 
 // queueRuntimeDispatchable reports whether a new turn may start. `error` means
 // the previous turn ended abnormally; there is no active run, so the queued
 // head must still be allowed to dispatch (otherwise one failed turn would
-// stall the queue forever). `unknown` never dispatches.
+// stall the queue forever). `interrupted` is likewise a terminal state once
+// the durable log has no open turn; a connector disconnect downgrade must not
+// leave the queue permanently blocked. `unknown` never dispatches.
 func (s *Server) queueRuntimeDispatchable(ctx context.Context, sessionID string) bool {
 	status := s.v2RuntimeStatusFrame(ctx, sessionID)
 	if status == nil {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(status.GetState())) {
-	case "idle", "error":
+	case "idle", "error", "interrupted":
 	default:
 		return false
 	}
@@ -280,9 +282,7 @@ func (s *Server) broadcastQueueSnapshot(ctx context.Context, sessionID, cause st
 	if err != nil {
 		return
 	}
-	if s.metrics != nil {
-		s.metrics.QueueDepth.WithLabelValues(sessionID).Set(float64(len(snapshot.Items)))
-	}
+	s.recordQueueDepth(sessionID, len(snapshot.Items))
 	queuePB := queueSnapshotToPB(snapshot)
 	// Eventize the queue mutation into the session log so it survives reconnects
 	// and replays like any other state; the frame below stays as a compatibility
@@ -303,10 +303,33 @@ func (s *Server) queueSnapshotFor(ctx context.Context, userID, sessionID string)
 	if err != nil {
 		return nil
 	}
-	if s.metrics != nil {
-		s.metrics.QueueDepth.WithLabelValues(sessionID).Set(float64(len(snapshot.Items)))
-	}
+	s.recordQueueDepth(sessionID, len(snapshot.Items))
 	return queueSnapshotToPB(snapshot)
+}
+
+// recordQueueDepth updates the unlabeled queue-depth gauge from one session's
+// visible queue snapshot. Per-session counts are aggregated internally and
+// zero entries are removed, so the exported series has bounded cardinality
+// (no session_id label).
+func (s *Server) recordQueueDepth(sessionID string, depth int) {
+	if s == nil || s.metrics == nil || sessionID == "" {
+		return
+	}
+	s.queueDepthMu.Lock()
+	if s.queueDepth == nil {
+		s.queueDepth = map[string]int{}
+	}
+	if depth > 0 {
+		s.queueDepth[sessionID] = depth
+	} else {
+		delete(s.queueDepth, sessionID)
+	}
+	total := 0
+	for _, value := range s.queueDepth {
+		total += value
+	}
+	s.metrics.QueueDepth.Set(float64(total))
+	s.queueDepthMu.Unlock()
 }
 
 /* ---- steer waiters ---- */

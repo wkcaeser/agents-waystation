@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -45,13 +46,17 @@ func (s *Store) evictRetainedTurnsTx(ctx context.Context, tx pgx.Tx, sessionID s
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM session_turn_index WHERE session_id=$1 AND start_seq < $2`, sessionID, keepFrom); err != nil {
+	turns, err := tx.Exec(ctx, `DELETE FROM session_turn_index WHERE session_id=$1 AND start_seq < $2`, sessionID, keepFrom)
+	if err != nil {
 		return 0, err
 	}
+	// Exactly filling the window can trim a bookkeeping prelude without
+	// removing a native turn. The first turn still proves the native start.
 	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
 		SET hot_from_seq=$2, earliest_seq=$2, history_floor_turn_id=$3,
-		    history_known_to_start=false, backfill_complete=false, updated_at=now()
-		WHERE session_id=$1`, sessionID, keepFrom, keepTurnID); err != nil {
+		    history_known_to_start=history_known_to_start AND NOT $4,
+		    backfill_complete=backfill_complete AND NOT $4, updated_at=now()
+		WHERE session_id=$1`, sessionID, keepFrom, keepTurnID, turns.RowsAffected() > 0); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_sessions SET earliest_seq=$2 WHERE id=$1`, sessionID, keepFrom); err != nil {
@@ -102,6 +107,8 @@ func (s *Store) EventGCCandidates(ctx context.Context, cutoff time.Time, limit i
 // catalog row and the read cursors. latest_seq is never rolled back: the next
 // materialization continues above it so clients keep a monotonic log.
 func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff time.Time) (bool, error) {
+	unlock := s.LockSessionWrite(sessionID)
+	defer unlock()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -143,7 +150,8 @@ func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff
 	}
 	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
 		SET hot_from_seq=latest_seq+1, earliest_seq=latest_seq+1,
-		    history_floor_turn_id='', backfill_requested_at=NULL, updated_at=now()
+		    history_floor_turn_id='', history_known_to_start=false, backfill_complete=false,
+		    backfill_requested_at=NULL, needs_repair=false, updated_at=now()
 		WHERE session_id=$1`, sessionID); err != nil {
 		return false, err
 	}
@@ -164,6 +172,15 @@ func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff
 // replay re-appended older turns above the live window and turn retention then
 // evicted the actual newest complete turns.
 func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) (bool, error) {
+	var repairRequested bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM session_event_coverage WHERE session_id=$1 AND needs_repair
+	)`, sessionID).Scan(&repairRequested); err != nil {
+		return false, err
+	}
+	if repairRequested {
+		return true, nil
+	}
 	var hasEvents bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=$1)`, sessionID).Scan(&hasEvents); err != nil {
 		return false, err
@@ -194,6 +211,28 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 	if hasOrphans {
 		return true, nil
 	}
+	// A terminal boundary without its start (for example a step/end or
+	// turn/end left behind when a connector identity migration's new start
+	// boundary was rejected) materializes as an empty completed turn in the
+	// client. Rebuild the window from the native session.
+	var hasOrphanEnds bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM session_events e
+		WHERE e.session_id=$1 AND (
+			(e.type=$2 AND e.turn_id<>'' AND NOT EXISTS (
+				SELECT 1 FROM session_events st
+				WHERE st.session_id=e.session_id AND st.type=$3 AND st.turn_id=e.turn_id))
+			OR
+			(e.type=$4 AND e.step_id<>'' AND NOT EXISTS (
+				SELECT 1 FROM session_events st
+				WHERE st.session_id=e.session_id AND st.type=$5 AND st.step_id=e.step_id))
+		)
+	)`, sessionID, eventTurnEnd, eventTurnStart, eventStepEnd, eventStepStart).Scan(&hasOrphanEnds); err != nil {
+		return false, err
+	}
+	if hasOrphanEnds {
+		return true, nil
+	}
 	// A closed turn that still receives events after its turn/end is a damaged
 	// window: the Connector folded a synthetic continuation turn (no human user
 	// message) into the previous turn. The client stops rendering at turn/end,
@@ -219,9 +258,6 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 	if err != nil {
 		return false, err
 	}
-	if openIndex <= 0 {
-		return false, nil
-	}
 	var maxComplete int64
 	err = s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(turn_index), -1) FROM session_turn_index
 		WHERE session_id=$1 AND status<>'open'`, sessionID).Scan(&maxComplete)
@@ -229,6 +265,16 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 		return false, err
 	}
 	if maxComplete < 0 {
+		return false, nil
+	}
+	// An open turn older than a complete turn means the connector opened a
+	// later turn without closing the earlier one (for example after an identity
+	// migration). The client would render the newer complete turn before an
+	// open older turn, or hide the open turn's events after its stale position.
+	if maxComplete > openIndex {
+		return true, nil
+	}
+	if openIndex <= 0 {
 		return false, nil
 	}
 	// A normal window keeps the newest complete turns immediately before the
@@ -241,6 +287,8 @@ func (s *Store) SessionWindowNeedsRepair(ctx context.Context, sessionID string) 
 // re-materialize the newest complete turns plus the open turn from the native
 // session. latest_seq is never rolled back; new events continue above it.
 func (s *Store) ResetSessionWindow(ctx context.Context, sessionID string) error {
+	unlock := s.LockSessionWrite(sessionID)
+	defer unlock()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -263,7 +311,7 @@ func (s *Store) ResetSessionWindow(ctx context.Context, sessionID string) error 
 		SET earliest_seq=$2, hot_from_seq=$2, backfill_complete=false,
 		    native_first_ordinal='', native_last_ordinal='', backfill_requested_at=NULL,
 		    history_floor_turn_id='', history_known_to_start=false,
-		    history_lost_before_turn_id='', updated_at=now()
+		    history_lost_before_turn_id='', needs_repair=false, updated_at=now()
 		WHERE session_id=$1`, sessionID, latestSeq+1); err != nil {
 		return err
 	}
@@ -287,7 +335,10 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 	rows, err := s.pool.Query(ctx, `SELECT s.id, s.user_id
 		FROM agent_sessions s
 		WHERE s.host_id=$1
-		  AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=s.id)
+		  AND (
+		    EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=s.id)
+		    OR EXISTS (SELECT 1 FROM session_event_coverage c WHERE c.session_id=s.id AND c.needs_repair)
+		  )
 		  AND (
 		    NOT EXISTS (SELECT 1 FROM session_turn_index t WHERE t.session_id=s.id)
 		    OR EXISTS (
@@ -302,12 +353,34 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 		      WHERE e.session_id=s.id AND t.status<>'open' AND t.end_seq>0 AND e.seq>t.end_seq
 		    )
 		    OR EXISTS (
+		      SELECT 1 FROM session_events e
+		      WHERE e.session_id=s.id AND (
+		        (e.type='turn/end' AND e.turn_id<>'' AND NOT EXISTS (
+		          SELECT 1 FROM session_events st
+		          WHERE st.session_id=e.session_id AND st.type='turn/start' AND st.turn_id=e.turn_id))
+		        OR
+		        (e.type='step/end' AND e.step_id<>'' AND NOT EXISTS (
+		          SELECT 1 FROM session_events st
+		          WHERE st.session_id=e.session_id AND st.type='step/start' AND st.step_id=e.step_id))
+		      )
+		    )
+		    OR EXISTS (
 		      SELECT 1 FROM session_turn_index o
 		      WHERE o.session_id=s.id AND o.status='open' AND o.turn_index>0
 		        AND COALESCE((SELECT MAX(t.turn_index) FROM session_turn_index t
 		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) >= 0
 		        AND COALESCE((SELECT MAX(t.turn_index) FROM session_turn_index t
 		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) < o.turn_index-1
+		    )
+		    OR EXISTS (
+		      SELECT 1 FROM session_turn_index o
+		      WHERE o.session_id=s.id AND o.status='open'
+		        AND COALESCE((SELECT MAX(t.turn_index) FROM session_turn_index t
+		                      WHERE t.session_id=s.id AND t.status<>'open'), -1) > o.turn_index
+		    )
+		    OR EXISTS (
+		      SELECT 1 FROM session_event_coverage c
+		      WHERE c.session_id=s.id AND c.needs_repair
 		    )
 		  )
 		LIMIT 100`, hostID)
@@ -324,6 +397,33 @@ func (s *Store) SessionsNeedingWindowRepair(ctx context.Context, hostID string) 
 		out = append(out, candidate)
 	}
 	return out, rows.Err()
+}
+
+// MarkSessionWindowNeedsRepair records a repair request without deleting the
+// retained window. Used when a reset succeeded but the follow-up materialization
+// request could not be delivered, so the next reconnect/subscribe retries.
+func (s *Store) MarkSessionWindowNeedsRepair(ctx context.Context, sessionID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(sessionID) == "" {
+		return ErrNotFound
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO session_event_coverage(session_id) VALUES($1)
+		ON CONFLICT (session_id) DO NOTHING`, sessionID); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE session_event_coverage
+		SET needs_repair=true, updated_at=now() WHERE session_id=$1`, sessionID)
+	return err
+}
+
+// ClearSessionWindowNeedsRepair clears the damage flag after a complete
+// materialization rebuilt the window.
+func (s *Store) ClearSessionWindowNeedsRepair(ctx context.Context, sessionID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(sessionID) == "" {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE session_event_coverage
+		SET needs_repair=false, updated_at=now() WHERE session_id=$1`, sessionID)
+	return err
 }
 
 // EventBytes reports the approximate size of the retained event payload. It is

@@ -54,8 +54,9 @@ func mockSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventDr
 		})
 	}
 	return BuildConversationEvents(session.HarnessKind, session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }

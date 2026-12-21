@@ -5,7 +5,7 @@
 // real controller registry, command correlation, fold, dsh-mapping and the DSH
 // face logic all run without a browser or a network.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { create } from "@bufbuild/protobuf";
 import {
   AssetRefSchema,
@@ -28,6 +28,7 @@ import {
   type AwV2SessionsOptions,
 } from "./aw-v2-sessions";
 import { setActiveSession } from "../session-selection";
+import { getAwLocale, setAwLocale } from "../i18n";
 import {
   MutableEventWindow,
   type AwSessionsService,
@@ -40,10 +41,21 @@ import type {
   AwHost,
   AwNotice,
   AwQueueSnapshot,
+  AwSessionSearchOptions,
+  AwSessionSearchPage,
   AwSessionRow,
 } from "./aw-client";
 
 const SESSION_ID = "sess-1";
+
+let previousLocale: "zh" | "en";
+beforeAll(() => {
+  previousLocale = getAwLocale();
+  setAwLocale("zh");
+});
+afterAll(() => {
+  setAwLocale(previousLocale);
+});
 
 /* -------------------------------------------------------------------------- */
 /* Fixtures                                                                   */
@@ -296,6 +308,17 @@ class FakeAwClient implements AwClient {
 
   async archiveSession(): Promise<void> {
     return Promise.resolve();
+  }
+
+  searchCalls: Array<{ query: string; options: AwSessionSearchOptions | undefined }> = [];
+  searchImpl:
+    | ((query: string, options?: AwSessionSearchOptions) => Promise<AwSessionSearchPage>)
+    | null = null;
+
+  async searchSessions(query: string, options?: AwSessionSearchOptions): Promise<AwSessionSearchPage> {
+    this.searchCalls.push({ query, options });
+    if (this.searchImpl !== null) return this.searchImpl(query, options);
+    return { rows: [], hasMore: false };
   }
 
   async hosts(): Promise<AwHost[]> {
@@ -926,6 +949,33 @@ describe("v2 incremental window updates", () => {
     // The prefix is the same object identity, so stock reducers can keep their
     // existing turn/context state and only append the new entries.
     expect(after.entries[0]).toBe(before.entries[0]);
+  });
+
+  it("replaces the window when an existing entry's content changes at the same seq/time", async () => {
+    const context = setup();
+    await context.sessions.refresh();
+    const base = [
+      fx.turnStartEvent(1, 0, { turnId: "turn-1" }),
+      fx.stepStartEvent(2, 0, 0, { turnId: "turn-1", stepId: "step-1" }),
+      fx.assistantDeltaEvent(3, "hel", { turnId: "turn-1", stepId: "step-1", messageId: "m-1" }),
+    ];
+    const reference = await openWith(context, base);
+    const before = reference.binding.eventSource.getSnapshot();
+    expect(JSON.stringify(before.entries)).toContain("hel");
+    expect(JSON.stringify(before.entries)).not.toContain("hello");
+
+    // A transient chunk extends the same streaming assistant message without
+    // moving its seq/time; the content hash must still detect the update and
+    // publish a replace (not skip it as "unchanged").
+    context.transport.deliver(
+      fx.transientDeltaFrame(SESSION_ID, [
+        fx.assistantDeltaEvent(4, "lo", { turnId: "turn-1", stepId: "step-1", messageId: "m-1" }),
+      ]),
+    );
+    await waitFor(() => JSON.stringify(reference.binding.eventSource.getSnapshot().entries).includes("hello"));
+    const after = reference.binding.eventSource.getSnapshot();
+    expect(after.change.kind).toBe("replace");
+    expect(after.entries.length).toBe(before.entries.length);
   });
 });
 
@@ -2392,5 +2442,227 @@ describe("session event window contract (0.3)", () => {
     snapshot = window.getSnapshot();
     expect(snapshot.change).toEqual({ kind: "settle-assistant", attemptId: "attempt-2" });
     expect(snapshot.entries).toEqual([first, durable]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Session search                                                             */
+/* -------------------------------------------------------------------------- */
+
+describe("v2 session search", () => {
+  it("maps REST rows to SearchResults items and caches by normalized query", async () => {
+    const context = setup();
+    context.client.searchImpl = async () => ({
+      rows: [
+        row({ id: "sess-1", snippet: "matched excerpt" }),
+        row({ id: "sess-2" }),
+      ],
+      hasMore: true,
+      nextCursor: "next-page",
+    });
+
+    const first = await context.sessions.search("  Fix Flaky  ");
+    expect(first).toEqual({
+      ok: true,
+      value: {
+        items: [
+          { sessionId: "sess-1", snippet: "matched excerpt" },
+          { sessionId: "sess-2" },
+        ],
+        hasMore: true,
+      },
+    });
+    expect(context.client.searchCalls).toHaveLength(1);
+    expect(context.client.searchCalls[0]).toMatchObject({
+      query: "Fix Flaky",
+      options: { limit: 20 },
+    });
+
+    // Same trimmed/case-normalized query is served from the short cache.
+    const second = await context.sessions.search("fix flaky");
+    expect(second).toEqual(first);
+    expect(context.client.searchCalls).toHaveLength(1);
+
+    // Cached items are copies: a caller mutating one cannot poison the cache.
+    if (first.ok) {
+      (first.value.items[0] as { snippet?: string }).snippet = "mutated";
+    }
+    const third = await context.sessions.search("FIX FLAKY");
+    expect(third.ok).toBe(true);
+    if (third.ok) {
+      expect((third.value.items[0] as { snippet?: string }).snippet).toBe("matched excerpt");
+    }
+  });
+
+  it("handles empty queries, pre-aborted signals and aborted requests without caching", async () => {
+    const context = setup();
+    expect(await context.sessions.search("   ")).toEqual({
+      ok: true,
+      value: { items: [], hasMore: false },
+    });
+    expect(context.client.searchCalls).toHaveLength(0);
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("stop"));
+    const preResult = await context.sessions.search("fix", preAborted.signal);
+    expect(preResult.ok).toBe(false);
+    if (!preResult.ok) expect(preResult.error.code).toBe("aborted");
+    expect(context.client.searchCalls).toHaveLength(0);
+
+    let calls = 0;
+    context.client.searchImpl = (_query, options) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            "abort",
+            () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            { once: true },
+          );
+        });
+      }
+      return Promise.resolve({ rows: [row()], hasMore: false });
+    };
+    const controller = new AbortController();
+    const pending = context.sessions.search("abortable", controller.signal);
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted).toMatchObject({ ok: false, error: { code: "aborted" } });
+    // The aborted request did not populate the cache; a retry hits the client.
+    const retried = await context.sessions.search("abortable");
+    expect(retried).toMatchObject({ ok: true, value: { items: [{ sessionId: SESSION_ID }] } });
+    expect(calls).toBe(2);
+  });
+
+  it("maps search failures into RemoteResult and retries after a failure", async () => {
+    const context = setup();
+    let calls = 0;
+    context.client.searchImpl = async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error("search unavailable"), { code: "search_failed" });
+      }
+      return { rows: [row()], hasMore: false };
+    };
+    const failed = await context.sessions.search("boom");
+    expect(failed).toMatchObject({
+      ok: false,
+      error: { code: "search_failed", message: "search unavailable", isDSHRemoteError: true },
+    });
+    expect(context.client.searchCalls).toHaveLength(1);
+    const ok = await context.sessions.search("boom");
+    expect(ok.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it("falls back to local catalog filtering when the client has no search helper", async () => {
+    const context = setup({
+      rows: [
+        row({ id: "a", title: "Fix flaky test", cwd: "/work/repo" }),
+        row({ id: "b", title: "Other", cwd: "/work/flaky" }),
+        row({ id: "c", title: "Unrelated", cwd: "/work/other" }),
+      ],
+    });
+    await context.sessions.refresh();
+    (context.client as unknown as { searchSessions?: unknown }).searchSessions = undefined;
+    const result = await context.sessions.search("flaky");
+    expect(result).toMatchObject({
+      ok: true,
+      value: { items: [{ sessionId: "a" }, { sessionId: "b" }], hasMore: false },
+    });
+  });
+
+  it("clears cached searches on catalog refresh", async () => {
+    const context = setup();
+    let calls = 0;
+    context.client.searchImpl = async () => {
+      calls += 1;
+      return { rows: [row({ id: `s-${calls}` })], hasMore: false };
+    };
+    await context.sessions.search("cache-refresh");
+    await context.sessions.search("cache-refresh");
+    expect(calls).toBe(1);
+    await context.sessions.refresh();
+    await context.sessions.search("cache-refresh");
+    expect(calls).toBe(2);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Service-layer localization                                                 */
+/* -------------------------------------------------------------------------- */
+
+describe("v2 service localization", () => {
+  it("renders prompt errors in the active locale", async () => {
+    const previous = getAwLocale();
+    try {
+      const context = setup();
+      await context.sessions.refresh();
+      const reference = await openWith(context, closedTurnEvents());
+      const session = faceOf(reference);
+
+      setAwLocale("en");
+      const english = await session.prompt([], "queue");
+      expect(english.ok).toBe(false);
+      if (!english.ok) expect(english.error.message).toBe("The message is empty.");
+
+      setAwLocale("zh");
+      const chinese = await session.prompt([], "queue");
+      expect(chinese.ok).toBe(false);
+      if (!chinese.ok) expect(chinese.error.message).toBe("消息内容为空。");
+    } finally {
+      setAwLocale(previous);
+    }
+  });
+});
+
+describe("v2 resume hooks", () => {
+  it("only refreshes the catalog on resume and leaves socket wake to the single resume policy", async () => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    const add = (type: string, fn: (...args: unknown[]) => void): void => {
+      let set = listeners.get(type);
+      if (set === undefined) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    };
+    const remove = (type: string, fn: (...args: unknown[]) => void): void => {
+      listeners.get(type)?.delete(fn);
+    };
+    const emit = (type: string, event?: unknown): void => {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+    };
+    const fakeDocument = { visibilityState: "hidden", addEventListener: add, removeEventListener: remove };
+    const fakeWindow = { addEventListener: add, removeEventListener: remove };
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("window", fakeWindow);
+    try {
+      const context = setup();
+      const wake = vi.spyOn(context.v2, "wake");
+      const refresh = vi.spyOn(context.sessions, "refresh");
+      const baseline = refresh.mock.calls.length;
+
+      emit("visibilitychange");
+      expect(refresh).toHaveBeenCalledTimes(baseline);
+
+      fakeDocument.visibilityState = "visible";
+      emit("visibilitychange");
+      emit("pageshow", { type: "pageshow", persisted: false });
+      expect(refresh).toHaveBeenCalledTimes(baseline + 1);
+
+      emit("pageshow", { type: "pageshow", persisted: true });
+      emit("online", { type: "online" });
+      expect(refresh).toHaveBeenCalledTimes(baseline + 3);
+      expect(wake).not.toHaveBeenCalled();
+      await Promise.resolve();
+
+      context.sessions.dispose();
+      expect(listeners.get("visibilitychange")?.size ?? 0).toBe(0);
+      expect(listeners.get("pageshow")?.size ?? 0).toBe(0);
+      expect(listeners.get("online")?.size ?? 0).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

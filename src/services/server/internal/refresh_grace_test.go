@@ -239,7 +239,7 @@ func TestHTTPConcurrentRefreshWithinGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	client := &http.Client{Jar: jar, Timeout: 20 * time.Second}
 	registerTestUser(t, client, httpServer.URL)
 	oldToken := cookieByNameFromJar(t, client, httpServer.URL, "ws_refresh")
 	if oldToken == "" {

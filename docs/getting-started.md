@@ -5,10 +5,11 @@ client. You can start on the hosted instance in under a minute, or self-host
 with Docker Compose (recommended for private code); a source checkout is
 described at the end.
 
-Agents Waystation is at **0.1.1 preview** (API v1, WTP v2). Desktop installers
-are unsigned, the CI Android APK is signed with the repository's shared preview
-(debug) keystore, and the web client is Chinese-first (English strings are
-included). See the [0.1.1 downloads](releases/v0.1.1.md#downloads) for the
+Agents Waystation is at **0.1.2 preview** (API v1, WTP v2). Desktop installers
+are unsigned, the CI Android APK is a preview build signed with the project
+preview (debug) key (v0.1.2 uses a different key from v0.1.1, so uninstall the
+old APK first), and the web client is Chinese-first (English strings are
+included). See the [0.1.2 downloads](releases/v0.1.2.md#downloads) for the
 Windows x64 installer, Android arm64 APK, and Server/Connector binaries.
 
 ## Before you start
@@ -129,7 +130,7 @@ The installer:
 
 - uses `--binary`/`-Binary`, an existing `bin/waystation-connector[.exe]`, a
   local Go build, or downloads the matching release asset (`--download` forces
-  the download on Linux/macOS; `--version 0.1.1` / `-Version 0.1.1` pins the
+  the download on Linux/macOS; `--version 0.1.2` / `-Version 0.1.2` pins the
   asset when downloading);
 - installs `waystation-connector` into `~/.local/bin` (or `/usr/local/bin` when
   run as root), and on Windows into `%LOCALAPPDATA%\AgentsWaystation`;
@@ -160,8 +161,9 @@ waystation-connector doctor
 ```
 
 `status --online` performs a read-only health check against the server;
-`doctor` checks the state directory, credentials, server reachability and the
-local harnesses.
+`doctor` checks the state directory, credentials, server reachability, the local
+harnesses, DSH Web/Bridge and ACP configuration, file watchers, outbox age and
+unsupported DSH session formats.
 
 ## 4. Check what the Connector found
 
@@ -247,9 +249,12 @@ copy accounts or history. The workspace UI is always the Server's web client
 (Android loads it into a content WebView after sign-in), and external `http(s)`
 links are opened in the system default browser through the Tauri opener plugin's
 `open_url` command rather than inside the app WebView; the remote capability is
-scoped to `http://` and `https://` URLs. The local Connect screen still uses the
-`open_external` app command for browser hand-offs such as Google sign-in. In a
-plain browser, external links open in a new tab.
+the `opener:allow-open-url` grant scoped to `http://` and `https://` URLs plus
+only the notification permission check/request/notify commands used by Tauri's
+injected Notification shim.
+The local Connect screen still uses the `open_external` app command for browser
+hand-offs such as Google sign-in. In a plain browser, external links open in a
+new tab.
 
 ![Desktop Connect screen](images/connect-desktop.png)
 
@@ -257,8 +262,10 @@ plain browser, external links open in a new tab.
   the machine it runs on can host sessions without a separate installer. It
   reuses the signed-in server session to pair the local Connector.
 - **Android**: a viewer/controller shell. It does **not** run a Connector or scan
-  files on the phone. Use the server machine's LAN address or an HTTPS domain —
-  `127.0.0.1` on a phone means the phone itself. File cards and `/api/file`
+  files on the phone. Serve the server over HTTPS for a LAN address (the app
+  rejects cleartext except `http://localhost`/`http://127.0.0.1`, and
+  `127.0.0.1` on a phone means the phone itself; the platform also allows only
+  its own bundled `tauri.localhost` asset origin). File cards and `/api/file`
   links open the system **save as** picker.
 
 Both shells load the server's web client, so server and web-client updates appear

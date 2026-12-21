@@ -24,11 +24,71 @@ import {
   type HelloFrame,
   type ServerFrame,
 } from "@waystation/protocol-bindings/v2/sync";
-import { PingFrameSchema } from "@waystation/protocol-bindings/v2/common";
+import { PingFrameSchema, type ErrorFrame } from "@waystation/protocol-bindings/v2/common";
 import type { V2ConnectionState, V2Transport } from "./sync";
 import { WTP_V2_PROTOCOL_VERSION } from "./types";
 
-const AUTH_CLOSE_CODES = new Set([1008, 4001, 4003]);
+/** State detail emitted for a fatal authentication rejection. */
+export const V2_UNAUTHORIZED_DETAIL = "unauthorized";
+/** State detail emitted when the Server rejects the protocol version. */
+export const V2_PROTOCOL_MISMATCH_DETAIL = "protocol_mismatch";
+
+export type V2FatalErrorKind = "unauthorized" | "protocol_mismatch";
+
+export interface V2FatalError {
+  readonly kind: V2FatalErrorKind;
+  /** Server error frame code, or `close_<code>` when only a close was seen. */
+  readonly code: string;
+  readonly message: string;
+}
+
+/**
+ * Error-frame codes that mean the connection cannot be recovered by simply
+ * reconnecting. Anything else (rate limiting, slow consumer, invalid frame on
+ * one request, internal errors) follows the normal reconnect/backoff path.
+ */
+const FATAL_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
+  "unauthorized",
+  "unauthenticated",
+  "auth_required",
+  "authentication_failed",
+]);
+const FATAL_PROTOCOL_ERROR_CODES: ReadonlySet<string> = new Set(["protocol_mismatch"]);
+
+/** Legacy custom close codes (pre-1008 style) that explicitly mean auth failed. */
+const LEGACY_AUTH_CLOSE_CODES: ReadonlySet<number> = new Set([4001, 4003]);
+
+function normalizeErrorCode(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+/**
+ * Classify a WebSocket close. The Server reuses 1008 (policy violation) for
+ * authentication/protocol failures, command rate limiting and slow consumers,
+ * so only the reason text can distinguish a terminal auth/protocol rejection
+ * from a transient close that should reconnect with backoff.
+ */
+export function classifyV2Close(code: number, reason: string): V2FatalError | null {
+  const text = reason.trim().toLowerCase();
+  if (LEGACY_AUTH_CLOSE_CODES.has(code)) {
+    return { kind: "unauthorized", code: `close_${code}`, message: reason || "authentication failed" };
+  }
+  if (code !== 1008) return null;
+  if (text.includes("protocol") && (text.includes("mismatch") || text.includes("version") || text.includes("unsupported"))) {
+    return { kind: "protocol_mismatch", code: "close_1008", message: reason || "protocol mismatch" };
+  }
+  if (
+    text.includes("auth") ||
+    text.includes("unauthor") ||
+    text.includes("ticket") ||
+    text.includes("login") ||
+    text.includes("credential")
+  ) {
+    return { kind: "unauthorized", code: "close_1008", message: reason || "authentication failed" };
+  }
+  // Command rate limit, slow consumer, or any other policy close: transient.
+  return null;
+}
 
 export interface V2SocketOptions {
   /** Same-origin realtime URL, for example /api/v1/realtime. */
@@ -45,6 +105,8 @@ export interface V2SocketOptions {
   onFrame: (frame: ServerFrame) => void;
   onState?: (state: V2ConnectionState, detail?: string) => void;
   onHello?: (hello: HelloFrame) => void;
+  /** Fired once when a fatal auth/protocol rejection stops reconnection. */
+  onFatalError?: (error: V2FatalError) => void;
   /** Test seam; defaults to the global WebSocket constructor. */
   WebSocketImpl?: typeof WebSocket;
 }
@@ -58,9 +120,11 @@ export class WaystationV2Socket implements V2Transport {
   private readonly WebSocketCtor: typeof WebSocket;
   private ws: WebSocket | null = null;
   private state: V2ConnectionState = "offline";
+  private stateDetail: string | undefined;
   private authSent = false;
   private everAuthenticated = false;
   private closedByUser = false;
+  private terminalErrorValue: V2FatalError | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -74,6 +138,7 @@ export class WaystationV2Socket implements V2Transport {
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
+  private connectPromise: Promise<void> | null = null;
   private requestCounter = 0;
 
   constructor(options: V2SocketOptions) {
@@ -92,6 +157,29 @@ export class WaystationV2Socket implements V2Transport {
     if (this.state === "online") return Promise.resolve();
     this.closedByUser = false;
     if (this.connectWaiter !== null) return this.waitForConnect();
+    // An explicit connect/retry clears a previous fatal rejection; otherwise
+    // the socket would stay terminal forever after login succeeds.
+    if (this.terminalErrorValue !== null) {
+      this.terminalErrorValue = null;
+      this.reconnectAttempt = 0;
+    }
+    // Replace any pending backoff timer with an immediate explicit attempt.
+    this.clearReconnect();
+    // Drop any previous socket (for example one the Server has not closed yet
+    // after a fatal error frame). Detaching it first means its close handler
+    // cannot clobber the replacement and its message handler cannot deliver
+    // stale frames into the new connection.
+    if (this.ws !== null) {
+      const previous = this.ws;
+      this.ws = null;
+      this.authSent = false;
+      this.clearPing();
+      try {
+        previous.close(1000, "reconnect");
+      } catch {
+        // Already closed.
+      }
+    }
     const promise = this.waitForConnect();
     this.open();
     return promise;
@@ -105,6 +193,8 @@ export class WaystationV2Socket implements V2Transport {
    */
   wake(force = false): void {
     if (this.closedByUser) return;
+    // A fatal auth/protocol rejection must not be retried by visibility wake.
+    if (this.terminalErrorValue !== null) return;
     this.reconnectAttempt = 0;
     if (force) {
       this.clearReconnect();
@@ -130,6 +220,7 @@ export class WaystationV2Socket implements V2Transport {
 
   disconnect(): void {
     this.closedByUser = true;
+    this.terminalErrorValue = null;
     this.clearReconnect();
     this.clearPing();
     this.settleConnect({ error: new Error("realtime socket disconnected") });
@@ -216,13 +307,18 @@ export class WaystationV2Socket implements V2Transport {
 
   onState(handler: (state: V2ConnectionState, detail?: string) => void): () => void {
     this.stateHandlers.add(handler);
-    handler(this.state);
+    handler(this.state, this.stateDetail);
     return () => this.stateHandlers.delete(handler);
   }
 
   /** The hello frame negotiated on this connection, if any. */
   helloFrame(): HelloFrame | null {
     return this.hello;
+  }
+
+  /** The fatal auth/protocol rejection that stopped reconnection, if any. */
+  fatalError(): V2FatalError | null {
+    return this.terminalErrorValue;
   }
 
   /* -------------------------------- socket -------------------------------- */
@@ -243,6 +339,8 @@ export class WaystationV2Socket implements V2Transport {
     this.ws = socket;
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.terminalErrorValue = null;
       this.reconnectAttempt = 0;
       this.authSent = false;
       // Auth must be the first frame on the wire.
@@ -278,6 +376,7 @@ export class WaystationV2Socket implements V2Transport {
       this.flushQueued();
     };
     socket.onmessage = (event: MessageEvent) => {
+      if (this.ws !== socket) return;
       if (!(event.data instanceof ArrayBuffer)) return;
       let frame: ServerFrame;
       try {
@@ -289,6 +388,9 @@ export class WaystationV2Socket implements V2Transport {
       if (frame.body.case === "hello") {
         this.hello = frame.body.value;
         this.opts.onHello?.(frame.body.value);
+      }
+      if (frame.body.case === "error") {
+        this.observeErrorFrame(frame.body.value);
       }
       this.opts.onFrame(frame);
       for (const handler of this.frameHandlers) handler(frame);
@@ -304,10 +406,48 @@ export class WaystationV2Socket implements V2Transport {
       this.clearPing();
       this.settleConnect({ error: new Error(`realtime socket closed (${event.code})`) });
       if (this.closedByUser) return;
-      const unauthorized = AUTH_CLOSE_CODES.has(event.code);
-      this.setState(unauthorized ? "error" : "offline", unauthorized ? "unauthorized" : event.reason || undefined);
+      if (this.terminalErrorValue !== null) {
+        // A fatal error frame already stopped the loop; the Server closing the
+        // socket afterwards must not schedule a reconnect.
+        this.clearReconnect();
+        return;
+      }
+      const fatal = classifyV2Close(event.code, event.reason);
+      if (fatal !== null) {
+        this.markFatal(fatal.kind, fatal.code, fatal.message);
+        return;
+      }
+      this.setState("offline", event.reason || undefined);
       this.scheduleReconnect();
     };
+  }
+
+  private observeErrorFrame(frame: ErrorFrame): void {
+    const code = normalizeErrorCode(frame.code);
+    if (FATAL_AUTH_ERROR_CODES.has(code)) {
+      this.markFatal("unauthorized", code, frame.message || "authentication failed");
+      return;
+    }
+    if (FATAL_PROTOCOL_ERROR_CODES.has(code)) {
+      this.markFatal("protocol_mismatch", code, frame.message || "protocol mismatch");
+      return;
+    }
+    // Non-fatal error frames (rate_limited, invalid_frame, host_offline, ...)
+    // keep the normal retry/reconnect path; only fatal rejections stop it.
+  }
+
+  private markFatal(kind: V2FatalErrorKind, code: string, message: string): void {
+    if (this.terminalErrorValue !== null) return;
+    const info: V2FatalError = { kind, code, message };
+    this.terminalErrorValue = info;
+    this.clearReconnect();
+    this.reconnectAttempt = 0;
+    this.clearPing();
+    const error = new Error(message || code) as Error & { code?: string };
+    error.code = code;
+    this.settleConnect({ error });
+    this.setState("error", kind === "unauthorized" ? V2_UNAUTHORIZED_DETAIL : V2_PROTOCOL_MISMATCH_DETAIL);
+    this.opts.onFatalError?.(info);
   }
 
   private write(frame: ClientFrame): void {
@@ -357,6 +497,7 @@ export class WaystationV2Socket implements V2Transport {
 
   private scheduleReconnect(): void {
     if (this.closedByUser) return;
+    if (this.terminalErrorValue !== null) return;
     this.clearReconnect();
     const min = this.opts.reconnectMinMs ?? 500;
     const max = this.opts.reconnectMaxMs ?? 30_000;
@@ -377,27 +518,50 @@ export class WaystationV2Socket implements V2Transport {
   }
 
   private setState(state: V2ConnectionState, detail?: string): void {
-    if (this.state === state) return;
+    if (this.state === state && this.stateDetail === detail) return;
     this.state = state;
+    this.stateDetail = detail;
     for (const handler of this.stateHandlers) handler(state, detail);
     this.opts.onState?.(state, detail);
   }
 
   private waitForConnect(): Promise<void> {
     if (this.state === "online") return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
+    if (this.connectPromise !== null) return this.connectPromise;
+    const promise = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.connectWaiter === null || this.connectWaiter.timer !== timer) return;
         this.connectWaiter = null;
+        this.connectPromise = null;
+        // A half-open/connecting socket that never opened must not stay as
+        // `this.ws` forever with no retry: drop it and let the socket's own
+        // reconnect loop own the next attempt.
+        const stale = this.ws;
+        this.ws = null;
+        this.authSent = false;
+        this.clearPing();
+        if (stale !== null) {
+          try {
+            stale.close(1000, "connect timeout");
+          } catch {
+            // Already closed.
+          }
+        }
+        this.setState("offline", "connect timeout");
+        this.scheduleReconnect();
         reject(new Error("realtime connect timeout"));
       }, 15_000);
       this.connectWaiter = { resolve, reject, timer };
     });
+    this.connectPromise = promise;
+    return promise;
   }
 
   private settleConnect(outcome: { resolve?: boolean; error?: Error }): void {
     const waiter = this.connectWaiter;
     if (waiter === null) return;
     this.connectWaiter = null;
+    this.connectPromise = null;
     clearTimeout(waiter.timer);
     if (outcome.error !== undefined) waiter.reject(outcome.error);
     else waiter.resolve();

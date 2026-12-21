@@ -10,9 +10,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +141,24 @@ func startTestSMTPServerTLS(t *testing.T) (string, <-chan string, *x509.CertPool
 	return listener.Addr().String(), messages, pool
 }
 
+func checkVerificationBody(t *testing.T, raw, link string) {
+	t.Helper()
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := msg.Header.Get("Content-Transfer-Encoding"); got != "base64" {
+		t.Fatalf("transfer encoding = %q, want base64", got)
+	}
+	body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), link) {
+		t.Fatal("decoded verification email is missing the link")
+	}
+}
+
 func TestSMTPEmailDeliverySendsVerificationMessage(t *testing.T) {
 	address, messages := startTestSMTPServer(t)
 	delivery, err := newSMTPEmailDelivery("smtp://"+address, "no-reply@example.com")
@@ -152,14 +173,14 @@ func TestSMTPEmailDeliverySendsVerificationMessage(t *testing.T) {
 	case message := <-messages:
 		for _, expected := range []string{
 			`From: "Agents Waystation" <no-reply@example.com>`,
-			"To: <user@example.com>",
+			"To: undisclosed-recipients:;",
 			"Subject: Verify your Agents Waystation email",
-			link,
 		} {
 			if !strings.Contains(message, expected) {
 				t.Fatalf("email message missing %q:\n%s", expected, message)
 			}
 		}
+		checkVerificationBody(t, message, link)
 	case <-time.After(3 * time.Second):
 		t.Fatal("SMTP server did not receive a message")
 	}
@@ -181,9 +202,7 @@ func TestSMTPEmailDeliverySendsVerificationMessageImplicitTLS(t *testing.T) {
 	}
 	select {
 	case message := <-messages:
-		if !strings.Contains(message, link) {
-			t.Fatalf("email message missing link:\n%s", message)
-		}
+		checkVerificationBody(t, message, link)
 	case <-time.After(3 * time.Second):
 		t.Fatal("implicit-TLS SMTP server did not receive a message")
 	}

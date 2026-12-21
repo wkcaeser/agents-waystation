@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -58,6 +59,7 @@ func TestPushServiceHasEphemeralKeysAndDedupe(t *testing.T) {
 }
 
 func TestPushServiceDeliversToSubscribedEndpoint(t *testing.T) {
+	t.Setenv(pushAllowedHostsEnv, "push.example.test")
 	store := NewStore(testStorePool(t))
 	ctx := context.Background()
 	user, err := store.CreateUser(ctx, "push-delivery-"+uuid.NewString()+"@example.com", "hash", "Push Delivery")
@@ -83,15 +85,54 @@ func TestPushServiceDeliversToSubscribedEndpoint(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer target.Close()
-	if err := store.UpsertPushSubscription(ctx, user.ID, target.URL+"/push", base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes()), base64.RawURLEncoding.EncodeToString(auth)); err != nil {
+	targetURL, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := "https://push.example.test/push"
+	if err := store.UpsertPushSubscription(ctx, user.ID, endpoint, base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes()), base64.RawURLEncoding.EncodeToString(auth)); err != nil {
 		t.Fatal(err)
 	}
 	service := newPushService(Config{}, store, nil)
+	service.client = &http.Client{Transport: rewriteTransport{target: targetURL}}
 	service.notify(ctx, user.ID, "Agent 需要你的审批", "session", "notice:test", "/?session=test")
 	if hits.Load() != 1 {
 		t.Fatalf("push endpoint hits = %d, want 1", hits.Load())
 	}
 	if !strings.HasPrefix(strings.ToLower(authorization), "vapid ") || bodyLength == 0 {
 		t.Fatalf("push request headers/body invalid: authorization=%q body=%d", authorization, bodyLength)
+	}
+}
+
+type rewriteTransport struct {
+	target *url.URL
+}
+
+func (r rewriteTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	clone := request.Clone(request.Context())
+	clone.URL.Scheme = r.target.Scheme
+	clone.URL.Host = r.target.Host
+	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func TestPushServiceSkipsAndDeletesDisallowedStoredEndpoint(t *testing.T) {
+	store := NewStore(testStorePool(t))
+	ctx := context.Background()
+	user, err := store.CreateUser(ctx, "push-legacy-"+uuid.NewString()+"@example.com", "hash", "Push Legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := "http://127.0.0.1:1/internal"
+	if err := store.UpsertPushSubscription(ctx, user.ID, endpoint, "p256dh", "auth"); err != nil {
+		t.Fatal(err)
+	}
+	service := &pushService{store: store, enabled: true}
+	service.notify(ctx, user.ID, "Agent 命令已结束", "body", "tag", "/")
+	subscriptions, err := store.ListPushSubscriptions(ctx, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subscriptions) != 0 {
+		t.Fatalf("disallowed stored subscriptions = %+v, want deleted", subscriptions)
 	}
 }

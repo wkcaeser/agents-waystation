@@ -118,6 +118,12 @@ export interface SessionSyncOptions {
   timeouts?: SessionSyncTimeouts;
   /** Minimum interval between ack frames; 0 sends on the next macrotask. */
   ackThrottleMs?: number;
+  /**
+   * Coalescing interval for transient live deltas (assistant chunks) before an
+   * emission reaches view subscribers. Durable frames, resync and teardown
+   * flush immediately. Default 33ms (~30fps).
+   */
+  transientEmitMs?: number;
   /** Advance the read cursor automatically when live events land. */
   autoAck?: boolean;
   fetchLimit?: number;
@@ -261,6 +267,7 @@ const DEFAULT_TIMEOUTS: Required<SessionSyncTimeouts> = {
   commandMs: 30_000,
 };
 const DEFAULT_ACK_THROTTLE_MS = 5000;
+const DEFAULT_TRANSIENT_EMIT_MS = 33;
 const DEFAULT_FETCH_LIMIT = 500;
 const DEFAULT_MAX_OUTBOX = 100;
 const DEFAULT_MAX_RESYNC_ATTEMPTS = 5;
@@ -402,6 +409,7 @@ export class SessionSyncController {
   private readonly limits: EventLogLimits | undefined;
   private readonly timeouts: Required<SessionSyncTimeouts>;
   private readonly ackThrottleMs: number;
+  private readonly transientEmitMs: number;
   private readonly autoAck: boolean;
   private readonly fetchLimit: number;
   private readonly maxOutbox: number;
@@ -448,6 +456,7 @@ export class SessionSyncController {
   private ackedSeq = 0n;
   private pendingAckSeq = 0n;
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
+  private transientEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
   private fetchInFlight: Promise<OlderPageResult> | null = null;
   private resyncRequested = false;
@@ -462,6 +471,23 @@ export class SessionSyncController {
   private disposed = false;
   private idCounter = 0;
 
+  /** Revisions that invalidate the folded-view cache (cheap identity checks). */
+  private optimisticRevision = 0;
+  private transientRevision = 0;
+  private viewCache: {
+    readonly view: SessionViewModel;
+    readonly sessionId: string | null;
+    readonly store: EventLogStore | null;
+    readonly storeRevision: number;
+    readonly optimisticRevision: number;
+    readonly transientRevision: number;
+    readonly runtimeFrame: RuntimeStatusFrame | null;
+    readonly queueFrame: QueueSnapshot | null;
+    readonly historyAvailable: boolean;
+    readonly hostOnline: boolean;
+    readonly pendingHistory: boolean;
+  } | null = null;
+
   constructor(options: SessionSyncOptions) {
     this.transport = options.transport;
     this.limits = options.limits;
@@ -474,6 +500,8 @@ export class SessionSyncController {
       commandMs: positiveInt(timeouts.commandMs, DEFAULT_TIMEOUTS.commandMs),
     };
     this.ackThrottleMs = options.ackThrottleMs ?? DEFAULT_ACK_THROTTLE_MS;
+    const transientEmitMs = options.transientEmitMs ?? DEFAULT_TRANSIENT_EMIT_MS;
+    this.transientEmitMs = Number.isFinite(transientEmitMs) ? Math.max(0, Math.floor(transientEmitMs)) : DEFAULT_TRANSIENT_EMIT_MS;
     this.autoAck = options.autoAck ?? true;
     this.fetchLimit = positiveInt(options.fetchLimit, DEFAULT_FETCH_LIMIT);
     this.maxOutbox = positiveInt(options.maxOutbox, DEFAULT_MAX_OUTBOX);
@@ -533,11 +561,42 @@ export class SessionSyncController {
 
   /** Current folded view (durable events + local optimistic echoes). */
   viewModel(): SessionViewModel {
+    const storeRevision = this.store === null ? -1 : this.store.revision;
+    const cached = this.viewCache;
+    if (
+      cached !== null &&
+      cached.sessionId === this.sessionIdValue &&
+      cached.store === this.store &&
+      cached.storeRevision === storeRevision &&
+      cached.optimisticRevision === this.optimisticRevision &&
+      cached.transientRevision === this.transientRevision &&
+      cached.runtimeFrame === this.runtimeFrame &&
+      cached.queueFrame === this.queueFrame &&
+      cached.historyAvailable === this.historyAvailableValue &&
+      cached.hostOnline === this.hostOnlineValue &&
+      cached.pendingHistory === this.pendingHistoryValue
+    ) {
+      return cached.view;
+    }
     if (!this.store || !this.sessionIdValue) {
-      return emptySessionViewModel({
+      const empty = emptySessionViewModel({
         sessionId: this.sessionIdValue ?? "",
         hasOlder: this.store?.hasOlder ?? false,
       });
+      this.viewCache = {
+        view: empty,
+        sessionId: this.sessionIdValue,
+        store: this.store,
+        storeRevision,
+        optimisticRevision: this.optimisticRevision,
+        transientRevision: this.transientRevision,
+        runtimeFrame: this.runtimeFrame,
+        queueFrame: this.queueFrame,
+        historyAvailable: this.historyAvailableValue,
+        hostOnline: this.hostOnlineValue,
+        pendingHistory: this.pendingHistoryValue,
+      };
+      return empty;
     }
     const optimisticEvents = this.optimisticEvents();
     const events = [
@@ -566,6 +625,19 @@ export class SessionSyncController {
         vm.runtime = frameRuntime;
       }
     }
+    this.viewCache = {
+      view: vm,
+      sessionId: this.sessionIdValue,
+      store: this.store,
+      storeRevision,
+      optimisticRevision: this.optimisticRevision,
+      transientRevision: this.transientRevision,
+      runtimeFrame: this.runtimeFrame,
+      queueFrame: this.queueFrame,
+      historyAvailable: this.historyAvailableValue,
+      hostOnline: this.hostOnlineValue,
+      pendingHistory: this.pendingHistoryValue,
+    };
     return vm;
   }
 
@@ -660,6 +732,7 @@ export class SessionSyncController {
     this.closeSession();
     this.disposed = true;
     this.syncPhase = "closed";
+    this.cancelTransientEmit();
     this.unregisterEvents?.();
     this.unregisterEvents = null;
     this.unregisterState?.();
@@ -669,6 +742,7 @@ export class SessionSyncController {
 
   private resetSession(): void {
     this.cancelAckTimer();
+    this.cancelTransientEmit();
     this.clearResyncTimeout();
     this.rejectWaiters(new NoOpenSessionError("session was reset"));
     this.rejectCommandWaiters(new NoOpenSessionError("session was reset"));
@@ -690,9 +764,12 @@ export class SessionSyncController {
     this.fetchParts = null;
     this.transientEvents = [];
     this.transientSeq = 0n;
+    this.transientRevision += 1;
+    this.optimisticRevision += 1;
     this.store = null;
     this.sessionIdValue = null;
     this.lastErrorValue = null;
+    this.viewCache = null;
   }
 
   /* ------------------------------- transport ---------------------------- */
@@ -853,12 +930,33 @@ export class SessionSyncController {
     if (this.transientEvents.length > 4000) {
       this.transientEvents.splice(0, this.transientEvents.length - 4000);
     }
-    this.emit();
+    this.transientRevision += 1;
+    // Streaming chunks arrive many times per second; coalesce them into one
+    // view emission per frame budget instead of folding + notifying every
+    // delta. A durable frame/resync/dispose below flushes immediately.
+    this.scheduleTransientEmit();
   }
 
   private clearTransientDeltas(): void {
+    if (this.transientEvents.length > 0 || this.transientSeq !== 0n) this.transientRevision += 1;
     this.transientEvents = [];
     this.transientSeq = 0n;
+  }
+
+  private scheduleTransientEmit(): void {
+    if (this.disposed || this.transientEmitTimer !== null) return;
+    this.transientEmitTimer = this.setTimeoutFn(() => {
+      this.transientEmitTimer = null;
+      if (this.disposed) return;
+      this.emit();
+    }, this.transientEmitMs);
+  }
+
+  private cancelTransientEmit(): void {
+    if (this.transientEmitTimer !== null) {
+      this.clearTimeoutFn(this.transientEmitTimer);
+      this.transientEmitTimer = null;
+    }
   }
 
   private applyFetchResultFrame(frame: FetchResultFrame): void {
@@ -914,7 +1012,11 @@ export class SessionSyncController {
         ),
       );
       const clientMessageId = entry?.clientMessageId || frame.clientMessageId;
-      if (clientMessageId) this.optimistic.delete(clientMessageId);
+      if (clientMessageId && this.optimistic.delete(clientMessageId)) {
+        // Dropping the local echo changes the fold input even though no
+        // durable event arrived; invalidate the cached view.
+        this.optimisticRevision += 1;
+      }
       this.emit();
       return;
     }
@@ -1141,13 +1243,17 @@ export class SessionSyncController {
       tsUnixMs: input.tsUnixMs ?? this.now(),
     };
     this.optimistic.set(clientMessageId, record);
+    this.optimisticRevision += 1;
     this.emit();
     return record;
   }
 
   removeOptimisticUserMessage(clientMessageId: string): boolean {
     const removed = this.optimistic.delete(clientMessageId);
-    if (removed) this.emit();
+    if (removed) {
+      this.optimisticRevision += 1;
+      this.emit();
+    }
     return removed;
   }
 
@@ -1195,7 +1301,10 @@ export class SessionSyncController {
       const durableId = rpcId || event.clientMessageId;
       if (durableId && this.optimistic.delete(durableId)) changed = true;
     }
-    if (changed) this.emit();
+    if (changed) {
+      this.optimisticRevision += 1;
+      this.emit();
+    }
   }
 
   /* ------------------------------- commands ----------------------------- */
@@ -1518,6 +1627,10 @@ export class SessionSyncController {
   }
 
   private emit(): void {
+    // Any durable emit also flushes pending transient state (the view includes
+    // the transient overlay), so cancel the coalescing timer to avoid a
+    // duplicate follow-up emission.
+    this.cancelTransientEmit();
     if (this.listeners.size === 0) return;
     const view = this.viewModel();
     const state = this.getState();

@@ -38,43 +38,143 @@ type codexDBItem struct {
 }
 
 type codexDBMeta struct {
-	Title       string
-	Cwd         string
-	Model       string
-	Effort      string
-	UpdatedAtMS int64
+	Title             string
+	TitleFromMetadata bool
+	Name              string
+	ThreadSource      string
+	FirstUserMessage  string
+	Cwd               string
+	Model             string
+	Effort            string
+	UpdatedAtMS       int64
+}
+
+func codexTitleLooksAutomation(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<heartbeat") || strings.HasPrefix(lower, "<external_automation_run") ||
+		strings.HasPrefix(lower, "automation:") {
+		return true
+	}
+	return strings.ContainsAny(trimmed, "\r\n")
+}
+
+func chooseCodexTitle(rawTitle, threadName, threadSource, firstUserMessage string) string {
+	title := strings.TrimSpace(rawTitle)
+	if title == "" || codexTitleLooksAutomation(title) {
+		if name := strings.TrimSpace(threadName); name != "" && !codexTitleLooksAutomation(name) {
+			return cleanTitle(name)
+		}
+		if first := strings.TrimSpace(firstUserMessage); first != "" && !codexTitleLooksAutomation(first) {
+			return cleanTitle(first)
+		}
+		if title != "" && !codexTitleLooksAutomation(title) {
+			return cleanTitle(title)
+		}
+		return ""
+	}
+	return cleanTitle(title)
+}
+
+func codexTitleNeedsMetadata(current string) bool {
+	trimmed := strings.TrimSpace(current)
+	return trimmed == "" || codexTitleLooksAutomation(trimmed) || strings.HasPrefix(trimmed, "Codex session ")
+}
+
+func applyCodexMetadataTitle(current string, meta codexDBMeta) string {
+	if strings.TrimSpace(meta.Title) != "" && (meta.TitleFromMetadata || codexTitleNeedsMetadata(current)) {
+		return meta.Title
+	}
+	return current
+}
+
+func codexSQLiteColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		columns[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	return columns, rows.Err()
 }
 
 // loadCodexHistory reads one thread's items from Codex's SQLite history. A
 // missing history database is reported as an error so callers can fall back to
 // the rollout view; a thread with no items returns (nil, nil).
 func loadCodexHistory(codexHome, nativeSessionID string) ([]ParsedItem, codexDBMeta, error) {
+	items, _, meta, err := loadCodexHistoryData(codexHome, nativeSessionID)
+	return items, meta, err
+}
+
+func loadCodexHistoryData(codexHome, nativeSessionID string) ([]ParsedItem, []ParsedTurn, codexDBMeta, error) {
 	nativeSessionID = strings.TrimSpace(nativeSessionID)
 	if nativeSessionID == "" {
-		return nil, codexDBMeta{}, fmt.Errorf("empty native session id")
+		return nil, nil, codexDBMeta{}, fmt.Errorf("empty native session id")
 	}
 	historyPath := filepath.Join(codexHome, "thread_history_1.sqlite")
 	db, err := openCodexDB(historyPath)
 	if err != nil {
-		return nil, codexDBMeta{}, err
+		return nil, nil, codexDBMeta{}, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT COALESCE(item_id,''), COALESCE(item_type,''), item_json, COALESCE(created_at_ms,0), COALESCE(rollout_ordinal,0)
-		FROM thread_items WHERE thread_id=? ORDER BY rollout_ordinal ASC, updated_at_ordinal ASC`, nativeSessionID)
+	itemColumns, err := codexSQLiteColumns(db, "thread_items")
+	if err != nil || len(itemColumns) == 0 {
+		if err == nil {
+			err = fmt.Errorf("thread_items table missing")
+		}
+		return nil, nil, codexDBMeta{}, err
+	}
+	textExpr := func(name string) string {
+		if itemColumns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",'')"
+		}
+		return "''"
+	}
+	numberExpr := func(name string) string {
+		if itemColumns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",0)"
+		}
+		return "0"
+	}
+	orderBy := "rowid ASC"
+	if itemColumns["rollout_ordinal"] {
+		orderBy = "rollout_ordinal ASC"
+		if itemColumns["updated_at_ordinal"] {
+			orderBy += ", updated_at_ordinal ASC"
+		}
+	} else if itemColumns["updated_at_ordinal"] {
+		orderBy = "updated_at_ordinal ASC"
+	}
+	query := `SELECT ` + textExpr("item_id") + `, ` + textExpr("item_type") + `, COALESCE(item_json,''),
+		` + numberExpr("created_at_ms") + `, ` + numberExpr("rollout_ordinal") + `, ` + textExpr("turn_id") + `
+		FROM thread_items WHERE thread_id=? ORDER BY ` + orderBy
+	rows, err := db.Query(query, nativeSessionID)
 	if err != nil {
-		return nil, codexDBMeta{}, err
+		return nil, nil, codexDBMeta{}, err
 	}
 	defer rows.Close()
 	items := make([]ParsedItem, 0, 256)
 	seenItems := map[string]int{}
 	ordinal := 0
 	for rows.Next() {
-		var itemID, itemType string
+		var itemID, itemType, turnID string
 		var raw []byte
 		var createdMS int64
 		var rolloutOrdinal int
-		if err := rows.Scan(&itemID, &itemType, &raw, &createdMS, &rolloutOrdinal); err != nil {
-			return nil, codexDBMeta{}, err
+		if err := rows.Scan(&itemID, &itemType, &raw, &createdMS, &rolloutOrdinal, &turnID); err != nil {
+			return nil, nil, codexDBMeta{}, err
 		}
 		ordinal++
 		if rolloutOrdinal > 0 {
@@ -84,6 +184,7 @@ func loadCodexHistory(codexHome, nativeSessionID string) ([]ParsedItem, codexDBM
 		if !ok {
 			continue
 		}
+		item.TurnID = strings.TrimSpace(turnID)
 		// A later projection of the same item supersedes the earlier row.
 		if index, exists := seenItems[item.ItemID]; exists {
 			items[index] = item
@@ -93,10 +194,75 @@ func loadCodexHistory(codexHome, nativeSessionID string) ([]ParsedItem, codexDBM
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, codexDBMeta{}, err
+		return nil, nil, codexDBMeta{}, err
 	}
+	turns, _ := loadCodexTurnsDB(db, nativeSessionID)
 	meta := loadCodexDBMeta(codexHome, nativeSessionID)
-	return items, meta, nil
+	return items, turns, meta, nil
+}
+
+func loadCodexTurnsDB(db *sql.DB, threadID string) ([]ParsedTurn, error) {
+	columns, err := codexSQLiteColumns(db, "thread_turns")
+	if err != nil || len(columns) == 0 || !columns["turn_id"] {
+		if err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	textExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",'')"
+		}
+		return "''"
+	}
+	numberExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",0)"
+		}
+		return "0"
+	}
+	query := `SELECT ` + textExpr("turn_id") + `, ` + textExpr("status") + `,
+		` + numberExpr("rollout_ordinal") + `, ` + numberExpr("started_at") + `, ` + numberExpr("completed_at") + `
+		FROM thread_turns`
+	var args []any
+	if columns["thread_id"] {
+		query += ` WHERE thread_id=?`
+		args = append(args, threadID)
+	}
+	switch {
+	case columns["rollout_ordinal"]:
+		query += ` ORDER BY rollout_ordinal ASC`
+	case columns["started_at"]:
+		query += ` ORDER BY started_at ASC`
+	default:
+		query += ` ORDER BY turn_id ASC`
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var turns []ParsedTurn
+	for rows.Next() {
+		var turnID, status string
+		var rolloutOrdinal int
+		var startedAt, completedAt float64
+		if err := rows.Scan(&turnID, &status, &rolloutOrdinal, &startedAt, &completedAt); err != nil {
+			return nil, err
+		}
+		turnID = strings.TrimSpace(turnID)
+		if turnID == "" {
+			continue
+		}
+		if strings.TrimSpace(status) == "" {
+			status = "completed"
+		}
+		turns = append(turns, ParsedTurn{
+			TurnID: turnID, Status: strings.TrimSpace(status), RolloutOrdinal: rolloutOrdinal,
+			StartedAtMS: codexEpochMS(startedAt), CompletedAtMS: codexEpochMS(completedAt),
+		})
+	}
+	return turns, rows.Err()
 }
 
 func openCodexDB(path string) (*sql.DB, error) {
@@ -113,23 +279,94 @@ func openCodexDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+func codexThreadsSelect(columns map[string]bool) string {
+	textExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",'')"
+		}
+		return "''"
+	}
+	numberExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",0)"
+		}
+		return "0"
+	}
+	return textExpr("title") + `, ` + textExpr("name") + `, ` + textExpr("thread_source") + `, ` + textExpr("first_user_message") + `,
+		` + textExpr("cwd") + `, ` + textExpr("model") + `, ` + textExpr("reasoning_effort") + `, ` + numberExpr("updated_at_ms")
+}
+
+func scanCodexDBMeta(scan func(...any) error) (codexDBMeta, error) {
+	var meta codexDBMeta
+	var rawTitle, name, threadSource, firstUser, cwd, model, effort string
+	var updatedMS int64
+	if err := scan(&rawTitle, &name, &threadSource, &firstUser, &cwd, &model, &effort, &updatedMS); err != nil {
+		return codexDBMeta{}, err
+	}
+	meta.Name = name
+	meta.ThreadSource = threadSource
+	meta.FirstUserMessage = firstUser
+	meta.Title = chooseCodexTitle(rawTitle, name, threadSource, firstUser)
+	meta.TitleFromMetadata = meta.Title != "" && (strings.TrimSpace(rawTitle) == "" || codexTitleLooksAutomation(rawTitle))
+	meta.Cwd = cwd
+	meta.Model = model
+	meta.Effort = effort
+	meta.UpdatedAtMS = updatedMS
+	return meta, nil
+}
+
 func loadCodexDBMeta(codexHome, nativeSessionID string) codexDBMeta {
 	db, err := openCodexDB(filepath.Join(codexHome, "state_5.sqlite"))
 	if err != nil {
 		return codexDBMeta{}
 	}
 	defer db.Close()
-	var meta codexDBMeta
-	var updatedMS sql.NullInt64
-	err = db.QueryRow(`SELECT COALESCE(title,''), COALESCE(cwd,''), COALESCE(model,''), COALESCE(reasoning_effort,''), COALESCE(updated_at_ms,0)
-		FROM threads WHERE id=?`, nativeSessionID).Scan(&meta.Title, &meta.Cwd, &meta.Model, &meta.Effort, &updatedMS)
+	columns, err := codexSQLiteColumns(db, "threads")
+	if err != nil || len(columns) == 0 || !columns["id"] {
+		return codexDBMeta{}
+	}
+	query := `SELECT ` + codexThreadsSelect(columns) + ` FROM threads WHERE id=?`
+	row := db.QueryRow(query, nativeSessionID)
+	meta, err := scanCodexDBMeta(func(args ...any) error { return row.Scan(args...) })
 	if err != nil {
 		return codexDBMeta{}
 	}
-	if updatedMS.Valid {
-		meta.UpdatedAtMS = updatedMS.Int64
-	}
 	return meta
+}
+
+func loadAllCodexDBMeta(codexHome string) map[string]codexDBMeta {
+	result := map[string]codexDBMeta{}
+	db, err := openCodexDB(filepath.Join(codexHome, "state_5.sqlite"))
+	if err != nil {
+		return result
+	}
+	defer db.Close()
+	columns, err := codexSQLiteColumns(db, "threads")
+	if err != nil || len(columns) == 0 || !columns["id"] {
+		return result
+	}
+	rows, err := db.Query(`SELECT id, ` + codexThreadsSelect(columns) + ` FROM threads`)
+	if err != nil {
+		return result
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		meta, err := scanCodexDBMeta(func(args ...any) error {
+			all := make([]any, 0, len(args)+1)
+			all = append(all, &id)
+			all = append(all, args...)
+			return rows.Scan(all...)
+		})
+		if err != nil {
+			continue
+		}
+		id = strings.TrimSpace(id)
+		if id != "" {
+			result[id] = meta
+		}
+	}
+	return result
 }
 
 // codexThreadIDsWithItems lists the threads the SQLite projection can serve,
@@ -185,7 +422,9 @@ func normalizeCodexDBItem(raw []byte, itemType, itemID string, ordinal int, crea
 		}
 		blocks := codexContentBlocks(item.Content, role)
 		if len(blocks) == 0 && role == "assistant" && strings.TrimSpace(item.Text) != "" {
-			blocks = []map[string]any{{"type": "text", "text": item.Text}}
+			if cleaned, ok := sanitizeCodexAssistantText(item.Text); ok && strings.TrimSpace(cleaned) != "" {
+				blocks = []map[string]any{{"type": "text", "text": cleaned}}
+			}
 		}
 		if len(blocks) == 0 {
 			return ParsedItem{}, false
@@ -260,6 +499,7 @@ func normalizeCodexDBItem(raw []byte, itemType, itemID string, ordinal int, crea
 
 type codexHistoryEntry struct {
 	items    []ParsedItem
+	turns    []ParsedTurn
 	meta     codexDBMeta
 	loadedAt time.Time
 }
@@ -279,15 +519,15 @@ func (r *Runtime) codexHistorySession(session *ParsedSession) *ParsedSession {
 	if cached && time.Since(entry.loadedAt) < codexHistoryCacheTTL {
 		return applyCodexHistory(session, entry)
 	}
-	items, meta, err := loadCodexHistory(r.cfg.CodexHome, key)
+	items, turns, meta, err := loadCodexHistoryData(r.cfg.CodexHome, key)
 	if err != nil {
 		r.logger.Debug("codex sqlite history unavailable", "session", session.SessionID, "error", err)
 		return session
 	}
-	if len(items) == 0 {
+	if len(items) == 0 && len(turns) == 0 {
 		return session
 	}
-	entry = codexHistoryEntry{items: items, meta: meta, loadedAt: time.Now()}
+	entry = codexHistoryEntry{items: items, turns: turns, meta: meta, loadedAt: time.Now()}
 	r.codexHistoryMu.Lock()
 	r.codexHistory[key] = entry
 	r.codexHistoryMu.Unlock()
@@ -296,13 +536,12 @@ func (r *Runtime) codexHistorySession(session *ParsedSession) *ParsedSession {
 
 func applyCodexHistory(session *ParsedSession, entry codexHistoryEntry) *ParsedSession {
 	enriched := *session
-	enriched.Items = entry.items
+	enriched.Items = append([]ParsedItem(nil), entry.items...)
+	enriched.NativeTurns = append([]ParsedTurn(nil), entry.turns...)
 	if entry.meta.UpdatedAtMS > enriched.UpdatedAtMS {
 		enriched.UpdatedAtMS = entry.meta.UpdatedAtMS
 	}
-	if strings.TrimSpace(enriched.Title) == "" {
-		enriched.Title = entry.meta.Title
-	}
+	enriched.Title = applyCodexMetadataTitle(enriched.Title, entry.meta)
 	if strings.TrimSpace(enriched.Cwd) == "" {
 		enriched.Cwd = entry.meta.Cwd
 	}
@@ -328,17 +567,33 @@ func (s *CodexScanner) discoverCodexDBThreads(ctx context.Context, codexHome, ha
 		return
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(title,''), COALESCE(cwd,''), COALESCE(model,''), COALESCE(reasoning_effort,''),
-		COALESCE(updated_at_ms,0), COALESCE(archived,0), COALESCE(rollout_path,'') FROM threads`)
+	columns, err := codexSQLiteColumns(db, "threads")
+	if err != nil || len(columns) == 0 || !columns["id"] {
+		return
+	}
+	textExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",'')"
+		}
+		return "''"
+	}
+	numberExpr := func(name string) string {
+		if columns[strings.ToLower(name)] {
+			return "COALESCE(" + name + ",0)"
+		}
+		return "0"
+	}
+	query := `SELECT id, ` + codexThreadsSelect(columns) + `, ` + numberExpr("archived") + `, ` + textExpr("rollout_path") + ` FROM threads`
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, title, cwd, model, effort, rolloutPath string
+		var id, rawTitle, name, threadSource, firstUser, cwd, model, effort, rolloutPath string
 		var updatedMS int64
 		var archived int
-		if err := rows.Scan(&id, &title, &cwd, &model, &effort, &updatedMS, &archived, &rolloutPath); err != nil {
+		if err := rows.Scan(&id, &rawTitle, &name, &threadSource, &firstUser, &cwd, &model, &effort, &updatedMS, &archived, &rolloutPath); err != nil {
 			return
 		}
 		if archived != 0 || id == "" {
@@ -358,6 +613,10 @@ func (s *CodexScanner) discoverCodexDBThreads(ctx context.Context, codexHome, ha
 			if _, err := os.Stat(rolloutPath); err == nil {
 				continue
 			}
+		}
+		title := chooseCodexTitle(rawTitle, name, threadSource, firstUser)
+		if title == "" {
+			title = "Codex session " + shortID(id)
 		}
 		session := &ParsedSession{
 			SessionID: sessionID, NativeSessionID: id, HarnessID: harnessID, HarnessKind: "codex",

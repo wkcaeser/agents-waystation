@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -698,6 +699,42 @@ func (r *Runtime) dshStreamRefreshSession(ctx context.Context, sessionID string)
 	return scanned.ByID[sessionID]
 }
 
+// dshStreamDurableTurnKey returns the turn key of the last turn the durable
+// converter will emit: native-turn:<n> when that turn was opened by a turn_start
+// boundary with a positive native turn number, otherwise empty (positional
+// turn:<index> fallback). This keeps predicted streaming step ids aligned with
+// the converter's native turn/step ids.
+func dshStreamDurableTurnKey(session *ParsedSession) string {
+	if session == nil || len(session.Items) == 0 {
+		return ""
+	}
+	items := append([]ParsedItem(nil), session.Items...)
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Ordinal < items[j].Ordinal })
+	open := false
+	lastTurnKey := ""
+	for _, item := range items {
+		switch item.Kind {
+		case "turn_start":
+			var payload dshEventTurnBoundaryPayload
+			if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+				continue
+			}
+			lastTurnKey = dshNativeTurnKey(payload.Turn)
+			open = true
+		case "turn_end":
+			if open {
+				open = false
+			}
+		case "message", "reasoning", "tool_call":
+			if !open {
+				lastTurnKey = ""
+				open = true
+			}
+		}
+	}
+	return lastTurnKey
+}
+
 // dshStreamTargetIDsForSession walks the durable conversion of one parsed
 // session and returns the ids of the turn/step that the next assistant
 // settlement will be assigned. The last open turn is the turn being streamed.
@@ -743,7 +780,10 @@ func dshStreamTargetIDsForSession(session *ParsedSession) (string, string, bool)
 		return "", "", false
 	}
 	harnessKind := firstNonEmpty(session.HarnessKind, dshStreamHarnessKind)
-	turnKey := fmt.Sprintf("turn:%d", turnIndex)
+	turnKey := dshStreamDurableTurnKey(session)
+	if turnKey == "" {
+		turnKey = fmt.Sprintf("turn:%d", turnIndex)
+	}
 	if turnID == "" {
 		turnID = nativeTurnID(harnessKind, session.SessionID, turnKey)
 	}

@@ -34,7 +34,7 @@ func TestSessionSelectionRoundTripAndUpdate(t *testing.T) {
 	if session.Model != "model-a" || session.ReasoningEffort != "low" || session.PermissionMode != "workspace-write" {
 		t.Fatalf("session selection = %+v", session)
 	}
-	views, err := store.ListSessions(ctx, fx.user.ID, "", 10)
+	views, _, err := store.ListSessions(ctx, fx.user.ID, "", "", 10, "")
 	if err != nil {
 		t.Fatal(err)
 	}

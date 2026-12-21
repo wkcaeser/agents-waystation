@@ -25,6 +25,9 @@ const (
 	// sessions; this marker keeps them out of the exposed session list across
 	// Connector restarts without deleting their local cache or source file.
 	dshSubagentSourceState = "subagent"
+	// dshBlankSourceState travels in SessionSummary.source_state. Unlike a
+	// subagent, a draft keeps its address and can become available on any scan.
+	dshBlankSourceState = "dsh_blank"
 )
 
 type dshEnvelope struct {
@@ -50,6 +53,7 @@ type dshHeader struct {
 	Origin          string `json:"origin"`
 	ParentSession   string `json:"parentSession"`
 	DelegationDepth int    `json:"delegationDepth"`
+	IsSeeded        bool   `json:"isSeeded"`
 }
 
 // dshHeaderIsSubagent reports whether a v4 session header describes a
@@ -144,6 +148,33 @@ type dshFile struct {
 	lines     int64
 }
 
+// isBlank recognizes an ordinary DSH Session with only initialization or
+// selection records. Use the native log rather than parsed chat items: an
+// accepted inbox entry, a command-only or failed turn, or an unrecognized
+// event may carry work even when AW has no chat bubble to render yet.
+func (f dshFile) isBlank() bool {
+	if f.header.Version != dshSupportedSessionVersion || f.header.Origin != "" || f.header.ParentSession != "" ||
+		f.header.IsSeeded || f.header.DelegationDepth != 0 || f.malformed != 0 ||
+		len(f.events) == 0 || f.events[0].env.Type != "session" {
+		return false
+	}
+	// The initial header must name the session; the display ID recovered from
+	// a filename on parse failure is not evidence that this is a blank draft.
+	var header dshHeader
+	if err := json.Unmarshal(f.events[0].line, &header); err != nil || header.ID == "" {
+		return false
+	}
+	for _, event := range f.events[1:] {
+		switch event.env.Type {
+		case "permission/preset", "sandbox/mode", "approval/policy", "team/mode", "session/end-seed",
+			"model/selection", "agent-preset/selected", "working-directory/change", "workspace-root/change":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 type dshParseState struct {
 	deviceID   string
 	dshHome    string
@@ -165,6 +196,7 @@ type dshParseState struct {
 	changed           map[string]struct{}
 	lastSeq           int64
 	subagent          bool
+	blank             bool
 	nativeTurnOpen    bool
 }
 
@@ -601,19 +633,22 @@ func (s *dshParseState) build() (*ParsedSession, error) {
 	if cwd == "" {
 		cwd = dshProjectCwd(s.dshHome, s.path)
 	}
+	fallback := dshFallbackTitle(s.nativeID)
 	title := cleanTitle(s.title)
-	if title == "" {
+	if title == "" && s.previous != fallback && s.previous != "DSH session "+shortID(s.nativeID) {
 		title = s.previous
 	}
 	if title == "" {
 		title = s.firstUser
 	}
 	if title == "" {
-		title = "DSH session " + shortID(s.nativeID)
+		title = fallback
 	}
 	sourceState := "available"
 	if s.subagent {
 		sourceState = dshSubagentSourceState
+	} else if s.blank {
+		sourceState = dshBlankSourceState
 	}
 	return &ParsedSession{
 		SessionID: sessionID, NativeSessionID: s.nativeID, HarnessID: harnessID,
@@ -622,6 +657,13 @@ func (s *dshParseState) build() (*ParsedSession, error) {
 		UpdatedAtMS: s.latestTS.UnixMilli(), SourceState: sourceState, Items: s.items,
 		NativeTurnOpen: s.nativeTurnOpen,
 	}, nil
+}
+
+func dshFallbackTitle(nativeID string) string {
+	if suffix := strings.TrimPrefix(nativeID, "session-"); suffix != "" {
+		nativeID = suffix
+	}
+	return "DSH session " + shortID(nativeID)
 }
 
 func (s *dshParseState) changedItems() []ParsedItem {

@@ -31,6 +31,7 @@ func (s SessionSelection) normalized() SessionSelection {
 		Model:           strings.TrimSpace(s.Model),
 		ReasoningEffort: strings.TrimSpace(s.ReasoningEffort),
 		PermissionMode:  strings.TrimSpace(s.PermissionMode),
+		Web:             s.Web,
 	}
 }
 
@@ -60,19 +61,24 @@ func (r *Runtime) applySelectionOverrides(scan *ScanResult) {
 		overrides[sessionID] = selection
 	}
 	r.mu.Unlock()
-	for _, session := range scan.Sessions {
+	for index, session := range scan.Sessions {
 		selection, ok := overrides[session.SessionID]
 		if !ok {
 			continue
 		}
+		updated := cloneParsedSession(session)
 		if selection.Model != "" {
-			session.Model = selection.Model
+			updated.Model = selection.Model
 		}
 		if selection.ReasoningEffort != "" {
-			session.ReasoningEffort = selection.ReasoningEffort
+			updated.ReasoningEffort = selection.ReasoningEffort
 		}
 		if selection.PermissionMode != "" {
-			session.PermissionMode = selection.PermissionMode
+			updated.PermissionMode = selection.PermissionMode
+		}
+		scan.Sessions[index] = updated
+		if scan.ByID != nil && scan.ByID[updated.SessionID] == session {
+			scan.ByID[updated.SessionID] = updated
 		}
 	}
 }
@@ -300,6 +306,12 @@ func (r *Runtime) updateSelection(ctx context.Context, cmd *Command) (string, []
 	}
 	selection = selection.normalized()
 	if session.HarnessKind == "dsh" {
+		// Single-writer ownership is sticky: a selection update (even one that
+		// only changes permissionMode) must never clear the Web ownership flag
+		// persisted by an earlier DSH Web send/create.
+		if existing, ok := r.selectionForSession(session.SessionID); ok && existing.Web {
+			selection.Web = true
+		}
 		var applyErr error
 		selection, applyErr = r.applyDSHWebSelection(ctx, session, selection)
 		if applyErr != nil {
@@ -312,15 +324,17 @@ func (r *Runtime) updateSelection(ctx context.Context, cmd *Command) (string, []
 	}
 	r.selectionOverrides[session.SessionID] = selection
 	if current := r.scan.ByID[session.SessionID]; current != nil {
+		updated := cloneParsedSession(current)
 		if selection.Model != "" {
-			current.Model = selection.Model
+			updated.Model = selection.Model
 		}
 		if selection.ReasoningEffort != "" {
-			current.ReasoningEffort = selection.ReasoningEffort
+			updated.ReasoningEffort = selection.ReasoningEffort
 		}
 		if selection.PermissionMode != "" {
-			current.PermissionMode = selection.PermissionMode
+			updated.PermissionMode = selection.PermissionMode
 		}
+		replaceSessionLocked(&r.scan, updated)
 	}
 	peer := r.peer
 	r.mu.Unlock()

@@ -3,6 +3,8 @@ package internal
 import (
 	"strings"
 	"testing"
+
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
 )
 
 // TestClaudeSessionEventsSequence covers the Claude parsed-item dialect: user
@@ -216,5 +218,175 @@ func TestClaudeSessionEventsImagesAndUnknowns(t *testing.T) {
 		if !nativeTypes[want] {
 			t.Fatalf("unknown native type %q lost (got %v)", want, nativeTypes)
 		}
+	}
+}
+
+// TestClaudeSessionEventsStableIDsAcrossEarlierTurn inserts an earlier
+// user+assistant turn and shifts the later item ordinals. Every later event
+// id must stay identical while the turn index and ordinals still advance.
+func TestClaudeSessionEventsStableIDsAcrossEarlierTurn(t *testing.T) {
+	const (
+		sessionID = "claude-session-stable"
+		harness   = "claude"
+	)
+	laterItems := func(base int) []ParsedItem {
+		return []ParsedItem{
+			{ItemID: "claude_u-late", Kind: "message", Ordinal: base, PayloadJSON: []byte(`{
+				"role":"user","createdAt":"2026-11-08T10:01:00Z","messageId":"msg-user-late",
+				"blocks":[{"type":"text","text":"second question"}]}`)},
+			{ItemID: "claude_r-late", Kind: "reasoning", Ordinal: base + 1, PayloadJSON: []byte(`{
+				"text":"thinking","summary":true,"createdAt":"2026-11-08T10:01:01Z","messageId":"msg-late"}`)},
+			{ItemID: "claude_a-late_text_0", Kind: "message", Ordinal: base + 2, PayloadJSON: []byte(`{
+				"role":"assistant","createdAt":"2026-11-08T10:01:02Z","messageId":"msg-late",
+				"blocks":[{"type":"text","text":"second answer"}]}`)},
+			{ItemID: "tool:toolu_late", Kind: "tool_call", Ordinal: base + 3, PayloadJSON: []byte(`{
+				"toolName":"Bash","callId":"toolu_late","status":"completed","messageId":"msg-late",
+				"input":{"command":"ls"},"output":"ok","isError":false}`)},
+			{ItemID: "claude_raw-late", Kind: "raw", Ordinal: base + 4, PayloadJSON: []byte(`{
+				"type":"system","subtype":"late","raw":{"cwd":"/tmp/late"}}`)},
+		}
+	}
+	baseSession := &ParsedSession{
+		SessionID: sessionID, HarnessKind: harness, UpdatedAtMS: 5000,
+		Items: laterItems(10),
+	}
+	shifted := []ParsedItem{
+		{ItemID: "claude_u-early", Kind: "message", Ordinal: 1, PayloadJSON: []byte(`{
+			"role":"user","createdAt":"2026-11-08T10:00:00Z",
+			"blocks":[{"type":"text","text":"first question"}]}`)},
+		{ItemID: "claude_a-early_text_0", Kind: "message", Ordinal: 2, PayloadJSON: []byte(`{
+			"role":"assistant","createdAt":"2026-11-08T10:00:01Z","messageId":"msg-early",
+			"blocks":[{"type":"text","text":"first answer"}]}`)},
+	}
+	shiftedSession := &ParsedSession{
+		SessionID: sessionID, HarnessKind: harness, UpdatedAtMS: 5000,
+		Items: append(shifted, laterItems(30)...),
+	}
+	baseDrafts, err := claudeSessionEvents(baseSession, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("claudeSessionEvents(base): %v", err)
+	}
+	shiftedDrafts, err := claudeSessionEvents(shiftedSession, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("claudeSessionEvents(shifted): %v", err)
+	}
+	convRequireValid(t, baseDrafts)
+	convRequireValid(t, shiftedDrafts)
+	if len(shiftedDrafts) <= len(baseDrafts) {
+		t.Fatalf("shifted drafts = %d, want more than base %d", len(shiftedDrafts), len(baseDrafts))
+	}
+	compareEventIdentity(t, "claude later turn", draftEvents(baseDrafts), draftEvents(shiftedDrafts[len(shiftedDrafts)-len(baseDrafts):]))
+
+	// The later turn's native keys anchor the ids explicitly.
+	user := convFindEvent(baseDrafts, EventUserMessage)
+	if got, want := user.GetEventId(), nativeEventID(harness, sessionID, "user:claude_u-late"); got != want {
+		t.Fatalf("user event id = %q, want %q", got, want)
+	}
+	turn := convFindEvent(baseDrafts, EventTurnStart)
+	if got, want := turn.GetTurnId(), nativeTurnID(harness, sessionID, "claude_turn:claude_u-late"); got != want {
+		t.Fatalf("turn id = %q, want %q", got, want)
+	}
+	stepStart := convFindEvent(baseDrafts, EventStepStart)
+	if got, want := stepStart.GetStepId(), nativeStepID(harness, sessionID, "claude_turn:claude_u-late:claude_msg:msg-late"); got != want {
+		t.Fatalf("step id = %q, want %q", got, want)
+	}
+	var unknown *waystationv2.ConversationEvent
+	for _, draft := range baseDrafts {
+		if draft.Event.GetType() == EventUnknownNative {
+			unknown = draft.Event
+		}
+	}
+	if unknown == nil {
+		t.Fatal("raw item did not become an unknown_native event")
+	}
+	if got, want := unknown.GetEventId(), nativeEventID(harness, sessionID, "unknown:claude_raw-late"); got != want {
+		t.Fatalf("raw unknown event id = %q, want %q", got, want)
+	}
+
+	// Turn index and source ordinals still advance with the inserted turn.
+	if got := turn.GetBody().GetTurnStart().GetTurnIndex(); got != 1 {
+		t.Fatalf("base turn index = %d, want 1", got)
+	}
+	shiftedTurns := draftsOfType(shiftedDrafts, EventTurnStart)
+	if len(shiftedTurns) != 2 {
+		t.Fatalf("shifted turn starts = %d, want 2", len(shiftedTurns))
+	}
+	if got := shiftedTurns[1].GetBody().GetTurnStart().GetTurnIndex(); got != 2 {
+		t.Fatalf("shifted later turn index = %d, want 2", got)
+	}
+	shiftedUsers := draftsOfType(shiftedDrafts, EventUserMessage)
+	if baseUser, shiftedUser := user.GetSourceOrdinal(), shiftedUsers[len(shiftedUsers)-1].GetSourceOrdinal(); baseUser == shiftedUser {
+		t.Fatalf("source ordinal did not advance: %q", baseUser)
+	}
+}
+
+// TestClaudeSessionEventsMessageStepKeyGrouping keeps reasoning, text and tool
+// rows of one message.id in a single step; a new message.id starts a new step.
+func TestClaudeSessionEventsMessageStepKeyGrouping(t *testing.T) {
+	const (
+		sessionID = "claude-session-steps"
+		harness   = "claude"
+	)
+	session := &ParsedSession{
+		SessionID: sessionID, HarnessKind: harness, UpdatedAtMS: 5000,
+		Items: []ParsedItem{
+			{ItemID: "claude_u-1", Kind: "message", Ordinal: 1, PayloadJSON: []byte(`{
+				"role":"user","createdAt":"2026-11-08T10:00:00Z","messageId":"msg-user",
+				"blocks":[{"type":"text","text":"go"}]}`)},
+			{ItemID: "claude_r-1_thinking_0", Kind: "reasoning", Ordinal: 2, PayloadJSON: []byte(`{
+				"text":"plan","summary":true,"createdAt":"2026-11-08T10:00:01Z","messageId":"msg-1"}`)},
+			{ItemID: "claude_a-1_text_0", Kind: "message", Ordinal: 3, PayloadJSON: []byte(`{
+				"role":"assistant","createdAt":"2026-11-08T10:00:02Z","messageId":"msg-1",
+				"blocks":[{"type":"text","text":"working"}]}`)},
+			{ItemID: "tool:toolu_1", Kind: "tool_call", Ordinal: 4, PayloadJSON: []byte(`{
+				"toolName":"Bash","callId":"toolu_1","status":"completed","messageId":"msg-1",
+				"input":{"command":"ls"},"output":"ok","isError":false}`)},
+			{ItemID: "claude_a-2_text_0", Kind: "message", Ordinal: 5, PayloadJSON: []byte(`{
+				"role":"assistant","createdAt":"2026-11-08T10:00:03Z","messageId":"msg-2",
+				"blocks":[{"type":"text","text":"done"}]}`)},
+		},
+	}
+	drafts, err := claudeSessionEvents(session, converterContext{FallbackTS: 5000})
+	if err != nil {
+		t.Fatalf("claudeSessionEvents: %v", err)
+	}
+	convRequireValid(t, drafts)
+	got := eventTypes(draftEvents(drafts))
+	want := []string{
+		EventTurnStart, EventUserMessage,
+		EventStepStart, EventAssistantMessage, EventToolCall, EventToolResult, EventStepEnd,
+		EventStepStart, EventAssistantMessage, EventStepEnd,
+		EventTurnEnd,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("event types = %v, want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("event[%d] = %q, want %q (all: %v)", index, got[index], want[index], got)
+		}
+	}
+	stepStarts := draftsOfType(drafts, EventStepStart)
+	firstStepID := nativeStepID(harness, sessionID, "claude_turn:claude_u-1:claude_msg:msg-1")
+	secondStepID := nativeStepID(harness, sessionID, "claude_turn:claude_u-1:claude_msg:msg-2")
+	if len(stepStarts) != 2 || stepStarts[0].GetStepId() != firstStepID || stepStarts[1].GetStepId() != secondStepID {
+		t.Fatalf("step starts = %v, want %q then %q", stepStarts, firstStepID, secondStepID)
+	}
+	settlements := draftsOfType(drafts, EventAssistantMessage)
+	if len(settlements) != 2 {
+		t.Fatalf("assistant settlements = %d, want 2", len(settlements))
+	}
+	if settlements[0].GetStepId() != firstStepID || settlements[1].GetStepId() != secondStepID {
+		t.Fatalf("settlement step ids = %q, %q; want %q, %q",
+			settlements[0].GetStepId(), settlements[1].GetStepId(), firstStepID, secondStepID)
+	}
+	if blocks := settlements[0].GetBody().GetAssistantMessage().GetContent(); len(blocks) != 2 ||
+		blocks[0].GetReasoning() == nil || blocks[1].GetText().GetText() != "working" {
+		t.Fatalf("first settlement content = %v, want reasoning + text", blocks)
+	}
+	call := convFindEvent(drafts, EventToolCall)
+	result := convFindEvent(drafts, EventToolResult)
+	if call.GetStepId() != firstStepID || result.GetStepId() != firstStepID {
+		t.Fatalf("tool step ids = %q / %q, want %q", call.GetStepId(), result.GetStepId(), firstStepID)
 	}
 }

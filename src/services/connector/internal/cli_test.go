@@ -201,7 +201,7 @@ func TestCLIPairSuccess(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("state exists=%v err=%v", exists, err)
 	}
-	if state.Token != "secret-token" || state.DeviceID != "dev-1" {
+	if state.Token != "secret-token" || state.DeviceID != "dev-1" || state.ServerURL != server.URL {
 		t.Fatalf("unexpected persisted state: %+v", state)
 	}
 	info, err := os.Stat(filepath.Join(stateDir, "state.json"))
@@ -307,7 +307,6 @@ func TestCLIPairRejectedExit5(t *testing.T) {
 func TestDoctorOnlineChecks(t *testing.T) {
 	const token = "doctor-secret-token"
 	stateDir := t.TempDir()
-	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: "http://example.test", Token: token, HostKind: "server"})
 	createTestIndex(t, stateDir)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +327,7 @@ func TestDoctorOnlineChecks(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: server.URL, Token: token, HostKind: "server"})
 
 	cli := &CLI{Goos: "linux", ProbeHarness: availableTestProbe}
 	code, stdout, stderr := executeCLI(t, cli,
@@ -363,11 +363,12 @@ func TestDoctorOnlineChecks(t *testing.T) {
 
 func TestDoctorNetworkFailureExit4(t *testing.T) {
 	stateDir := t.TempDir()
-	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: "http://example.test", Token: "token", HostKind: "server"})
+	closed := closedServerURL(t)
+	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: closed, Token: "token", HostKind: "server"})
 	createTestIndex(t, stateDir)
 	cli := &CLI{Goos: "linux", ProbeHarness: availableTestProbe}
 	code, stdout, _ := executeCLI(t, cli,
-		"doctor", "--server", closedServerURL(t), "--state-dir", stateDir, "--json")
+		"doctor", "--server", closed, "--state-dir", stateDir, "--json")
 	if code != exitNetwork {
 		t.Fatalf("exit = %d, want %d", code, exitNetwork)
 	}
@@ -379,7 +380,6 @@ func TestDoctorNetworkFailureExit4(t *testing.T) {
 
 func TestDoctorTokenRejectedExit5(t *testing.T) {
 	stateDir := t.TempDir()
-	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: "http://example.test", Token: "token", HostKind: "server"})
 	createTestIndex(t, stateDir)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -396,6 +396,7 @@ func TestDoctorTokenRejectedExit5(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	writeTestState(t, stateDir, State{DeviceID: "dev-1", ServerURL: server.URL, Token: "token", HostKind: "server"})
 	cli := &CLI{Goos: "linux", ProbeHarness: availableTestProbe}
 	code, stdout, _ := executeCLI(t, cli,
 		"doctor", "--server", server.URL, "--state-dir", stateDir, "--json")

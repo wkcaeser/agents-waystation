@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"regexp"
+
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -65,7 +67,7 @@ func (w *CodexWatcher) Run(ctx context.Context, notify chan<- struct{}) {
 					w.addTree(event.Name)
 				}
 			}
-			if isCodexWatchEvent(event.Name, event.Op) {
+			if w.isWatchEvent(event.Name, event.Op) {
 				signalReconcile(notify)
 			}
 		case err, ok := <-w.watcher.Errors:
@@ -121,16 +123,37 @@ func (w *CodexWatcher) add(path string) {
 	w.mu.Unlock()
 }
 
+// dshSessionWatchPattern recognizes current and future DSH session file names
+// (session.v4.jsonl.zstd today, session.vN.jsonl(.zstd) in newer releases).
+var dshSessionWatchPattern = regexp.MustCompile(`^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$`)
+
 func isCodexWatchEvent(path string, op fsnotify.Op) bool {
+	return isHarnessWatchEvent("codex", path, op)
+}
+
+// isHarnessWatchEvent applies harness-aware file filtering. Codex/Claude
+// transcripts are JSONL; DSH stores zstd-compressed versioned JSONL
+// (session.v4.jsonl.zstd), which must still trigger prompt reconciliation.
+func isHarnessWatchEvent(label, path string, op fsnotify.Op) bool {
 	if op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) == 0 {
 		return false
 	}
-	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
+	name := filepath.Base(path)
+	if label == "dsh" {
+		if dshSessionWatchPattern.MatchString(strings.ToLower(name)) {
+			return true
+		}
+	} else if strings.EqualFold(filepath.Ext(path), ".jsonl") {
 		return true
 	}
 	// Directory create/remove/rename events are needed so newly created
 	// sessions/YYYY/MM/DD trees are watched before their files appear.
 	return op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0
+}
+
+// isWatchEvent applies this watcher's harness-aware filter.
+func (w *CodexWatcher) isWatchEvent(path string, op fsnotify.Op) bool {
+	return isHarnessWatchEvent(w.label, path, op)
 }
 
 func signalReconcile(notify chan<- struct{}) {

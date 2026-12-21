@@ -116,6 +116,9 @@ func TestIngestSessionEventsDropsOlderTurnReplays(t *testing.T) {
 	if len(result.Written) != 0 {
 		t.Fatalf("older replay wrote %d events, want 0", len(result.Written))
 	}
+	if result.HistoryFiltered == 0 {
+		t.Fatal("older replay did not report HistoryFiltered")
+	}
 	after, err := store.SessionEventSeqs(ctx, sessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +219,47 @@ func TestSessionWindowNeedsRepairDetectsEventsAfterClosedTurnEnd(t *testing.T) {
 	}
 	if !needs {
 		t.Fatal("events after a closed turn's turn/end must mark the window damaged")
+	}
+	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].SessionID != sessionID || candidates[0].UserID != userID {
+		t.Fatalf("repair candidates = %+v, want session %s for user %s", candidates, sessionID, userID)
+	}
+}
+
+// TestSessionWindowNeedsRepairDetectsOrphanEndBoundaries covers a legacy
+// window damaged by an identity-migration replay: a step/end or turn/end with
+// no matching start renders as an empty completed turn until it is rebuilt.
+func TestSessionWindowNeedsRepairDetectsOrphanEndBoundaries(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	store.SetEventRetainTurns(2)
+	ctx := context.Background()
+	for turn := 1; turn <= 2; turn++ {
+		events := ev2TurnEvents(turn, 1_700_000_000_000, true)
+		for index, event := range events {
+			event.SourceOrdinal = fmt.Sprintf("%020d:%03d", turn*100, 10+index*10)
+		}
+		ev2Ingest(t, store, hostID, sessionID, events, turn == 1)
+	}
+	var latest int64
+	if err := store.pool.QueryRow(ctx, `SELECT latest_seq FROM agent_sessions WHERE id=$1`, sessionID).Scan(&latest); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.pool.Exec(ctx, `INSERT INTO session_events
+		(session_id,seq,event_id,type,ts,turn_id,step_id,data,ignorable,source_ordinal)
+		VALUES ($1,$2,'ev-orphan-end',$3,now(),'turn-orphan','',$4::jsonb,false,'')`,
+		sessionID, latest+1, eventTurnEnd, `{"type":"turn/end","body":{"turnEnd":{"reason":"completed","turnIndex":1}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs, err := store.SessionWindowNeedsRepair(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needs {
+		t.Fatal("a turn/end without its turn/start must mark the window damaged")
 	}
 	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
 	if err != nil {
@@ -341,6 +385,9 @@ func TestDropSessionDetailsResetsWindowButKeepsSeq(t *testing.T) {
 	if coverage.LatestSeq != latest || coverage.EarliestSeq != latest+1 {
 		t.Fatalf("coverage after drop = %+v, want latest=%d earliest=%d", coverage, latest, latest+1)
 	}
+	if coverage.HistoryKnownToStart || coverage.BackfillComplete || coverage.HistoryFloorTurnID != "" {
+		t.Fatalf("coverage after drop still claims the discarded native start: %+v", coverage)
+	}
 	// The catalog row survives.
 	var catalogRows int
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM agent_sessions WHERE id=$1`, sessionID).Scan(&catalogRows); err != nil {
@@ -380,5 +427,30 @@ func TestEventGCCandidatesSkipRecentSession(t *testing.T) {
 	}
 	if len(candidates) != 0 {
 		t.Fatalf("recent session must not be a candidate: %v", candidates)
+	}
+}
+
+func TestSessionWindowRepairDetectsStaleOpenTurnBeforeNewerCompleteTurn(t *testing.T) {
+	store, userID, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	const ts = 1_700_000_000_000
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(1, ts, true), true)
+	// Turn 2 stays open; a later complete turn 3 arrives without closing it.
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(2, ts, false), false)
+	ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(3, ts, true), false)
+
+	needs, err := store.SessionWindowNeedsRepair(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needs {
+		t.Fatal("an open turn older than a newer complete turn must need repair")
+	}
+	candidates, err := store.SessionsNeedingWindowRepair(ctx, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].SessionID != sessionID || candidates[0].UserID != userID {
+		t.Fatalf("repair candidates = %+v, want session %s for user %s", candidates, sessionID, userID)
 	}
 }

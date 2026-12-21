@@ -374,10 +374,10 @@ func TestStopBeforeSendCancelsThePendingCommand(t *testing.T) {
 		return "succeeded", []byte(`{"status":"succeeded"}`), nil
 	}
 	runtime.mu.Lock()
-	runtime.stopRequested["ses-stop-race"] = time.Now()
+	runtime.stopRequested["ses-stop-race"] = stopRequest{At: time.Now(), Sequence: 2}
 	runtime.mu.Unlock()
 	cmd := &Command{CommandId: "cmd-stop-race", SessionId: "ses-stop-race", Kind: "session.send", PayloadJson: `{"text":"[slow] hi"}`}
-	runtime.handleCommand(context.Background(), nil, cmd)
+	runtime.handleCommandSeq(context.Background(), nil, cmd, 1)
 	select {
 	case <-observedCancel:
 	default:
@@ -386,6 +386,46 @@ func TestStopBeforeSendCancelsThePendingCommand(t *testing.T) {
 	stored, ok := index.CommandResult(cmd.GetCommandId())
 	if !ok || stored.State != "succeeded" {
 		t.Fatalf("stored result = %+v ok=%v", stored, ok)
+	}
+}
+
+func TestStopBeforeSendCancelsOnlyEarlierSend(t *testing.T) {
+	runtime, _ := newCommandTestRuntime(t)
+	runtime.mu.Lock()
+	runtime.stopRequested["ses-later"] = stopRequest{At: time.Now(), Sequence: 2}
+	runtime.mu.Unlock()
+	observed := make(chan error, 1)
+	runtime.execute = func(ctx context.Context, _ *Command) (string, []byte, error) {
+		observed <- ctx.Err()
+		return "succeeded", []byte(`{"status":"sent"}`), nil
+	}
+	cmd := &Command{CommandId: "cmd-later-send", SessionId: "ses-later", Kind: "session.send", PayloadJson: `{"text":"later"}`}
+	runtime.handleCommandSeq(context.Background(), nil, cmd, 3)
+	if err := <-observed; err != nil {
+		t.Fatalf("a send received after the stop was pre-cancelled: %v", err)
+	}
+	runtime.mu.Lock()
+	_, stale := runtime.stopRequested["ses-later"]
+	runtime.mu.Unlock()
+	if stale {
+		t.Fatal("stale stop marker survived a later send")
+	}
+}
+
+func TestInterruptThenIndependentSendNotPreCancelled(t *testing.T) {
+	runtime, _ := newCommandTestRuntime(t)
+	// A real idle Stop records ordering sequence 2.
+	stop := &Command{CommandId: "cmd-idle-stop", SessionId: "ses-idle", Kind: "session.interrupt", PayloadJson: "{}"}
+	runtime.handleCommandSeq(context.Background(), nil, stop, 2)
+	observed := make(chan error, 1)
+	runtime.execute = func(ctx context.Context, _ *Command) (string, []byte, error) {
+		observed <- ctx.Err()
+		return "succeeded", []byte(`{"status":"sent"}`), nil
+	}
+	send := &Command{CommandId: "cmd-independent-send", SessionId: "ses-idle", Kind: "session.send", PayloadJson: `{"text":"hello"}`}
+	runtime.handleCommandSeq(context.Background(), nil, send, 3)
+	if err := <-observed; err != nil {
+		t.Fatalf("independent send after interrupt was pre-cancelled: %v", err)
 	}
 }
 

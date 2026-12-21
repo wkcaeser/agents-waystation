@@ -137,6 +137,12 @@ func (s *Server) handleHostFileDownload(w http.ResponseWriter, r *http.Request, 
 		if media == "" {
 			media = "application/octet-stream"
 		}
+		// Audit the download without the absolute path (paths can reveal
+		// usernames/workspace layout); the basename, host and session identify
+		// it inside the owner's audit timeline.
+		s.audit(r.Context(), user.ID, auditActionHostFileDownload, "file", "", map[string]any{
+			"hostId": candidate, "sessionId": sessionID, "name": name,
+		}, r)
 		w.Header().Set("Content-Type", media)
 		w.Header().Set("Content-Disposition", contentDisposition(name))
 		if first.size > 0 && first.size <= hostFileMaxBytes {
@@ -220,10 +226,13 @@ func (s *Server) requestHostFileChunk(ctx context.Context, hostID, path, session
 	s.hostFile.mu.Lock()
 	s.hostFile.pending[requestID] = ch
 	s.hostFile.mu.Unlock()
-	connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: requestID,
+	if !connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: requestID,
 		Body: &waystationv2.ServerToConnectorFrame_HostFile{HostFile: &waystationv2.HostFileRequest{
 			Path: path, SessionId: sessionID, Offset: offset, MaxBytes: hostFileChunkBytes,
-		}}})
+		}}}) {
+		s.hostFile.drop(requestID)
+		return hostFileChunk{}, errors.New("host is offline")
+	}
 	timer := time.NewTimer(hostFileRequestTimeout)
 	defer timer.Stop()
 	select {
@@ -277,8 +286,17 @@ func (s *Server) statHostFiles(ctx context.Context, hostID string, paths []strin
 	s.hostFile.mu.Lock()
 	s.hostFile.statPending[requestID] = ch
 	s.hostFile.mu.Unlock()
-	connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: requestID,
-		Body: &waystationv2.ServerToConnectorFrame_HostFileStat{HostFileStat: &waystationv2.HostFileStatRequest{Paths: paths}}})
+	// Always remove the waiter entry on every exit path (response, timeout,
+	// cancellation or enqueue failure) so the map cannot leak request ids.
+	defer func() {
+		s.hostFile.mu.Lock()
+		delete(s.hostFile.statPending, requestID)
+		s.hostFile.mu.Unlock()
+	}()
+	if !connector.enqueue(&waystationv2.ServerToConnectorFrame{RequestId: requestID,
+		Body: &waystationv2.ServerToConnectorFrame_HostFileStat{HostFileStat: &waystationv2.HostFileStatRequest{Paths: paths}}}) {
+		return nil, errors.New("host is offline")
+	}
 	timer := time.NewTimer(8 * time.Second)
 	defer timer.Stop()
 	select {

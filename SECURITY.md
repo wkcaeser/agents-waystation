@@ -2,13 +2,14 @@
 
 ## Supported versions
 
-This is a developer preview (currently `0.1.1`, protocol v2). Security fixes
-target the latest `0.1.x` release and the current `main` branch.
+This is a developer preview (protocol v2). Security fixes target the
+[latest 0.1.x release](https://github.com/wkcaeser/agents-waystation/releases/latest)
+and the current `main` branch.
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x (current: 0.1.1 preview) | Yes |
-| < 0.1 | No |
+| Latest 0.1.x preview | Yes |
+| Older releases | No |
 
 ## Reporting a vulnerability
 

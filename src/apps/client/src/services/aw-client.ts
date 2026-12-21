@@ -19,6 +19,34 @@
 // - Queue mutations carry an explicit `revision`; a stale revision surfaces as
 //   `AwRequestError` with `queue_revision_conflict` for a refresh-and-retry.
 
+import { t } from "../i18n";
+
+/** Deadline for the lightweight auth probe/refresh used around socket opens. */
+export const AUTH_REQUEST_TIMEOUT_MS = 8_000;
+/**
+ * Error code for "the session could not be verified because the refresh
+ * endpoint failed transiently (network/timeout/5xx/429)". Callers must treat
+ * this as retryable, never as a logout.
+ */
+export const AW_AUTH_UNVERIFIED_CODE = "auth_unverified";
+/** Reuse a just-finished refresh outcome so one 401 cycle performs one POST. */
+export const REFRESH_OUTCOME_REUSE_MS = 1_000;
+
+type AwRefreshOutcome = "refreshed" | "rejected" | "failed";
+
+function authTimeoutSignal(): { signal: AbortSignal | undefined; clear: () => void } {
+  if (typeof AbortController === "undefined") return { signal: undefined, clear: () => {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {
+      // Aborting an already-settled request is harmless.
+    }
+  }, AUTH_REQUEST_TIMEOUT_MS);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 export interface AwSessionRow {
   id: string;
   nativeId?: string;
@@ -55,6 +83,22 @@ export interface AwSessionRow {
   reasoningEffort?: string;
   permissionMode?: string;
   catalogRevision?: string;
+  /** Search match excerpt returned by the session search endpoint. */
+  snippet?: string;
+}
+
+export interface AwSessionSearchOptions {
+  /** Maximum rows to return; the service passes its `searchResultLimit`. */
+  limit?: number;
+  /** Optional pagination cursor; ignored when empty/undefined. */
+  cursor?: string;
+  signal?: AbortSignal;
+}
+
+export interface AwSessionSearchPage {
+  rows: AwSessionRow[];
+  hasMore: boolean;
+  nextCursor?: string;
 }
 
 export interface AwNoticeOption {
@@ -290,7 +334,7 @@ export interface AwHost {
 }
 
 export interface AwClient {
-  me(): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }>;
+  me(options?: { signal?: AbortSignal }): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }>;
   /** Re-send the one-time email verification link. Absent on older servers. */
   resendEmailVerification?(): Promise<{ expiresIn: number; resendAfterSeconds: number }>;
   setLocale?(locale: "zh" | "en"): Promise<{ locale: "zh" | "en" }>;
@@ -315,6 +359,12 @@ export interface AwClient {
   listSessions(): Promise<AwSessionRow[]>;
   /** Force a fresh catalog read (bypasses the TTL, still single-flight). */
   refreshSessions?(): Promise<AwSessionRow[]>;
+  /**
+   * REST session search (`GET /api/v1/sessions?query=&limit=`). Returns rows
+   * already mapped to the catalog row shape plus the optional next cursor;
+   * callers that only need a first page do not auto-follow it.
+   */
+  searchSessions?(query: string, options?: AwSessionSearchOptions): Promise<AwSessionSearchPage>;
   uploadAsset(file: File): Promise<{ assetId: string; url: string }>;
   /** Read one asset's bytes through the cookie-authenticated asset metadata
    * route, which mints a fresh signed URL (so an expired window URL heals). */
@@ -355,7 +405,11 @@ export class AwRequestError extends Error {
 
 /** The server answered 401: the caller must send the user to /login. */
 export class AwAuthError extends AwRequestError {
-  constructor(message = "登录状态已过期，请重新登录。", code = "unauthenticated", body?: unknown) {
+  constructor(
+    message = t("登录状态已过期，请重新登录。", "Your session has expired. Please sign in again."),
+    code = "unauthenticated",
+    body?: unknown,
+  ) {
     super(message, code, 401, false, body);
     this.name = "AwAuthError";
   }
@@ -388,6 +442,7 @@ interface RawSessionView {
   reasoningEffort?: unknown;
   permissionMode?: unknown;
   runtime?: RawRuntimeStatus | null;
+  snippet?: unknown;
 }
 
 interface RawHarnessView {
@@ -560,7 +615,8 @@ class AwClientImpl implements AwClient {
   private listCacheRows: AwSessionRow[] = [];
   private deviceIdCache: string | null = null;
   private currentUserId: string | null = null;
-  private refreshPromise: Promise<boolean> | null = null;
+  private refreshPromise: Promise<AwRefreshOutcome> | null = null;
+  private lastRefreshOutcome: { outcome: AwRefreshOutcome; at: number } | null = null;
   private lastAuthRefreshAt = 0;
 
   constructor(opts: AwClientOptions = {}) {
@@ -575,11 +631,14 @@ class AwClientImpl implements AwClient {
   }
   /* ---------------- identity & device ---------------- */
 
-  async me(): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }> {
-    const body = await this.http<{ user?: { id?: unknown; email?: unknown; displayName?: unknown; locale?: unknown; emailVerified?: unknown } }>("/api/v1/auth/me");
+  async me(options: { signal?: AbortSignal } = {}): Promise<{ id: string; email?: string; displayName?: string; locale?: string; emailVerified?: boolean }> {
+    const body = await this.http<{ user?: { id?: unknown; email?: unknown; displayName?: unknown; locale?: unknown; emailVerified?: unknown } }>(
+      "/api/v1/auth/me",
+      options.signal !== undefined ? { signal: options.signal } : {},
+    );
     const user = asRecord(body.user) ?? {};
     const id = asString(user.id);
-    if (!id) throw new AwRequestError("账户信息无效。", "invalid_response", 200, false, body);
+    if (!id) throw new AwRequestError(t("账户信息无效。", "Invalid account response."), "invalid_response", 200, false, body);
     if (this.currentUserId !== id) {
       this.currentUserId = id;
       this.deviceIdCache = null;
@@ -607,7 +666,7 @@ class AwClientImpl implements AwClient {
     });
     const saved = asString(asRecord(body.user)?.locale);
     if (saved !== "zh" && saved !== "en") {
-      throw new AwRequestError("语言偏好保存失败。", "invalid_response", 200, false, body);
+      throw new AwRequestError(t("语言偏好保存失败。", "Failed to save the language preference."), "invalid_response", 200, false, body);
     }
     return { locale: saved };
   }
@@ -753,7 +812,7 @@ class AwClientImpl implements AwClient {
   async hostDetails(hostId: string): Promise<AwHostDetails> {
     const body = await this.http<{ details?: unknown }>(`/api/v1/hosts/${encodeURIComponent(hostId)}/details`);
     const details = asRecord(body.details);
-    if (details === null) throw new AwRequestError("主机监控详情无效。", "invalid_response", 502, true, body);
+    if (details === null) throw new AwRequestError(t("主机监控详情无效。", "Invalid host details response."), "invalid_response", 502, true, body);
     return details as unknown as AwHostDetails;
   }
 
@@ -782,11 +841,51 @@ class AwClientImpl implements AwClient {
     return this.fetchSessions();
   }
 
+  async searchSessions(query: string, options: AwSessionSearchOptions = {}): Promise<AwSessionSearchPage> {
+    const term = query.trim();
+    const limit = Math.max(1, Math.trunc(options.limit ?? 20));
+    if (term === "") return { rows: [], hasMore: false };
+    if (options.signal?.aborted === true) {
+      throw new AwRequestError(t("搜索已取消。", "Search cancelled."), "aborted", 0, false);
+    }
+    const params = new URLSearchParams();
+    params.set("query", term);
+    params.set("limit", String(limit));
+    if (options.cursor !== undefined && options.cursor !== "") params.set("cursor", options.cursor);
+    const [body, hosts] = await Promise.all([
+      this.http<{ sessions?: unknown; nextCursor?: unknown; hasMore?: unknown }>(
+        `/api/v1/sessions?${params.toString()}`,
+        options.signal !== undefined ? { signal: options.signal } : {},
+      ),
+      this.hosts().catch(() => this.hostsCache),
+    ]);
+    this.hostsCache = hosts;
+    const list = Array.isArray(body.sessions) ? body.sessions : [];
+    const seen = new Set<string>();
+    const rows: AwSessionRow[] = [];
+    for (const raw of list) {
+      const record = asRecord(raw) as RawSessionView | null;
+      if (!record) continue;
+      const row = this.rowFromView(record);
+      if (row.id === "" || seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+    const nextCursor = asString(body.nextCursor).trim();
+    const hasMore =
+      nextCursor !== "" ||
+      body.hasMore === true ||
+      (body.hasMore !== false && rows.length >= limit);
+    return { rows, hasMore, ...(nextCursor !== "" ? { nextCursor } : {}) };
+  }
+
   private fetchSessions(): Promise<AwSessionRow[]> {
     const version = this.listVersion;
     const pending = (async (): Promise<AwSessionRow[]> => {
       const [body, hosts] = await Promise.all([
-        this.http<{ sessions?: unknown }>("/api/v1/sessions"),
+        // The catalog is the first page only; a future `nextCursor` is
+        // tolerated/ignored here (search covers older sessions explicitly).
+        this.http<{ sessions?: unknown; nextCursor?: unknown }>("/api/v1/sessions"),
         this.hosts().catch(() => this.hostsCache),
       ]);
       this.hostsCache = hosts;
@@ -850,6 +949,7 @@ class AwClientImpl implements AwClient {
     const updatedAtIso = asString(view.updatedAt);
     const cwd = asString(view.cwd);
     const title = asString(view.title).trim() || basename(cwd) || id;
+    const snippet = asString(view.snippet).trim();
     const capabilities: Record<string, boolean> = harnessInfo ? capabilityMap(harnessInfo.capabilities) : {};
     // queue.v2 is a Server capability, not a Harness one: every session on a
     // queue-enabled Server can use the durable queue.
@@ -880,6 +980,7 @@ class AwClientImpl implements AwClient {
       ...(updatedAtIso ? { updatedAtIso } : {}),
       ...(runtimeState ? { runtime: runtimeState } : {}),
       ...(asString(asRecord(view.runtime)?.reason) ? { runtimeReason: asString(asRecord(view.runtime)?.reason) } : {}),
+      ...(snippet !== "" ? { snippet } : {}),
     };
     return row;
   }
@@ -920,22 +1021,28 @@ class AwClientImpl implements AwClient {
     const body = await this.http<Record<string, unknown>>("/api/v1/assets", { method: "POST", body: form });
     const assetId = asString(body.id);
     const url = asString(body.url);
-    if (!assetId) throw new AwRequestError("上传服务返回了无效的附件信息。", "invalid_response", 200, false, body);
+    if (!assetId) {
+      throw new AwRequestError(t("上传服务返回了无效的附件信息。", "The upload service returned invalid attachment data."), "invalid_response", 200, false, body);
+    }
     return { assetId, url };
   }
 
   async readAsset(assetId: string): Promise<{ mime: string; bytes: Uint8Array }> {
     const id = assetId.trim();
-    if (id === "") throw new AwRequestError("附件 id 无效。", "invalid_response", 200, false);
+    if (id === "") throw new AwRequestError(t("附件 id 无效。", "Invalid attachment id."), "invalid_response", 200, false);
     const body = await this.http<Record<string, unknown>>(`/api/v1/assets/${encodeURIComponent(id)}`);
     const url = asString(body.url);
-    if (url === "") throw new AwRequestError("附件没有可读取的内容地址。", "invalid_response", 200, false, body);
+    if (url === "") {
+      throw new AwRequestError(t("附件没有可读取的内容地址。", "The attachment has no readable content URL."), "invalid_response", 200, false, body);
+    }
     let response: Response;
     try {
       response = await this.fetchImpl(url, { credentials: "include", cache: "no-store" });
     } catch (error) {
       throw new AwRequestError(
-        error instanceof Error && error.message ? `网络错误：${error.message}` : "网络错误，请稍后重试。",
+        error instanceof Error && error.message
+          ? t(`网络错误：${error.message}`, `Network error: ${error.message}`)
+          : t("网络错误，请稍后重试。", "Network error. Please try again."),
         "network_error",
         0,
         true,
@@ -943,7 +1050,7 @@ class AwClientImpl implements AwClient {
     }
     if (!response.ok) {
       throw new AwRequestError(
-        `附件读取失败（HTTP ${response.status}）。`,
+        t(`附件读取失败（HTTP ${response.status}）。`, `Failed to read the attachment (HTTP ${response.status}).`),
         response.status === 403 ? "asset_forbidden" : `asset_http_${response.status}`,
         response.status,
         response.status >= 500 || response.status === 429,
@@ -1033,11 +1140,13 @@ class AwClientImpl implements AwClient {
     // clear a valid ws_session when the refresh cookie is absent (old installs,
     // manual cookie tests, or a rotated-out cookie), turning a healthy session
     // into a logout.
+    const timeout = authTimeoutSignal();
     try {
       const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/me`, {
         method: "GET",
         credentials: "include",
         cache: "no-store",
+        ...(timeout.signal !== undefined ? { signal: timeout.signal } : {}),
       });
       if (response.ok) {
         this.lastAuthRefreshAt = Date.now();
@@ -1045,29 +1154,54 @@ class AwClientImpl implements AwClient {
       }
       if (response.status === 401) await this.refreshAccess();
     } catch {
-      // Network failure: let the real request/socket retry; do not clear auth.
+      // Network failure/timeout: let the real request/socket retry; do not clear auth.
+    } finally {
+      timeout.clear();
     }
   }
 
-  private async refreshAccess(): Promise<boolean> {
+  private refreshAccess(): Promise<AwRefreshOutcome> {
     if (this.refreshPromise !== null) return this.refreshPromise;
-    const pending = (async (): Promise<boolean> => {
-      try {
-        const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
-          method: "POST",
-          credentials: "include",
-        });
-        if (response.ok) this.lastAuthRefreshAt = Date.now();
-        return response.ok;
-      } catch {
-        return false;
-      }
-    })();
+    const recent = this.lastRefreshOutcome;
+    if (recent !== null && Date.now() - recent.at < REFRESH_OUTCOME_REUSE_MS) {
+      return Promise.resolve(recent.outcome);
+    }
+    const pending = this.runRefresh();
     this.refreshPromise = pending;
-    try {
-      return await pending;
-    } finally {
+    const clear = (): void => {
       if (this.refreshPromise === pending) this.refreshPromise = null;
+    };
+    void pending.then(clear, clear);
+    return pending;
+  }
+
+  /**
+   * Rotate the refresh cookie. Only an explicit 401/403 from the refresh
+   * endpoint (including a missing refresh credential) is an auth rejection;
+   * network/timeout/5xx/429 failures are transient and must not be turned into
+   * a logout by the caller.
+   */
+  private async runRefresh(): Promise<AwRefreshOutcome> {
+    const timeout = authTimeoutSignal();
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        ...(timeout.signal !== undefined ? { signal: timeout.signal } : {}),
+      });
+      if (response.ok) {
+        this.lastAuthRefreshAt = Date.now();
+        this.lastRefreshOutcome = { outcome: "refreshed", at: Date.now() };
+        return "refreshed";
+      }
+      const outcome: AwRefreshOutcome = response.status === 401 || response.status === 403 ? "rejected" : "failed";
+      this.lastRefreshOutcome = { outcome, at: Date.now() };
+      return outcome;
+    } catch {
+      this.lastRefreshOutcome = { outcome: "failed", at: Date.now() };
+      return "failed";
+    } finally {
+      timeout.clear();
     }
   }
 
@@ -1078,33 +1212,54 @@ class AwClientImpl implements AwClient {
       headers.set("Content-Type", "application/json");
     }
     const timeoutMs = init.body instanceof FormData ? 120_000 : 30_000;
-    const signal = init.signal ?? AbortSignal.timeout(timeoutMs);
+    const callerSignal = init.signal;
+    const signal = callerSignal ?? AbortSignal.timeout(timeoutMs);
     const send = (): Promise<Response> => this.fetchImpl(`${this.baseUrl}${path}`, { ...init, credentials: "include", headers, cache: "no-store", signal });
-    let response: Response;
-    try {
-      response = await send();
-    } catch (error) {
-      throw new AwRequestError(
-        error instanceof Error && error.message ? `网络错误：${error.message}` : "网络错误，请稍后重试。",
+    const aborted = (): AwRequestError =>
+      new AwRequestError(t("请求已取消。", "Request cancelled."), "aborted", 0, false);
+    const networkFailure = (error: unknown): AwRequestError => {
+      // Caller cancellation is not a network outage: surface a stable
+      // `aborted` code so search/other callers can ignore stale work.
+      if (callerSignal?.aborted === true) return aborted();
+      return new AwRequestError(
+        error instanceof Error && error.message
+          ? t(`网络错误：${error.message}`, `Network error: ${error.message}`)
+          : t("网络错误，请稍后重试。", "Network error. Please try again."),
         "network_error",
         0,
         true,
       );
+    };
+    let response: Response;
+    try {
+      response = await send();
+    } catch (error) {
+      throw networkFailure(error);
     }
     // Access tokens are short-lived. A 401 while the 30-day refresh cookie is
     // still valid should rotate it once and retry the same request instead of
     // surfacing a transient auth error for every upload/poll.
-    if (response.status === 401 && await this.refreshAccess()) {
-      try {
-        response = await send();
-      } catch (error) {
+    if (response.status === 401) {
+      const refresh = await this.refreshAccess();
+      if (refresh === "refreshed") {
+        if (callerSignal?.aborted === true) throw aborted();
+        try {
+          response = await send();
+        } catch (error) {
+          throw networkFailure(error);
+        }
+      } else if (refresh === "failed") {
+        // We could not verify the session (refresh endpoint unreachable or
+        // failing). Do not turn that into an AwAuthError/logout; callers can
+        // retry or the realtime recovery can back off.
         throw new AwRequestError(
-          error instanceof Error && error.message ? `网络错误：${error.message}` : "网络错误，请稍后重试。",
-          "network_error",
-          0,
+          t("无法确认登录状态，请稍后重试。", "Could not verify your session. Please try again."),
+          AW_AUTH_UNVERIFIED_CODE,
+          response.status,
           true,
         );
       }
+      // refresh === "rejected": fall through and surface AwAuthError below.
     }
     const text = typeof response.text === "function" ? await response.text().catch(() => "") : "";
     const parsed = text ? parseJson(text) : undefined;
@@ -1114,7 +1269,9 @@ class AwClientImpl implements AwClient {
     if (!response.ok) {
       const errorRecord = asRecord(asRecord(parsed)?.error) ?? {};
       const code = asString(errorRecord.code) || `http_${response.status}`;
-      const message = asString(errorRecord.message) || `请求失败（HTTP ${response.status}）。`;
+      const message =
+        asString(errorRecord.message) ||
+        t(`请求失败（HTTP ${response.status}）。`, `Request failed (HTTP ${response.status}).`);
       const retryable = errorRecord.retryable === true || response.status >= 500 || response.status === 429;
       throw new AwRequestError(message, code, response.status, retryable, parsed);
     }

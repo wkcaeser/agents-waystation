@@ -78,15 +78,27 @@ func (s *ClaudeScanner) Scan(ctx context.Context) (ScanResult, error) {
 	}
 
 	rootExists := false
+	keepAllMissing := false
+	failedPaths := map[string]struct{}{}
 	if info, err := os.Stat(root); err == nil && info.IsDir() {
 		rootExists = true
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		keepAllMissing = true
+		slog.Warn("Claude sessions root could not be inspected; keeping previous session states", "root", root, "error", err)
 	}
 	seen := map[string]struct{}{}
 	observedByPath := map[string]string{}
 	if rootExists {
 		projects := filepath.Join(root, "projects")
 		walkErr := filepath.WalkDir(projects, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil || entry == nil {
+			if walkErr != nil {
+				if !errors.Is(walkErr, fs.ErrNotExist) {
+					failedPaths[filepath.Clean(path)] = struct{}{}
+					slog.Warn("Claude session directory walk failed; keeping previous session states", "path", path, "error", walkErr)
+				}
+				return nil
+			}
+			if entry == nil {
 				return nil
 			}
 			if err := ctx.Err(); err != nil {
@@ -105,6 +117,10 @@ func (s *ClaudeScanner) Scan(ctx context.Context) (ScanResult, error) {
 			}
 			session, changed, err := s.scanFile(ctx, path)
 			if err != nil || session == nil {
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					failedPaths[filepath.Clean(path)] = struct{}{}
+					slog.Warn("Claude session file could not be read; keeping previous session states", "path", path, "error", err)
+				}
 				return nil
 			}
 			delete(observedByPath, path)
@@ -131,19 +147,24 @@ func (s *ClaudeScanner) Scan(ctx context.Context) (ScanResult, error) {
 	for _, id := range observedByPath {
 		observed[id] = struct{}{}
 	}
-	for id, session := range s.byID {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		if _, ok := observed[id]; ok {
-			continue
-		}
-		if session.SourceState != "missing" {
-			missing := *session
-			missing.SourceState = "missing"
-			s.byID[id] = &missing
-			if s.index != nil {
-				_ = s.index.MarkSessionMissing(id)
+	if !keepAllMissing {
+		for id, session := range s.byID {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			if _, ok := observed[id]; ok {
+				continue
+			}
+			if failedPathCovers(failedPaths, session.Path) {
+				continue
+			}
+			if session.SourceState != "missing" {
+				missing := *session
+				missing.SourceState = "missing"
+				s.byID[id] = &missing
+				if s.index != nil {
+					_ = s.index.MarkSessionMissing(id)
+				}
 			}
 		}
 	}

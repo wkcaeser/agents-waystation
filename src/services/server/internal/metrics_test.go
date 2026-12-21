@@ -217,3 +217,28 @@ func TestMetricsMiddlewarePreservesWebSocketUpgrade(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "test")
 }
+
+func TestQueueDepthMetricUsesBoundedLabels(t *testing.T) {
+	metrics := NewMetrics()
+	server := &Server{metrics: metrics}
+	server.recordQueueDepth("session-a", 2)
+	server.recordQueueDepth("session-b", 3)
+	var output bytes.Buffer
+	metrics.Write(&output)
+	body := output.String()
+	if !strings.Contains(body, "waystation_queue_depth 5") {
+		t.Fatalf("queue depth metric missing global total:\n%s", body)
+	}
+	if strings.Contains(body, "session_id") || strings.Contains(body, "session-a") || strings.Contains(body, "session-b") {
+		t.Fatalf("queue depth metric leaked session identifiers into labels:\n%s", body)
+	}
+	server.recordQueueDepth("session-a", 0)
+	output.Reset()
+	metrics.Write(&output)
+	if !strings.Contains(output.String(), "waystation_queue_depth 3") {
+		t.Fatalf("queue depth did not drop cleared session:\n%s", output.String())
+	}
+	if len(server.queueDepth) != 1 {
+		t.Fatalf("internal queue depth tracking = %v, want only session-b", server.queueDepth)
+	}
+}

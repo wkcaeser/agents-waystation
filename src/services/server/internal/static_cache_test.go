@@ -83,6 +83,37 @@ func TestStaticUnknownGETFallsBackToIndex(t *testing.T) {
 	}
 }
 
+func TestStaticMissingAssetNamespacesReturn404(t *testing.T) {
+	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
+	for _, target := range []string{"/assets/missing.js", "/plugins/missing.js", "/shell/missing.js", "/assets", "/plugins", "/shell"} {
+		recorder := httptest.NewRecorder()
+		server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404 (not the SPA index)", target, recorder.Code)
+		}
+		if strings.Contains(recorder.Body.String(), "client-index") {
+			t.Errorf("%s: missing static asset fell back to index.html", target)
+		}
+	}
+}
+
+func TestStaticRootRejectsExternalSymlink(t *testing.T) {
+	dir := newStaticFixture(t)
+	outside := filepath.Join(t.TempDir(), "test-file.txt")
+	if err := os.WriteFile(outside, []byte("private fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "assets", "test-file.txt")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	server := &Server{cfg: Config{WebDir: dir}}
+	recorder := httptest.NewRecorder()
+	server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, "/assets/test-file.txt", nil))
+	if recorder.Code != http.StatusNotFound || strings.Contains(recorder.Body.String(), "private fixture") {
+		t.Fatalf("external symlink returned unexpected response: %d", recorder.Code)
+	}
+}
+
 func TestStaticDoesNotSwallowAPI(t *testing.T) {
 	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
 	recorder := httptest.NewRecorder()
@@ -92,5 +123,31 @@ func TestStaticDoesNotSwallowAPI(t *testing.T) {
 	}
 	if strings.Contains(recorder.Body.String(), "client-index") {
 		t.Fatal("static handler served index.html for an /api/ path")
+	}
+}
+
+func TestStaticSecurityHeaders(t *testing.T) {
+	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
+	for _, target := range []string{"/", "/assets/app-abc.js", "/some/spa/route"} {
+		recorder := httptest.NewRecorder()
+		server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", target, recorder.Code)
+		}
+		if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q, want nosniff", target, got)
+		}
+		if got := recorder.Header().Get("Referrer-Policy"); got == "" {
+			t.Errorf("%s: Referrer-Policy is missing", target)
+		}
+		csp := recorder.Header().Get("Content-Security-Policy")
+		for _, want := range []string{"frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'"} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("%s: CSP %q missing %q", target, csp, want)
+			}
+		}
+		if strings.Contains(csp, "script-src") {
+			t.Errorf("%s: CSP %q must not set script-src (would break inline boot scripts)", target, csp)
+		}
 	}
 }

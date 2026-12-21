@@ -51,12 +51,19 @@ type acpEventMessagePayload struct {
 	Role      string                 `json:"role"`
 	Blocks    []acpEventPayloadBlock `json:"blocks"`
 	CreatedAt string                 `json:"createdAt"`
+	MessageID string                 `json:"messageId,omitempty"`
+	// IdentityLocked is set when the native messageId was present from the
+	// message's first chunk. Only such a message has a stable message/step id
+	// for live delta streaming; a message that acquires its id mid-stream keeps
+	// its durable settlement deferred until completion.
+	IdentityLocked bool `json:"identityLocked,omitempty"`
 }
 
 type acpEventReasoningPayload struct {
 	Text      string `json:"text"`
 	Summary   bool   `json:"summary"`
 	CreatedAt string `json:"createdAt"`
+	MessageID string `json:"messageId,omitempty"`
 }
 
 type acpEventToolCallPayload struct {
@@ -70,6 +77,7 @@ type acpEventToolCallPayload struct {
 	IsError   bool            `json:"isError"`
 	Truncated bool            `json:"truncated"`
 	CreatedAt string          `json:"createdAt"`
+	MessageID string          `json:"messageId,omitempty"`
 }
 
 // acpEventTimedPayload carries the synthesized createdAt the ACP normalize
@@ -110,9 +118,10 @@ func acpSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventDra
 		synth = append(synth, *converted)
 	}
 	return BuildConversationEvents(firstNonEmpty(session.HarnessKind, "acp"), session.SessionID, synth, SynthOptions{
-		Running:     ctx.Running,
-		Interrupted: ctx.Interrupted,
-		FallbackTS:  ctx.FallbackTS,
+		Running:                  ctx.Running,
+		SuppressRunningAssistant: ctx.SuppressRunningAssistant,
+		Interrupted:              ctx.Interrupted,
+		FallbackTS:               ctx.FallbackTS,
 	}), nil
 }
 
@@ -134,11 +143,17 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		role := strings.ToLower(strings.TrimSpace(payload.Role))
 		switch role {
 		case "user":
-			return &SynthItem{Kind: SynthUser, TS: ts, Ordinal: ordinal, Blocks: blocks, LocalAssets: assets}, ts
+			return &SynthItem{
+				Kind: SynthUser, TS: ts, Ordinal: ordinal,
+				Blocks: blocks, LocalAssets: assets,
+				NativeIdentity: strings.TrimSpace(item.ItemID),
+				TurnKey:        acpTurnKey(item.ItemID),
+			}, ts
 		case "assistant":
 			return &SynthItem{
 				Kind: SynthAssistantText, TS: ts, Ordinal: ordinal,
 				Blocks: blocks, LocalAssets: assets, MessageKey: item.ItemID,
+				StepKey: acpMessageStepKey(payload.MessageID),
 			}, ts
 		default:
 			// A role this adapter does not model must not become a fabricated
@@ -158,6 +173,7 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		return &SynthItem{
 			Kind: SynthAssistantReasoning, TS: ts, Ordinal: ordinal,
 			Blocks: []*waystationv2.ContentBlock{block}, MessageKey: item.ItemID,
+			StepKey: acpMessageStepKey(payload.MessageID),
 		}, ts
 	case "tool_call":
 		var payload acpEventToolCallPayload
@@ -169,6 +185,7 @@ func acpSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		name, title := acpToolCallIdentity(payload)
 		return &SynthItem{
 			Kind: SynthToolCall, TS: ts, Ordinal: ordinal,
+			StepKey: acpMessageStepKey(payload.MessageID),
 			ToolCall: SynthToolCallInfo{
 				CallID:    strings.TrimSpace(payload.CallID),
 				Name:      name,
@@ -218,8 +235,73 @@ func acpUnknownSynthItem(item ParsedItem, nativeType string, ts int64) *SynthIte
 	}
 	return &SynthItem{
 		Kind: SynthUnknown, TS: ts, Ordinal: stableOrdinal(int64(item.Ordinal)),
-		NativeType: nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
+		NativeIdentity: strings.TrimSpace(item.ItemID),
+		NativeType:     nativeType, RawJSON: truncateUTF8(string(item.PayloadJSON), 16*1024),
 	}
+}
+
+// acpTurnKey anchors a user-opened turn to the native user message item id.
+func acpTurnKey(itemID string) string {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return ""
+	}
+	return "acp_turn:" + itemID
+}
+
+// acpMessageStepKey groups the reasoning/text/tool items of one native ACP
+// message (shared messageId) in one step. Empty keeps positional grouping.
+func acpMessageStepKey(messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return ""
+	}
+	return "acp_msg:" + messageID
+}
+
+// acpStreamingAssistant returns the trailing assistant message's current text
+// and revision when the last projected ACP item is an assistant message. Only
+// that trailing item can still grow while a prompt is active; its live text is
+// sent as transient assistant/delta events and the durable settlement waits for
+// the completed message.
+func acpStreamingAssistant(session *ParsedSession) (itemID, text string, revision int64, ok bool) {
+	if session == nil || len(session.Items) == 0 {
+		return "", "", 0, false
+	}
+	// Tool-call/update items can sit after the assistant message item in ordinal
+	// order while the same native message keeps streaming. Walk back to the
+	// nearest message item, stopping at a user turn boundary.
+	for index := len(session.Items) - 1; index >= 0; index-- {
+		item := session.Items[index]
+		if item.Kind != "message" {
+			continue
+		}
+		var payload acpEventMessagePayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(payload.Role))
+		if role == "user" {
+			return "", "", 0, false
+		}
+		if role != "assistant" || !payload.IdentityLocked {
+			return "", "", 0, false
+		}
+		parts := make([]string, 0, len(payload.Blocks))
+		for _, block := range payload.Blocks {
+			switch strings.ToLower(strings.TrimSpace(block.Type)) {
+			case "text", "markdown":
+				if block.Text != "" {
+					parts = append(parts, block.Text)
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return "", "", 0, false
+		}
+		return item.ItemID, strings.Join(parts, "\n\n"), item.Revision, true
+	}
+	return "", "", 0, false
 }
 
 // acpEventBlocks maps parsed message blocks to wire blocks and records local

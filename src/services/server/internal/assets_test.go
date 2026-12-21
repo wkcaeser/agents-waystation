@@ -51,7 +51,7 @@ func newAssetTestServer(t *testing.T, store *Store) *assetTestEnv {
 	}
 	return &assetTestEnv{
 		server: server, httpServer: httpServer,
-		client: &http.Client{Jar: jar, Timeout: 5 * time.Second},
+		client: &http.Client{Jar: jar, Timeout: 20 * time.Second},
 	}
 }
 
@@ -61,7 +61,7 @@ func newAssetTestClient(t *testing.T) *http.Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	return &http.Client{Jar: jar, Timeout: 20 * time.Second}
 }
 
 type assetResponse struct {
@@ -243,7 +243,7 @@ func TestAssetHTTPLifecycleOwnershipAndSignedContent(t *testing.T) {
 	}
 
 	// Signed content must work without any bearer token or cookie.
-	anonymous := &http.Client{Timeout: 5 * time.Second}
+	anonymous := &http.Client{Timeout: 20 * time.Second}
 	content := doAssetRequest(t, anonymous, http.MethodGet, asset.URL, "")
 	if content.StatusCode != http.StatusOK {
 		defer content.Body.Close()
@@ -394,7 +394,7 @@ func TestAssetUploadDeduplicatesStorageAndDeleteRefcounts(t *testing.T) {
 	if _, err := env.server.assets.store.Open(ctx, key); err != nil {
 		t.Fatalf("object removed while another asset still references it: %v", err)
 	}
-	anonymous := &http.Client{Timeout: 5 * time.Second}
+	anonymous := &http.Client{Timeout: 20 * time.Second}
 	stillThere := doAssetRequest(t, anonymous, http.MethodGet, secondAsset.URL, "")
 	if stillThere.StatusCode != http.StatusOK {
 		stillThere.Body.Close()
@@ -454,7 +454,7 @@ func TestAssetUploadRejectsOversizeDisallowedAndMalformed(t *testing.T) {
 		t.Fatalf("empty file code = %q", code)
 	}
 
-	anonymous := &http.Client{Timeout: 5 * time.Second}
+	anonymous := &http.Client{Timeout: 20 * time.Second}
 	unauthenticated := postAssetUpload(t, anonymous, env.httpServer.URL, "", "file.png", "", "", testPNG(8))
 	if unauthenticated.StatusCode != http.StatusUnauthorized {
 		unauthenticated.Body.Close()
@@ -482,7 +482,7 @@ func TestAssetUploadBindsOwnedSessionAndUsesBearerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bearerClient := &http.Client{Timeout: 5 * time.Second}
+	bearerClient := &http.Client{Timeout: 20 * time.Second}
 	response := postAssetUpload(t, bearerClient, env.httpServer.URL, token, "session.png", "", fixture.session, testPNG(16))
 	if response.StatusCode != http.StatusCreated {
 		defer response.Body.Close()

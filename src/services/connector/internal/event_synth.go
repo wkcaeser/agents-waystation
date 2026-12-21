@@ -80,7 +80,25 @@ type SynthItem struct {
 	// E1 output) set this; harnesses that emit reasoning+text blocks for one
 	// model step leave it false.
 	SeparateMessage bool
-	ToolCall        SynthToolCallInfo
+	// NativeIdentity is a stable upstream identity for this item (for example
+	// a DSH native event/item id). When set, user/unknown event keys derive
+	// from it instead of the positional ordinal, so inserting an earlier
+	// native item does not shift later event ids. Ordinal still controls order.
+	NativeIdentity string
+	// TurnKey names the native turn (for example the DSH native turn number or
+	// a Claude/ACP user item id). On SynthTurnStart/SynthTurnEnd it anchors the
+	// explicit turn boundary; on SynthUser it can match a current explicit
+	// turn or anchor a newly opened turn. When set, turn/step ids derive
+	// from it instead of the positional turn counter, so inserting an earlier
+	// turn leaves later turn/step ids stable. Empty preserves positional ids.
+	TurnKey string
+	// StepKey is the stable native step identity for assistant content and
+	// tool calls (for example the native model response id). Consecutive
+	// reasoning/text/tool items with the same non-empty StepKey share one step;
+	// a different key closes the current step and opens a new one. Empty
+	// preserves the positional `<turnKey>.step:<n>` behavior.
+	StepKey  string
+	ToolCall SynthToolCallInfo
 	// TurnReason / TurnError carry a native turn/end outcome for SynthTurnEnd.
 	TurnReason string
 	TurnError  string
@@ -101,16 +119,22 @@ type SynthOptions struct {
 	// DSH renders aborted turns as a clean "Stopped" state, while the
 	// interrupted reason is reserved for a crashed/restarted agent process.
 	Interrupted bool
+	// SuppressRunningAssistant keeps a still-growing native assistant message
+	// out of the durable log until it settles. ACP streams text as transient
+	// deltas so the final settlement is published once with its final chunk
+	// layout, avoiding an unsplit event whose id later changes to ":part0".
+	SuppressRunningAssistant bool
 }
 
 // BuildConversationEvents turns ordered synth items into canonical events.
 func BuildConversationEvents(harnessKind, sessionID string, items []SynthItem, opts SynthOptions) []*EventDraft {
 	builder := &conversationBuilder{
-		harnessKind: harnessKind,
-		sessionID:   sessionID,
-		running:     opts.Running,
-		interrupted: opts.Interrupted,
-		fallbackTS:  eventTS(opts.FallbackTS),
+		harnessKind:              harnessKind,
+		sessionID:                sessionID,
+		running:                  opts.Running,
+		interrupted:              opts.Interrupted,
+		suppressRunningAssistant: opts.SuppressRunningAssistant,
+		fallbackTS:               eventTS(opts.FallbackTS),
 	}
 	for _, item := range items {
 		builder.consume(item)
@@ -120,22 +144,29 @@ func BuildConversationEvents(harnessKind, sessionID string, items []SynthItem, o
 }
 
 type conversationBuilder struct {
-	harnessKind string
-	sessionID   string
-	running     bool
-	interrupted bool
-	fallbackTS  int64
-	drafts      []*EventDraft
+	harnessKind              string
+	sessionID                string
+	running                  bool
+	interrupted              bool
+	suppressRunningAssistant bool
+	fallbackTS               int64
+	drafts                   []*EventDraft
 
 	turnIndex int
 	stepIndex int
 	turnKey   string
 	stepKey   string
-	turnOpen  bool
-	stepOpen  bool
-	stepTools bool
-	// explicitTurn marks a turn opened by SynthTurnStart: a following user
-	// message belongs to that same turn instead of starting another one.
+	// nativeStepKey is the native StepKey of the currently open step (empty
+	// for positional steps). usedStepKeys tracks native step keys already
+	// opened in the current turn so a step reopened by a tool->assistant
+	// transition never repeats a step event id.
+	nativeStepKey string
+	usedStepKeys  map[string]struct{}
+	turnOpen      bool
+	stepOpen      bool
+	stepTools     bool
+	// explicitTurn lets a user message join a turn opened by SynthTurnStart.
+	// A keyed input can join repeatedly; the legacy unkeyed input joins once.
 	explicitTurn bool
 
 	assistantBlocks []*waystationv2.ContentBlock
@@ -195,16 +226,29 @@ func (b *conversationBuilder) currentAssistantKey() string {
 		return b.assistantMessageKey
 	}
 	if b.assistantKey == "" {
-		b.assistantKey = fmt.Sprintf("turn:%d.step:%d.assistant", b.turnIndex, b.stepIndex)
+		stepKey := b.stepKey
+		if stepKey == "" {
+			stepKey = fmt.Sprintf("turn:%d.step:%d", b.turnIndex, b.stepIndex)
+		}
+		b.assistantKey = stepKey + ".assistant"
 	}
 	return b.assistantKey
 }
 
 func (b *conversationBuilder) beginTurn(ts int64, ordinal string) {
+	b.beginTurnWithKey(ts, ordinal, "")
+}
+
+func (b *conversationBuilder) beginTurnWithKey(ts int64, ordinal, nativeTurnKey string) {
 	b.closeTurn(TurnReasonCompleted, "", b.lastOrdinal)
 	b.turnIndex++
 	b.stepIndex = 0
-	b.turnKey = fmt.Sprintf("turn:%d", b.turnIndex)
+	b.usedStepKeys = nil
+	if key := strings.TrimSpace(nativeTurnKey); key != "" {
+		b.turnKey = key
+	} else {
+		b.turnKey = fmt.Sprintf("turn:%d", b.turnIndex)
+	}
 	b.turnOpen = true
 	b.lastOrdinal = ordinal
 	b.lastTS = b.time(ts)
@@ -212,14 +256,46 @@ func (b *conversationBuilder) beginTurn(ts int64, ordinal string) {
 }
 
 func (b *conversationBuilder) beginStep(ts int64, ordinal string) {
+	b.beginStepWithKey(ts, ordinal, "")
+}
+
+// beginStepWithKey opens or keeps the current step. A non-empty nativeStepKey
+// that differs from the open step's native key closes the current step and
+// opens a new one under that key; empty or equal keys keep the current step
+// (or open a positional step when none is open), preserving legacy behavior.
+func (b *conversationBuilder) beginStepWithKey(ts int64, ordinal, nativeStepKey string) {
+	nativeStepKey = strings.TrimSpace(nativeStepKey)
 	if !b.turnOpen {
 		b.beginTurn(ts, ordinal)
 	}
 	if b.stepOpen {
-		return
+		if nativeStepKey == "" || nativeStepKey == b.nativeStepKey {
+			return
+		}
+		b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
 	}
 	b.stepIndex++
-	b.stepKey = fmt.Sprintf("%s.step:%d", b.turnKey, b.stepIndex)
+	if nativeStepKey != "" {
+		// Step ids must be scoped by the turn: native message ids can repeat
+		// across turns (ACP's optional messageId has no session-wide uniqueness
+		// contract), and an unscoped step id would collide with the earlier turn.
+		scopedKey := b.turnKey + ":" + nativeStepKey
+		if _, used := b.usedStepKeys[nativeStepKey]; !used {
+			b.stepKey = scopedKey
+		} else {
+			// A tool->assistant transition reopens a step; never repeat an
+			// already used native step id within the same turn.
+			b.stepKey = fmt.Sprintf("%s.step:%d", scopedKey, b.stepIndex)
+		}
+		if b.usedStepKeys == nil {
+			b.usedStepKeys = map[string]struct{}{}
+		}
+		b.usedStepKeys[nativeStepKey] = struct{}{}
+		b.nativeStepKey = nativeStepKey
+	} else {
+		b.nativeStepKey = ""
+		b.stepKey = fmt.Sprintf("%s.step:%d", b.turnKey, b.stepIndex)
+	}
 	b.stepOpen = true
 	b.stepTools = false
 	b.assistantKey = fmt.Sprintf("%s.assistant", b.stepKey)
@@ -239,11 +315,15 @@ func (b *conversationBuilder) flushAssistant() {
 	}
 	for index, chunk := range chunks {
 		partKey := messageKey
+		messageIdentityKey := messageKey
 		if len(chunks) > 1 {
 			partKey = fmt.Sprintf("%s:part%d", messageKey, index)
+			if index != 0 {
+				messageIdentityKey = partKey
+			}
 		}
-		b.appendEventWithAssets(NewAssistantMessageEvent(
-			b.harnessKind, b.sessionID, partKey, b.turnKey, b.stepKey, "",
+		b.appendEventWithAssets(NewAssistantMessagePartEvent(
+			b.harnessKind, b.sessionID, partKey, messageIdentityKey, b.turnKey, b.stepKey, "",
 			chunk, nil, false, "", b.ord(b.assistantOrd, 30+index), ts,
 		), b.ord(b.assistantOrd, 30+index), assets)
 		assets = nil // assets belong to the first settlement only
@@ -260,8 +340,9 @@ func (b *conversationBuilder) closeStep(ts int64, ordinal string) {
 	if !b.stepOpen {
 		return
 	}
-	b.appendEvent(NewStepEndEvent(b.harnessKind, b.sessionID, b.turnKey, b.stepKey, uint32(b.turnIndex), uint32(b.stepIndex), b.time(ts)), b.ord(ordinal, 50))
+	b.appendEvent(NewStepEndEvent(b.harnessKind, b.sessionID, b.turnKey, b.stepKey, uint32(b.turnIndex), uint32(b.stepIndex), b.time(ts)), b.ord(ordinal, 85))
 	b.stepOpen = false
+	b.nativeStepKey = ""
 }
 
 func (b *conversationBuilder) closeTurn(reason, errorMessage string, ordinal string) {
@@ -273,6 +354,7 @@ func (b *conversationBuilder) closeTurn(reason, errorMessage string, ordinal str
 	b.appendEvent(NewTurnEndEvent(b.harnessKind, b.sessionID, b.turnKey, uint32(b.turnIndex), reason, errorMessage, ts), b.ord(ordinal, 90))
 	b.turnOpen = false
 	b.explicitTurn = false
+	b.nativeStepKey = ""
 }
 
 func (b *conversationBuilder) consume(item SynthItem) {
@@ -286,7 +368,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		if b.turnOpen {
 			b.closeTurn(TurnReasonCompleted, "", b.lastOrdinal)
 		}
-		b.beginTurn(ts, ordinal)
+		b.beginTurnWithKey(ts, ordinal, item.TurnKey)
 		b.explicitTurn = true
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
@@ -303,10 +385,16 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthUser:
-		if !b.turnOpen || !b.explicitTurn {
-			b.beginTurn(ts, ordinal)
+		turnKey := strings.TrimSpace(item.TurnKey)
+		joinsExplicitTurn := b.turnOpen && b.explicitTurn && (turnKey == "" || turnKey == b.turnKey)
+		if !joinsExplicitTurn {
+			b.beginTurnWithKey(ts, ordinal, turnKey)
+		} else if turnKey != "" {
+			// Separate assistant work on either side of a steer, without
+			// closing the native turn before its actual end arrives.
+			b.closeStep(ts, b.lastOrdinal)
 		}
-		b.explicitTurn = false
+		b.explicitTurn = joinsExplicitTurn && turnKey != ""
 		blocks := compactBlocks(item.Blocks...)
 		if len(blocks) == 0 {
 			blocks = compactBlocks(textBlock("[unsupported user content]"))
@@ -316,13 +404,16 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		if len(chunks) == 0 {
 			chunks = [][]*waystationv2.ContentBlock{blocks}
 		}
-		baseKey := firstNonEmpty(item.Ordinal, ordinal, fmt.Sprintf("turn:%d", b.turnIndex))
+		baseKey := firstNonEmpty(item.NativeIdentity, item.Ordinal, ordinal, fmt.Sprintf("turn:%d", b.turnIndex))
 		for index, chunk := range chunks {
 			partKey := baseKey
 			if len(chunks) > 1 {
 				partKey = fmt.Sprintf("%s:part%d", baseKey, index)
 			}
 			event := NewUserMessageEvent(b.harnessKind, b.sessionID, partKey, chunk, rpcID, item.TimeZone, ts)
+			if b.explicitTurn {
+				event.TurnId = nativeTurnID(b.harnessKind, b.sessionID, b.turnKey)
+			}
 			assets := remapAssetIndexes(item.LocalAssets, 0, len(item.Blocks), len(chunk))
 			b.appendEventWithAssets(event, b.ord(ordinal, 40+index), assets)
 			if rpcID != "" && len(b.drafts) > 0 {
@@ -332,10 +423,12 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthAssistantText:
-		b.beginStep(ts, ordinal)
-		if b.stepTools {
-			b.closeStep(ts, ordinal)
-			b.beginStep(ts, ordinal)
+		continueSameMessage := b.suppressRunningAssistant && item.MessageKey != "" &&
+			item.MessageKey == b.assistantMessageKey
+		b.beginStepWithKey(ts, ordinal, item.StepKey)
+		if b.stepTools && !continueSameMessage {
+			b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
+			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
 			b.assistantTS = ts
@@ -345,10 +438,10 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthAssistantReasoning:
-		b.beginStep(ts, ordinal)
+		b.beginStepWithKey(ts, ordinal, item.StepKey)
 		if b.stepTools {
-			b.closeStep(ts, ordinal)
-			b.beginStep(ts, ordinal)
+			b.closeStep(ts, firstNonEmpty(b.lastOrdinal, ordinal))
+			b.beginStepWithKey(ts, ordinal, item.StepKey)
 		}
 		if b.assistantTS == 0 {
 			b.assistantTS = ts
@@ -358,8 +451,18 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthToolCall:
-		b.beginStep(ts, ordinal)
-		b.flushAssistant()
+		toolStepKey := item.StepKey
+		if b.suppressRunningAssistant && len(b.assistantBlocks) > 0 &&
+			strings.TrimSpace(toolStepKey) != "" && strings.TrimSpace(toolStepKey) != b.nativeStepKey {
+			// ACP can attach messageId to a tool_call before the assistant text
+			// chunks carry it. Keep the pending assistant step open across that
+			// tool boundary instead of closing/flushing the partial answer.
+			toolStepKey = ""
+		}
+		b.beginStepWithKey(ts, ordinal, toolStepKey)
+		if !b.suppressRunningAssistant {
+			b.flushAssistant()
+		}
 		call := item.ToolCall
 		callID := strings.TrimSpace(call.CallID)
 		if callID == "" {
@@ -398,7 +501,7 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		}
 		b.appendEvent(NewUnknownNativeEvent(
 			b.harnessKind, b.sessionID,
-			firstNonEmpty(item.Ordinal, ordinal, stableOrdinal(int64(len(b.drafts)))),
+			firstNonEmpty(item.NativeIdentity, item.Ordinal, ordinal, stableOrdinal(int64(len(b.drafts)))),
 			item.NativeType, raw, b.ord(ordinal, 80), ts,
 		), b.ord(ordinal, 80))
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
@@ -412,7 +515,9 @@ func (b *conversationBuilder) finish() {
 	}
 	if b.running {
 		// A live turn shows its partial answer but stays open.
-		b.flushAssistant()
+		if !b.suppressRunningAssistant {
+			b.flushAssistant()
+		}
 		return
 	}
 	reason := TurnReasonCompleted

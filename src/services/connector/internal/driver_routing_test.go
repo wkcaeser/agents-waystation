@@ -95,8 +95,8 @@ func TestBoundACPClaudeDriverCreatesAndSendsWithCanonicalSessionID(t *testing.T)
 			"command": []string{executable, "-test.run=^$"},
 			"cwd":     root,
 			"env": map[string]string{
-				"WAYSTATION_ACP_FAKE_SERVER": "1",
-				"ACP_FAKE_SCENARIO":          "full",
+				"AW_ACP_FAKE_SERVER": "1",
+				"ACP_FAKE_SCENARIO":  "full",
 			},
 		}},
 	}

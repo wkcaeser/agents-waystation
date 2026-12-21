@@ -260,6 +260,9 @@ func (s *Server) serveAssetUpload(w http.ResponseWriter, r *http.Request, policy
 		writeError(w, http.StatusInternalServerError, "internal", "could not store asset", false, "")
 		return
 	}
+	s.audit(r.Context(), policy.userID, auditActionAssetUpload, "asset", attachment.ID, map[string]any{
+		"mime": attachment.Mime, "size": attachment.Size, "sessionId": upload.sessionID,
+	}, r)
 	s.requestLogger(r.Context()).Debug("asset uploaded", "asset_id", attachment.ID, "mime", attachment.Mime, "size", attachment.Size)
 	writeJSON(w, http.StatusCreated, s.assetView(attachment))
 }
@@ -308,6 +311,9 @@ func (s *Server) handleAssetDelete(w http.ResponseWriter, r *http.Request, user 
 			s.requestLogger(r.Context()).Warn("delete asset object", "storage_key", attachment.StorageKey, "error", err)
 		}
 	}
+	s.audit(r.Context(), user.ID, auditActionAssetDelete, "asset", attachment.ID, map[string]any{
+		"remainingRefs": remaining,
+	}, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

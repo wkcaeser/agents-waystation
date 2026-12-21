@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
@@ -111,6 +112,38 @@ func (p *wsPeer) close(_ string) {
 
 type commandExecution func(context.Context, *Command) (string, []byte, error)
 
+// sessionPublishLock is a reference-counted per-session publish mutex.
+type sessionPublishLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockSessionPublish serializes publication work for one session and returns
+// the unlock function. Different sessions proceed independently.
+func (r *Runtime) lockSessionPublish(sessionID string) func() {
+	r.publishMu.Lock()
+	if r.publishLocks == nil {
+		r.publishLocks = map[string]*sessionPublishLock{}
+	}
+	entry := r.publishLocks[sessionID]
+	if entry == nil {
+		entry = &sessionPublishLock{}
+		r.publishLocks[sessionID] = entry
+	}
+	entry.refs++
+	r.publishMu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		r.publishMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && r.publishLocks[sessionID] == entry {
+			delete(r.publishLocks, sessionID)
+		}
+		r.publishMu.Unlock()
+	}
+}
+
 type activeRun struct {
 	cancel      context.CancelFunc
 	interrupted bool
@@ -122,6 +155,61 @@ type activeRun struct {
 	// so the durable event correlates with the queue row. Attachments are
 	// resolved by the generic command path; text-only harnesses reject them.
 	steer func(context.Context, string, string, string, []attachmentDescriptor) error
+	// interruptFailClosed marks a run whose transport honors Stop only through
+	// its interrupt hook (the DSH Desktop Bridge's interruptSession RPC). When
+	// that RPC fails, Stop must fail truthfully and leave the pending run
+	// intact instead of reporting "interrupted" or "already_stopped".
+	interruptFailClosed bool
+	// bridgePlatformID and bridgeNativeID are the identities stored when the
+	// Bridge accepted a turn, so Stop works even before the session is in the
+	// native scan (for example immediately after bridge create).
+	bridgePlatformID string
+	bridgeNativeID   string
+	// bridgePending marks a DSH Desktop Bridge turn accepted by the plugin.
+	// Because the Bridge exposes no turn-status/completion RPC, the run stays
+	// active (keeping the session busy and reported running) until Stop calls
+	// interruptSession, the native scan observes the turn settle, or the
+	// scoped timeout expires.
+	bridgePending    bool
+	bridgeBaselineMS int64
+	// bridgeBaselineMsgID is the native session's latest message id at the time
+	// the bridge accepted the turn. A metadata-only UpdatedAtMS change (title,
+	// rewrite, file mtime) must not look like turn completion.
+	bridgeBaselineMsgID string
+	bridgeOpenSeen      bool
+	bridgeStartedAtMS   int64
+	bridgeTimer         *time.Timer
+	// bridgeStartDone closes once StartTurn has either been accepted (and the
+	// pending run persisted) or failed. A Stop arriving during StartTurn waits
+	// on it before calling interruptSession, so it cannot report success while
+	// an accepted bridge turn keeps running.
+	bridgeStartDone chan struct{}
+	bridgeAccepted  bool
+	// bridgeStartTurnCalled is true once StartTurn has actually been invoked.
+	// A Stop before that cancels the pending send immediately instead of waiting
+	// for staging/baseline refresh.
+	bridgeStartTurnCalled bool
+	bridgePreStartStop    bool
+}
+
+// stopRequest records a Stop command's receive ordering so it can cancel only
+// the session.send command that was already in flight when the Stop arrived,
+// never a later independent send.
+type stopRequest struct {
+	At       time.Time
+	Sequence int64
+}
+
+type commandSequenceKey struct{}
+
+func commandSequenceFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if sequence, ok := ctx.Value(commandSequenceKey{}).(int64); ok {
+		return sequence
+	}
+	return 0
 }
 
 type Runtime struct {
@@ -133,13 +221,29 @@ type Runtime struct {
 
 	mu     sync.Mutex
 	scanMu sync.Mutex
-	// publishMu serializes conversation-event publication per runtime. Two
-	// concurrent publishes of the same session would otherwise race on the
-	// pending client-message correlation: one clears the queue, the other sees
-	// it empty and publishes a user event with a fabricated rpcId, so the
-	// client's optimistic bubble never retires (duplicate bubble after a
-	// reconnect).
-	publishMu sync.Mutex
+	// resyncMu serializes resync publication from outboxLoop/connection setup.
+	resyncMu sync.Mutex
+	// baseCtx is cancelled by Close so detached command work (send/create
+	// survives a reconnect, not process shutdown) and background tasks exit.
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	// bgWG tracks background work started by the runtime; Close waits for it
+	// (bounded) before the caller closes the index.
+	bgWG      sync.WaitGroup
+	closeOnce sync.Once
+	closed    bool
+	// statusMu guards the runtime-owned status.json cache/writer.
+	statusMu     sync.Mutex
+	statusLoaded bool
+	statusLast   string
+	statusCache  statusFile
+	// publishMu guards publishLocks. Publication is serialized per session so
+	// two concurrent publishes of the same session cannot race on the pending
+	// client-message correlation (one clearing the queue while the other sees
+	// it empty and publishes a user event with a fabricated rpcId), while a
+	// slow asset upload for one session does not block every other session.
+	publishMu    sync.Mutex
+	publishLocks map[string]*sessionPublishLock
 	// historyMu guards historyBusy, the per-session single-flight for relayed
 	// native history pages (never persisted, never in the outbox).
 	historyMu     sync.Mutex
@@ -148,8 +252,11 @@ type Runtime struct {
 	claudeScanner *ClaudeScanner
 	claudeProbeFn claudeProbeFunc
 	dshScanner    *DSHScanner
-	dshProbeFn    dshProbeFunc
-	scan          ScanResult
+	// bridgeBaselineRefresh overrides the production DSH file refresh used to
+	// capture a bridge baseline before StartTurn (tests inject it).
+	bridgeBaselineRefresh func(context.Context, *ParsedSession) *ParsedSession
+	dshProbeFn            dshProbeFunc
+	scan                  ScanResult
 	// claudeFileSessions maps a native session id to the Claude Code file parser
 	// projection. ACP sessions are Claude wrappers; their event history comes from
 	// this map (ordered, complete) while the ACP adapter remains the control plane.
@@ -169,6 +276,10 @@ type Runtime struct {
 	// claudeSupportsApproval is the sticky probe result. The advertised
 	// descriptor can lag or be replaced between scans; the probe cannot.
 	claudeSupportsApproval bool
+	// claudeSupportsAttachments is the sticky attachment probe result, kept
+	// separate from the Harness descriptor because the descriptor may merge
+	// an ACP driver's attachments capability into the native Claude Harness.
+	claudeSupportsAttachments bool
 	// claudeProbeObserved records that a real scan ran the probe. It lets a
 	// test fixture that fabricates a descriptor avoid a product-level WARN.
 	claudeProbeObserved       bool
@@ -205,6 +316,45 @@ type Runtime struct {
 
 	// v2 Conversation Event pipeline state. Guarded by mu.
 	outboxPending map[string]struct{}
+	// lastPruneAt throttles local SQLite retention maintenance.
+	lastPruneAt time.Time
+	// outboxRetries tracks batches the server rejected with a retryable code
+	// (for example server_busy). The durable row stays in SQLite and the
+	// in-flight marker is dropped so flushOutbox replays it after NextAt.
+	outboxRetries map[string]outboxRetryEntry
+	// outboxBacklog marks sessions with durable frames that were deliberately
+	// not handed to the live peer queue (retry backoff or an older queued head).
+	// New live frames for such a session stay durable until flushOutbox drains
+	// the backlog in order.
+	outboxBacklog map[string]bool
+	// outboxInflightEvents tracks the one unacked event batch per session. Later
+	// event batches (including chunks from the same publish) stay durable until
+	// this head is accepted, preventing a server_busy rejection from letting an
+	// already-sent later chunk overtake it.
+	outboxInflightEvents map[string]string
+	// outboxInflightMetadata serializes metadata snapshots per kind
+	// (harnesses/sessions) so an older rejected snapshot cannot retry after a
+	// newer one was already accepted.
+	outboxInflightMetadata map[string]string
+	// outboxResyncPending holds later event frames for a session while a
+	// quarantined/evicted gap is being repaired. outboxResyncReplayed becomes
+	// true once the full materialization replay has been durably enqueued; the
+	// session stays held until those replay batches are accepted.
+	outboxResyncPending  map[string]bool
+	outboxResyncReplayed map[string]bool
+	outboxResyncBatches  map[string]string
+	// outboxResyncPublishing marks a replay materialization pass currently
+	// running for a session; accepted acks cannot clear the durable marker until
+	// the pass completes. outboxResyncAborted records a rejection/trim race
+	// during that pass so post-publish cleanup cannot treat the missing batch as
+	// accepted.
+	outboxResyncPublishing map[string]bool
+	outboxResyncAborted    map[string]bool
+	// outboxWake wakes outboxLoop immediately after an ack opens a session.
+	outboxWake chan struct{}
+	// outboxOnEnqueued is an optional test hook invoked immediately after a
+	// durable frame is handed to the peer writer.
+	outboxOnEnqueued func(batchID string)
 	// publishedIDs caches the connector-local de-duplication index per session.
 	publishedIDs map[string]map[string]struct{}
 	// activeEventSessions are sessions the server asked to keep streaming
@@ -244,7 +394,11 @@ type Runtime struct {
 	// stopRequested records a user stop that arrived while no adapter run was
 	// registered yet; the next create/send for that session is cancelled as soon
 	// as its cancel handle exists.
-	stopRequested map[string]time.Time
+	stopRequested map[string]stopRequest
+	// commandSeq orders server frames synchronously as they are received. It
+	// lets Stop distinguish an earlier in-flight send from a later send even
+	// though both handlers run in separate goroutines.
+	commandSeq int64
 	// pendingClientMessages associates a send command's client_message_id with
 	// the next native user message of the session, so the durable user/message
 	// event can resolve the client's optimistic bubble by id.
@@ -257,36 +411,49 @@ type Runtime struct {
 }
 
 func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Runtime {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	runtime := &Runtime{
 		cfg: cfg, state: state, index: index, logger: logger,
+		baseCtx: baseCtx, baseCancel: baseCancel,
 		materialized: map[string]bool{},
 		running:      map[string]*activeRun{}, inflight: map[string]bool{},
-		lastRuntime:           map[string]string{},
-		outboxPending:         map[string]struct{}{},
-		publishedIDs:          map[string]map[string]struct{}{},
-		pendingReply:          map[string]time.Time{},
-		pendingCommandCancel:  map[string]context.CancelFunc{},
-		stopRequested:         map[string]time.Time{},
-		claudeFileSessions:    map[string]*ParsedSession{},
-		codexHistory:          map[string]codexHistoryEntry{},
-		activeEventSessions:   map[string]bool{},
-		lastTurnID:            map[string]string{},
-		interrupted:           map[string]bool{},
-		claudeTurnClosedAt:    map[string]int64{},
-		interruptTarget:       map[string]int{},
-		lastPublishedTS:       map[string]int64{},
-		pendingClientMessages: map[string][]pendingClientMessage{},
-		streamedSentText:      map[string]string{},
-		streamedPublishedAt:   map[string]time.Time{},
-		notices:               NewNoticeManager(),
-		hostMetrics:           newRuntimeHostMetricsCollector(cfg),
-		claudeControls:        map[string]claudeControlSelection{},
-		selectionOverrides:    map[string]SessionSelection{},
-		dshWeb:                newDSHWebClient(cfg),
-		claudeProbeFn:         probeClaudeCLI,
-		attachments:           newAttachmentMaterializer(cfg),
-		assetUploader:         newAssetUploader(cfg, state),
-		reconnect:             defaultReconnectPolicy(),
+		lastRuntime:            map[string]string{},
+		outboxPending:          map[string]struct{}{},
+		outboxRetries:          map[string]outboxRetryEntry{},
+		outboxBacklog:          map[string]bool{},
+		outboxInflightEvents:   map[string]string{},
+		outboxInflightMetadata: map[string]string{},
+		outboxResyncPending:    map[string]bool{},
+		outboxResyncReplayed:   map[string]bool{},
+		outboxResyncBatches:    map[string]string{},
+		outboxResyncPublishing: map[string]bool{},
+		outboxResyncAborted:    map[string]bool{},
+		outboxWake:             make(chan struct{}, 1),
+		publishedIDs:           map[string]map[string]struct{}{},
+		pendingReply:           map[string]time.Time{},
+		pendingCommandCancel:   map[string]context.CancelFunc{},
+		stopRequested:          map[string]stopRequest{},
+		claudeFileSessions:     map[string]*ParsedSession{},
+		codexHistory:           map[string]codexHistoryEntry{},
+		activeEventSessions:    map[string]bool{},
+		lastTurnID:             map[string]string{},
+		interrupted:            map[string]bool{},
+		claudeTurnClosedAt:     map[string]int64{},
+		interruptTarget:        map[string]int{},
+		lastPublishedTS:        map[string]int64{},
+		pendingClientMessages:  map[string][]pendingClientMessage{},
+		streamedSentText:       map[string]string{},
+		streamedPublishedAt:    map[string]time.Time{},
+		notices:                NewNoticeManager(),
+		lastPruneAt:            time.Now(),
+		hostMetrics:            newRuntimeHostMetricsCollector(cfg),
+		claudeControls:         map[string]claudeControlSelection{},
+		selectionOverrides:     map[string]SessionSelection{},
+		dshWeb:                 newDSHWebClient(cfg),
+		claudeProbeFn:          probeClaudeCLI,
+		attachments:            newAttachmentMaterializer(cfg),
+		assetUploader:          newAssetUploader(cfg, state),
+		reconnect:              defaultReconnectPolicy(),
 		networkWatcher: func(ctx context.Context) <-chan struct{} {
 			return watchNetworkChanges(ctx, 3*time.Second, localNetworkSignature)
 		},
@@ -306,6 +473,9 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 	}
 	runtime.index.SetOutboxLimits(cfg.OutboxMaxRows, cfg.OutboxMaxBytes)
 	runtime.notices.SetEmitter(runtime.emitNotice)
+	if cfg.NoticeMaxWait > 0 {
+		runtime.notices.SetMaxWait(cfg.NoticeMaxWait)
+	}
 	runtime.execute = runtime.executeCommand
 	if bridge, err := newDSHBridgeTransport(cfg, dshBridgeNamespace(state.DeviceID), runtime.attachments, logger); err != nil {
 		logger.Warn("DSH Desktop Bridge configuration is invalid; the transport stays disabled", "error", err)
@@ -315,20 +485,158 @@ func NewRuntime(cfg Config, state State, index *Index, logger *slog.Logger) *Run
 	if index != nil {
 		runtime.notices.SetRevisionStore(index)
 	}
+	runtime.restoreBridgePendingRuns()
 	return runtime
+}
+
+// cloneParsedSession returns a copy that can be mutated or published without
+// touching a snapshot another goroutine may still be reading.
+func cloneParsedSession(session *ParsedSession) *ParsedSession {
+	if session == nil {
+		return nil
+	}
+	cloned := *session
+	cloned.Items = append([]ParsedItem(nil), session.Items...)
+	cloned.NativeTurns = append([]ParsedTurn(nil), session.NativeTurns...)
+	return &cloned
+}
+
+// replaceSessionLocked installs a fresh session snapshot in the runtime scan,
+// copy-on-write over both the ByID map and the Sessions slice so readers that
+// captured the previous ScanResult never observe a mutation. Caller holds r.mu.
+func replaceSessionLocked(scan *ScanResult, session *ParsedSession) {
+	if scan == nil || session == nil {
+		return
+	}
+	byID := make(map[string]*ParsedSession, len(scan.ByID)+1)
+	for id, existing := range scan.ByID {
+		byID[id] = existing
+	}
+	byID[session.SessionID] = session
+	scan.ByID = byID
+
+	sessions := make([]*ParsedSession, 0, len(scan.Sessions)+1)
+	replaced := false
+	for _, existing := range scan.Sessions {
+		if existing != nil && existing.SessionID == session.SessionID {
+			sessions = append(sessions, session)
+			replaced = true
+			continue
+		}
+		sessions = append(sessions, existing)
+	}
+	if !replaced {
+		sessions = append(sessions, session)
+	}
+	scan.Sessions = sessions
+}
+
+// runtimeCloseWait bounds how long Close waits for background work. Agent
+// children are cancelled and the ACP manager is closed first, so this is a
+// safety net for a misbehaving adapter, not the normal shutdown path.
+var runtimeCloseWait = 10 * time.Second
+
+// detachedContext returns a context that survives connection cancellation (a
+// reconnect must not kill an in-flight prompt) but is cancelled by Runtime.Close.
+func (r *Runtime) detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	r.mu.Lock()
+	base := r.baseCtx
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		cancel()
+		return detached, cancel
+	}
+	if base != nil {
+		stop := context.AfterFunc(base, cancel)
+		return detached, func() {
+			stop()
+			cancel()
+		}
+	}
+	return detached, cancel
+}
+
+// goBackground starts a tracked background task. Tasks are skipped once Close
+// began; Close waits for the started ones so they cannot write through an index
+// the caller closes after Runtime.Close returns.
+func (r *Runtime) goBackground(fn func()) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.bgWG.Add(1)
+	r.mu.Unlock()
+	go func() {
+		defer r.bgWG.Done()
+		fn()
+	}()
 }
 
 // Close releases resources that must not outlive the connector process. An
 // owned DSH Bridge Router restores the previous rendezvous here, so stopping the
-// Connector hands DSH Bridge ownership back to whoever held it before.
+// Connector hands DSH Bridge ownership back to whoever held it before. Active
+// agent runs are cancelled, ACP child processes are closed, and detached
+// command/background work is awaited (bounded) before returning.
 func (r *Runtime) Close() {
-	r.stopDSHRemoteEvents()
-	if closer, ok := r.dshBridge.(interface{ Close() }); ok {
-		closer.Close()
-	}
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		baseCancel := r.baseCancel
+		runs := make([]*activeRun, 0, len(r.running))
+		for _, run := range r.running {
+			if run != nil {
+				runs = append(runs, run)
+			}
+		}
+		r.mu.Unlock()
+
+		if baseCancel != nil {
+			baseCancel()
+		}
+		r.stopDSHRemoteEvents()
+		if closer, ok := r.dshBridge.(interface{ Close() }); ok {
+			closer.Close()
+		}
+		for _, run := range runs {
+			if run.bridgeTimer != nil {
+				run.bridgeTimer.Stop()
+			}
+			if run.cancel != nil {
+				run.cancel()
+			}
+		}
+		if manager := r.activeACPManager(); manager != nil {
+			if err := manager.Close(); err != nil && r.logger != nil {
+				r.logger.Warn("close ACP manager during shutdown", "error", err)
+			}
+		}
+		if r.notices != nil {
+			r.notices.Close()
+		}
+		done := make(chan struct{})
+		go func() {
+			r.bgWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(runtimeCloseWait):
+			if r.logger != nil {
+				r.logger.Warn("connector shutdown timed out waiting for background work", "timeout", runtimeCloseWait)
+			}
+		}
+	})
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
+	r.statusSetRunning(true)
+	defer r.statusSetRunning(false)
 	// The DSH event stream is independent of the AW Server connection: DSH Web
 	// answers are only possible while it runs, so it starts with the run and
 	// stops when Run returns.
@@ -345,6 +653,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 		startedAt := time.Now()
 		err := r.runConnection(ctx, networkChanges)
+		if err != nil && ctx.Err() == nil {
+			r.statusConnectionError(err)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -388,8 +699,10 @@ func (r *Runtime) outboxLoop(ctx context.Context, peer *wsPeer) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.outboxWake:
+			r.drainOutbox(ctx, peer)
 		case <-ticker.C:
-			r.flushOutbox(ctx, peer)
+			r.drainOutbox(ctx, peer)
 		}
 	}
 }
@@ -399,13 +712,16 @@ func (r *Runtime) scanLoop(ctx context.Context, peer *wsPeer) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	reconcile := make(chan struct{}, 1)
+	watchers := map[string]string{}
 	codexWatcherFactory := r.codexWatcherFactory
 	if codexWatcherFactory == nil {
 		codexWatcherFactory = NewCodexWatcher
 	}
 	if watcher, err := codexWatcherFactory(r.cfg.CodexHome, r.logger); err != nil {
 		r.logger.Warn("codex file watcher unavailable; periodic reconcile remains active", "error", err)
+		watchers["codex"] = "unavailable: " + err.Error()
 	} else {
+		watchers["codex"] = "active"
 		go watcher.Run(ctx, reconcile)
 	}
 	claudeWatcherFactory := r.claudeWatcherFactory
@@ -414,7 +730,9 @@ func (r *Runtime) scanLoop(ctx context.Context, peer *wsPeer) {
 	}
 	if watcher, err := claudeWatcherFactory(r.cfg.ClaudeHome, r.logger); err != nil {
 		r.logger.Warn("claude file watcher unavailable; periodic reconcile remains active", "error", err)
+		watchers["claude"] = "unavailable: " + err.Error()
 	} else {
+		watchers["claude"] = "active"
 		go watcher.Run(ctx, reconcile)
 	}
 	dshWatcherFactory := r.dshWatcherFactory
@@ -423,9 +741,12 @@ func (r *Runtime) scanLoop(ctx context.Context, peer *wsPeer) {
 	}
 	if watcher, err := dshWatcherFactory(r.cfg.DSHHome, r.logger); err != nil {
 		r.logger.Warn("dsh file watcher unavailable; periodic reconcile remains active", "error", err)
+		watchers["dsh"] = "unavailable: " + err.Error()
 	} else {
+		watchers["dsh"] = "active"
 		go watcher.Run(ctx, reconcile)
 	}
+	r.statusSetWatchers(watchers)
 	for {
 		select {
 		case <-ctx.Done():
@@ -449,6 +770,11 @@ func (r *Runtime) reconcileHarnesses(ctx context.Context, peer *wsPeer) {
 	r.scan = scan
 	changedSessions := changedSessionIDs(old, scan)
 	r.mu.Unlock()
+	// A DSH Desktop Bridge turn has no status/cancel RPC; its completion is
+	// inferred from the native session snapshot reaching a terminal state.
+	r.reconcileBridgeRuns(scan)
+	r.maybePruneIndex()
+	r.statusScanCompleted()
 	if len(changedSessions) > 0 || harnessDescriptorsChanged(old.Harnesses, scan.Harnesses) {
 		r.sendMetadata(ctx, peer)
 	}
@@ -459,6 +785,38 @@ func (r *Runtime) reconcileHarnesses(ctx context.Context, peer *wsPeer) {
 		if isMaterialized {
 			r.publishSessionEvents(ctx, peer, id, publishOptions{Final: true, Source: "reconcile"})
 		}
+	}
+}
+
+// indexPruneInterval throttles retention maintenance; bounded tables grow
+// slowly and a scan pass is frequent enough to keep them bounded promptly.
+const indexPruneInterval = time.Hour
+
+// maybePruneIndex applies local retention at most once per interval.
+func (r *Runtime) maybePruneIndex() {
+	if r == nil || r.index == nil {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	if !r.lastPruneAt.IsZero() && now.Sub(r.lastPruneAt) < indexPruneInterval {
+		r.mu.Unlock()
+		return
+	}
+	r.lastPruneAt = now
+	r.mu.Unlock()
+	stats, err := r.index.Prune(DefaultRetentionPolicy(nowMS()))
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("prune local index retention", "error", err)
+		}
+		return
+	}
+	if !stats.Empty() && r.logger != nil {
+		r.logger.Debug("pruned local index retention",
+			"commandResults", stats.CommandResults, "noticeRevisions", stats.NoticeRevisions,
+			"publishedEvents", stats.PublishedEvents, "attachments", stats.Attachments,
+			"sessions", stats.Sessions, "sessionItems", stats.SessionItems)
 	}
 }
 
@@ -540,16 +898,28 @@ func (r *Runtime) acpSessionUpdated(session *ParsedSession) {
 			r.mu.Unlock()
 			return
 		}
-		*existing = *session
-	} else {
-		r.scan.ByID[session.SessionID] = session
-		r.scan.Sessions = append(r.scan.Sessions, session)
 	}
+	// Replace the snapshot copy-on-write: the previous *ParsedSession may still
+	// be referenced by an in-flight publish or host-file request.
+	updated := cloneParsedSession(session)
+	replaceSessionLocked(&r.scan, updated)
 	peer := r.peer
 	materialized := r.materialized[session.SessionID]
 	r.mu.Unlock()
 	if peer != nil && materialized {
-		r.publishSessionEvents(context.Background(), peer, session.SessionID, publishOptions{Final: true, Source: "acp-update"})
+		r.mu.Lock()
+		active := r.running[session.SessionID] != nil
+		r.mu.Unlock()
+		durablePublished := r.publishSessionEvents(context.Background(), peer, session.SessionID, publishOptions{Final: true, Source: "acp-update"})
+		if active {
+			// Stream only after the durable turn/user batch for this update has
+			// been enqueued, otherwise a delta could anchor to a previous or
+			// phantom turn before turn/start exists.
+			if itemID, text, revision, ok := acpStreamingAssistant(updated); ok &&
+				(durablePublished || len(r.publishedEventIDs(session.SessionID)) > 0) {
+				r.publishStreamingAssistantRevision(session.SessionID, itemID, text, revision)
+			}
+		}
 	}
 }
 
@@ -683,6 +1053,10 @@ func (r *Runtime) claudePartialMessages() bool {
 // publishStreamingAssistant emits the unsent suffix of a streamed assistant
 // answer as v2 assistant/delta events while a turn is still running.
 func (r *Runtime) publishStreamingAssistant(sessionID, itemID, text string) {
+	r.publishStreamingAssistantRevision(sessionID, itemID, text, 0)
+}
+
+func (r *Runtime) publishStreamingAssistantRevision(sessionID, itemID, text string, revision int64) {
 	if sessionID == "" || itemID == "" {
 		return
 	}
@@ -694,7 +1068,7 @@ func (r *Runtime) publishStreamingAssistant(sessionID, itemID, text string) {
 		// Nobody is mirroring this session yet; the final scan will deliver it.
 		return
 	}
-	r.publishStreamingDelta(peer, sessionID, itemID, text, 0)
+	r.publishStreamingDelta(peer, sessionID, itemID, text, revision)
 }
 
 func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessionID string) {
@@ -705,7 +1079,11 @@ func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessi
 		fileSession = r.claudeFileSessions[session.NativeSessionID]
 	}
 	r.mu.Unlock()
+	materialization := materializationRequestedFromContext(ctx)
 	if session == nil {
+		if materialization {
+			r.emitMaterializationMarker(peer, sessionID)
+		}
 		return
 	}
 	adapter := r.acpAdapterForSession(session)
@@ -726,9 +1104,9 @@ func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessi
 	}
 	r.mu.Lock()
 	if adapter != nil && updatedSnapshot != nil {
-		updated := updatedSnapshot
+		updated := cloneParsedSession(updatedSnapshot)
 		if existing := r.scan.ByID[sessionID]; existing != nil {
-			updated.Items = existing.Items
+			updated.Items = append([]ParsedItem(nil), existing.Items...)
 			updated.Path = existing.Path
 			updated.EventDialect = existing.EventDialect
 			if fileSession != nil {
@@ -736,23 +1114,52 @@ func (r *Runtime) materializeACPSession(ctx context.Context, peer *wsPeer, sessi
 				updated.Path = fileSession.Path
 				updated.EventDialect = "claude"
 			}
-			*existing = *updated
-		} else {
-			r.scan.ByID[sessionID] = updated
-			r.scan.Sessions = append(r.scan.Sessions, updated)
 		}
+		replaceSessionLocked(&r.scan, updated)
 	} else if fileSession != nil && session != nil {
 		if existing := r.scan.ByID[sessionID]; existing != nil {
-			existing.Items = append([]ParsedItem(nil), fileSession.Items...)
-			existing.Path = fileSession.Path
-			existing.EventDialect = "claude"
+			updated := cloneParsedSession(existing)
+			updated.Items = append([]ParsedItem(nil), fileSession.Items...)
+			updated.Path = fileSession.Path
+			updated.EventDialect = "claude"
+			replaceSessionLocked(&r.scan, updated)
 		}
 	}
 	r.materialized[sessionID] = true
 	r.mu.Unlock()
 	// A full materialization replays the native history from its start; the
 	// server de-duplicates by event_id and can complete the backfill.
-	r.publishSessionEvents(ctx, peer, sessionID, publishOptions{Final: true, Backfill: true, ClaimNativeStart: true, Source: "backfill"})
+	opts := publishOptions{Final: true, Backfill: true, ClaimNativeStart: true, Source: "backfill"}
+	if materialization {
+		opts.Materialization = true
+		opts.Source = "materialization"
+	}
+	_, batches := r.publishSessionEventsResult(ctx, peer, sessionID, opts)
+	if materialization && batches == 0 {
+		// An empty ACP session still has to release the server's priming gate.
+		r.emitMaterializationMarker(peer, sessionID)
+	}
+}
+
+// emitMaterializationMarker queues the terminal empty materialization frame
+// through the durable outbox (preserving reconnect ordering and ack tracking).
+func (r *Runtime) emitMaterializationMarker(peer *wsPeer, sessionID string) error {
+	if r == nil || strings.TrimSpace(sessionID) == "" {
+		return errors.New("invalid materialization marker target")
+	}
+	frame := &waystationv2.ConnectorFrame{
+		BatchId: uuid.Must(uuid.NewV7()).String(),
+		Body: &waystationv2.ConnectorFrame_Events{Events: &waystationv2.EventBatch{
+			SessionId: sessionID, Materialization: true, AtNativeStart: true, Final: true,
+		}},
+	}
+	if err := r.enqueueDurable(peer, "event_batch", sessionID, frame); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("enqueue materialization final marker", "session", sessionID, "error", err)
+		}
+		return err
+	}
+	return nil
 }
 
 // emitNotice is the NoticeManager sink. Open/resolve/expire/cancel transitions
@@ -913,6 +1320,25 @@ func harnessHasCapability(harness *HarnessDescriptor, capability string) bool {
 	return false
 }
 
+// nativeHarnessHasCapability reports whether the named native Harness's own
+// driver advertises a capability. It deliberately ignores capabilities that
+// resolveHarnessDrivers merged from a bound ACP driver, so execution routing
+// never decides a native path is supported because a different driver is.
+func (r *Runtime) nativeHarnessHasCapability(kind, capability string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, harness := range r.scan.Harnesses {
+		if harness != nil && harness.Kind != "acp" && strings.EqualFold(strings.TrimSpace(harness.Kind), kind) {
+			return harness.nativeHasCapability(capability)
+		}
+	}
+	return false
+}
+
 // waitForRunEnd makes session.interrupt observable-safe: the Web client often
 // sends a follow-up immediately after Stop, and the run's defer cleanup races
 // that send. Wait briefly so the next command does not spuriously see
@@ -938,13 +1364,32 @@ func (r *Runtime) publishAfterInterrupt(sessionID string, delay time.Duration) {
 		}
 	}
 	if delay <= 0 {
-		go publish()
+		r.goBackground(publish)
 		return
 	}
-	go func() {
-		time.Sleep(delay)
+	r.goBackground(func() {
+		base := r.backgroundContext()
+		if base != nil {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-base.Done():
+				return
+			case <-timer.C:
+			}
+		} else {
+			time.Sleep(delay)
+		}
 		publish()
-	}()
+	})
+}
+
+// backgroundContext returns the lifecycle context used to cut short delayed
+// background work on Close, or nil for bare test runtimes.
+func (r *Runtime) backgroundContext() context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.baseCtx
 }
 
 // currentPeer returns the active connector peer, if any.
@@ -967,7 +1412,19 @@ func (r *Runtime) waitForRunEnd(sessionID string, timeout time.Duration) {
 	}
 }
 
+func (r *Runtime) nextCommandSequence() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.commandSeq++
+	return r.commandSeq
+}
+
 func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command) {
+	r.handleCommandSeq(ctx, peer, cmd, r.nextCommandSequence())
+}
+
+func (r *Runtime) handleCommandSeq(ctx context.Context, peer *wsPeer, cmd *Command, sequence int64) {
+	ctx = context.WithValue(ctx, commandSequenceKey{}, sequence)
 	commandID := cmd.GetCommandId()
 	if commandID == "" {
 		r.sendCommandResult(peer, cmd, &CommandResult{
@@ -1041,16 +1498,25 @@ func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command)
 		// A transient Server/WebSocket reconnect cancels the connection context,
 		// but must not kill a long-running agent turn. Keep explicit Stop and
 		// shutdown paths working through pendingCommandCancel / activeRun.cancel.
-		execCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		execCtx, cancel = r.detachedContext(ctx)
 		r.mu.Lock()
 		if cmd.GetKind() == "session.send" {
 			r.pendingReply[cmd.GetSessionId()] = time.Now()
 		}
 		r.pendingCommandCancel[cmd.GetSessionId()] = cancel
 		// A stop that arrived before this command started executing must apply to
-		// it, not be lost as "already_stopped".
-		if stopAt, stopped := r.stopRequested[cmd.GetSessionId()]; stopped && time.Since(stopAt) < 10*time.Second {
-			cancel()
+		// it, not be lost as "already_stopped". A stop is scoped by receive order:
+		// only sends received before the Stop are cancelled; a later independent
+		// send must run normally.
+		if stop, stopped := r.stopRequested[cmd.GetSessionId()]; stopped {
+			switch {
+			case time.Since(stop.At) >= 10*time.Second:
+				delete(r.stopRequested, cmd.GetSessionId())
+			case stop.Sequence > 0 && sequence > stop.Sequence:
+				delete(r.stopRequested, cmd.GetSessionId())
+			case stop.Sequence == 0 || sequence < stop.Sequence:
+				cancel()
+			}
 		}
 		r.mu.Unlock()
 		defer func() {
@@ -1099,7 +1565,11 @@ func (r *Runtime) handleCommand(ctx context.Context, peer *wsPeer, cmd *Command)
 	}
 	if state != "succeeded" {
 		r.mu.Lock()
-		delete(r.pendingReply, cmd.GetSessionId())
+		// A failed Stop must not arm the turn to settle as completed: the
+		// pending reply stays until the run actually ends.
+		if cmd.GetKind() != "session.interrupt" {
+			delete(r.pendingReply, cmd.GetSessionId())
+		}
 		r.mu.Unlock()
 	}
 	if err := r.index.SaveCommandResult(commandID, CommandResultRecord{
@@ -1366,6 +1836,10 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		return adapter.Create(ctx, r, cmd, payload, attachments)
 	case "session.interrupt":
+		stopSequence := commandSequenceFromContext(ctx)
+		if stopSequence == 0 {
+			stopSequence = r.nextCommandSequence()
+		}
 		r.mu.Lock()
 		session := r.scan.ByID[cmd.GetSessionId()]
 		r.mu.Unlock()
@@ -1379,6 +1853,11 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		r.mu.Lock()
 		run := r.running[cmd.GetSessionId()]
+		if run != nil && run.interruptFailClosed {
+			interrupt := run.interrupt
+			r.mu.Unlock()
+			return r.interruptBridgeRun(cmd.GetSessionId(), run, interrupt, stopSequence)
+		}
 		var interrupt func(context.Context) error
 		if run != nil {
 			run.interrupted = true
@@ -1399,7 +1878,7 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		if targetUsers, ok := r.countSessionUserDrafts(r.scan.ByID[cmd.GetSessionId()]); ok {
 			r.interruptTarget[cmd.GetSessionId()] = targetUsers
 		}
-		r.stopRequested[cmd.GetSessionId()] = time.Now()
+		r.stopRequested[cmd.GetSessionId()] = stopRequest{At: time.Now(), Sequence: stopSequence}
 		delete(r.pendingReply, cmd.GetSessionId())
 		pendingCancel := r.pendingCommandCancel[cmd.GetSessionId()]
 		if pendingCancel != nil {
@@ -1503,7 +1982,7 @@ func (r *Runtime) runACPSendOnAdapter(ctx context.Context, cmd *Command, adapter
 	// through acpSessionUpdated while session/prompt is in flight, and publishing
 	// those with Running=false closed the trailing turn after its first assistant
 	// message; every later tool call/answer then landed after turn/end.
-	promptCtx, cancelPrompt := context.WithCancel(context.WithoutCancel(ctx))
+	promptCtx, cancelPrompt := r.detachedContext(ctx)
 	run := &activeRun{cancel: cancelPrompt}
 	defer cancelPrompt()
 	r.mu.Lock()
@@ -1533,13 +2012,24 @@ func (r *Runtime) runACPSendOnAdapter(ctx context.Context, cmd *Command, adapter
 		// canceled context and cannot scan). The run entry is removed by the
 		// defer below before this delayed publish runs.
 		sessionID := session.SessionID
-		go func() {
-			time.Sleep(250 * time.Millisecond)
+		r.goBackground(func() {
+			base := r.backgroundContext()
+			if base != nil {
+				timer := time.NewTimer(250 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-base.Done():
+					return
+				case <-timer.C:
+				}
+			} else {
+				time.Sleep(250 * time.Millisecond)
+			}
 			if current := r.currentPeer(); current != nil {
 				r.reportRuntimeForSession(current, sessionID, "idle", "acp-turn-complete")
 			}
 			r.publishAfterSettleFollowUp(sessionID)
-		}()
+		})
 	}
 	if err != nil {
 		return "failed", nil, err
@@ -1605,7 +2095,7 @@ func (r *Runtime) runACPCreateOnAdapter(ctx context.Context, cmd *Command, adapt
 		if clientMessageID == "" {
 			clientMessageID = "create:" + cmd.GetCommandId()
 		}
-		promptCtx, cancelPrompt := context.WithCancel(context.WithoutCancel(ctx))
+		promptCtx, cancelPrompt := r.detachedContext(ctx)
 		defer cancelPrompt()
 		run := &activeRun{cancel: cancelPrompt}
 		runningSessionID := session.SessionID

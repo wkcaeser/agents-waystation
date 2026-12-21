@@ -11,6 +11,8 @@ RUN pnpm install --frozen-lockfile
 COPY src/apps/client src/apps/client
 COPY src/packages/protocol src/packages/protocol
 COPY src/packages/client-core src/packages/client-core
+# build.mjs imports the offline vendored-DSH integrity verifier.
+COPY scripts/check-vendor-integrity.mjs scripts/check-vendor-integrity.mjs
 RUN pnpm --filter @waystation/client build
 
 FROM golang:1.27.3-alpine AS build

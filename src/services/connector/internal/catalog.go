@@ -68,6 +68,12 @@ type capabilitySet struct {
 	resume      bool
 	steer       bool
 	selection   bool
+	// interruptDisabled decouples interrupt from control for a Harness whose
+	// active execution transport cannot cancel a turn (a configured DSH
+	// Desktop Bridge whose capabilities do not include interrupt). create/send
+	// can still be true while Stop is not advertised, instead of advertising
+	// interrupt that would lie.
+	interruptDisabled bool
 }
 
 // list returns the descriptor capability names in the canonical wire order.
@@ -75,7 +81,10 @@ type capabilitySet struct {
 func (s capabilitySet) list() []string {
 	capabilities := []string{"discover", "read", "tail"}
 	if s.control {
-		capabilities = append(capabilities, "create", "send", "interrupt")
+		capabilities = append(capabilities, "create", "send")
+		if !s.interruptDisabled {
+			capabilities = append(capabilities, "interrupt")
+		}
 	}
 	if s.approve {
 		capabilities = append(capabilities, "approve")
@@ -104,7 +113,7 @@ func (s capabilitySet) list() []string {
 // catalogCapabilities returns the catalog confirmation/veto map.
 func (s capabilitySet) catalogCapabilities() map[string]bool {
 	return map[string]bool{
-		"create": s.control, "send": s.control, "interrupt": s.control,
+		"create": s.control, "send": s.control, "interrupt": s.control && !s.interruptDisabled,
 		"approve": s.approve, "attachments": s.attachments,
 		"resume": s.resume, "steer": s.steer, "selection": s.selection,
 	}
@@ -448,7 +457,7 @@ func appendCodexRuntimeArgs(args []string, model, reasoningEffort string) []stri
 // codexEnv pins Codex to the same CODEX_HOME the Connector scans even when the
 // path came from --codex-home rather than the process environment.
 func codexEnv(codexHome string) []string {
-	env := os.Environ()
+	env := childProcessEnv()
 	if strings.TrimSpace(codexHome) == "" {
 		return env
 	}

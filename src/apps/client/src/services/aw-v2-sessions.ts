@@ -91,6 +91,9 @@ const LOAD_OLDER_MAX_PAGES = 10;
 const LOAD_OLDER_EMPTY_RETRY_MS = 400;
 /** Warn once when an explicitly loaded history grows beyond this many events. */
 const LARGE_WINDOW_WARN_EVENTS = 50_000;
+/** Cache completed search pages briefly so debounce/backtracking does not re-hit REST. */
+const SEARCH_CACHE_TTL_MS = 10_000;
+const SEARCH_CACHE_MAX_ENTRIES = 20;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -116,9 +119,14 @@ function isSessionResetFailure(error: { code?: string; message?: string } | null
   return /session was reset/i.test(error.message ?? "");
 }
 
-const ATTACHMENT_UNSUPPORTED_MESSAGE =
-  "当前 v2 客户端暂不支持图片或文件附件发送；请改用文字发送。";
-const ATTACHMENT_READ_UNSUPPORTED_MESSAGE = "v2 客户端暂不支持读取附件内容。";
+const ATTACHMENT_UNSUPPORTED_MESSAGE: readonly [string, string] = [
+  "当前 v2 客户端暂不支持图片或文件附件发送；请改用文字发送。",
+  "Sending image or file attachments is not supported by this v2 client yet; please send text instead.",
+];
+const ATTACHMENT_READ_UNSUPPORTED_MESSAGE: readonly [string, string] = [
+  "v2 客户端暂不支持读取附件内容。",
+  "Reading attachment content is not supported by this v2 client yet.",
+];
 
 /* -------------------------------------------------------------------------- */
 /* Local helpers                                                              */
@@ -155,11 +163,23 @@ function resolveTarget(target: unknown): string {
 function queueFailureForToast(failure: RemoteFailure): RemoteFailure {
   switch (failure.code) {
     case "queue_full":
-      return { ...failure, message: "队列已满（最多 20 条），等回合结束后再发送或先删除一条。" };
+      return {
+        ...failure,
+        message: t(
+          "队列已满（最多 20 条），等回合结束后再发送或先删除一条。",
+          "The queue is full (up to 20 items). Wait for the turn to finish or remove an item first.",
+        ),
+      };
     case "queue_payload_too_large":
-      return { ...failure, message: "队列消息太长，请缩短后再发送。" };
+      return {
+        ...failure,
+        message: t("队列消息太长，请缩短后再发送。", "The queued message is too long. Shorten it and try again."),
+      };
     case "queue_payload_invalid":
-      return { ...failure, message: "队列消息内容无效，请调整后再发送。" };
+      return {
+        ...failure,
+        message: t("队列消息内容无效，请调整后再发送。", "The queued message content is invalid. Adjust it and try again."),
+      };
     default:
       return failure;
   }
@@ -179,6 +199,26 @@ function remoteFailure(error: unknown, fallbackCode = "gateway/internal"): Remot
 
 function failed<T>(error: unknown, code = "gateway/internal"): RemoteResult<T> {
   return { ok: false, error: remoteFailure(error, code) };
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const record = error as { code?: unknown; name?: unknown };
+  return record.code === "aborted" || record.name === "AbortError";
+}
+
+/** Read abort state without letting TS narrow the signal across awaits. */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function searchAbortFailure(): RemoteFailure {
+  return {
+    code: "aborted",
+    message: t("搜索已取消。", "Search cancelled."),
+    details: {},
+    isDSHRemoteError: true,
+  };
 }
 
 function accepted(): RemoteResult<{ accepted: true }> {
@@ -455,6 +495,98 @@ function suffixSignaturesEqual(previous: readonly string[], next: readonly strin
   return true;
 }
 
+/**
+ * Per-entry content signature cache keyed by the mapped entry object. Entries
+ * that survive a staged/held window reuse their signature without re-hashing;
+ * the signature itself is a compact 64-bit content hash instead of a full
+ * `JSON.stringify` copy of every entry on every publish.
+ */
+const mappedEntrySignatures = new WeakMap<object, string>();
+
+interface SignatureHasher {
+  a: number;
+  b: number;
+}
+
+function hashToken(state: SignatureHasher, tag: string, value: string): void {
+  // Two independent 32-bit FNV-1a style lanes; tags/lengths delimit fields so
+  // structured values of equal concatenated text do not collide.
+  state.a = Math.imul(state.a ^ 0x9e, 0x01000193) >>> 0;
+  state.b = Math.imul(state.b ^ 0x85, 0x5bd1e995) >>> 0;
+  const length = value.length;
+  state.a = (Math.imul(state.a ^ length, 0x01000193) ^ tag.charCodeAt(0)) >>> 0;
+  state.b = (Math.imul(state.b ^ length, 0x5bd1e995) ^ tag.charCodeAt(0)) >>> 0;
+  for (let index = 0; index < length; index += 1) {
+    const code = value.charCodeAt(index);
+    state.a = Math.imul(state.a ^ code, 0x01000193) >>> 0;
+    state.b = Math.imul(state.b ^ code, 0x5bd1e995) >>> 0;
+    // Rotate the second lane so equal character runs at different positions
+    // still move both lanes.
+    state.b = ((state.b << 13) | (state.b >>> 19)) >>> 0;
+  }
+}
+
+function hashValue(state: SignatureHasher, value: unknown): void {
+  if (value === null) {
+    hashToken(state, "z", "");
+    return;
+  }
+  switch (typeof value) {
+    case "string":
+      hashToken(state, "s", value);
+      return;
+    case "number":
+      hashToken(state, "n", Object.is(value, -0) ? "-0" : String(value));
+      return;
+    case "bigint":
+      hashToken(state, "i", value.toString());
+      return;
+    case "boolean":
+      hashToken(state, "b", value ? "1" : "0");
+      return;
+    case "undefined":
+      hashToken(state, "u", "");
+      return;
+    case "object": {
+      if (Array.isArray(value)) {
+        hashToken(state, "[", String(value.length));
+        for (const item of value) hashValue(state, item);
+        hashToken(state, "]", "");
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record);
+      hashToken(state, "{", String(keys.length));
+      for (const key of keys) {
+        const nested = record[key];
+        if (nested === undefined) continue;
+        hashToken(state, "k", key);
+        hashValue(state, nested);
+      }
+      hashToken(state, "}", "");
+      return;
+    }
+    default:
+      hashToken(state, "?", typeof value);
+      return;
+  }
+}
+
+function mappedEntrySignature(entry: SessionEventEntry): string {
+  const cacheKey = entry as unknown as object;
+  const cached = mappedEntrySignatures.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const state: SignatureHasher = { a: 0x811c9dc5, b: 0x9747b28c };
+  hashValue(state, entry);
+  const signature = `${state.a.toString(36)}.${state.b.toString(36)}`;
+  mappedEntrySignatures.set(cacheKey, signature);
+  return signature;
+}
+
+function windowSignatures(entries: readonly SessionEventEntry[] | readonly unknown[]): string[] {
+  return (entries as readonly SessionEventEntry[]).map((entry) => mappedEntrySignature(entry));
+}
+
 /** Whether a staged full window still hides entries older than the visible tail. */
 function hasHeldOlderPrefix(
   pendingEntries: readonly SessionEventEntry[],
@@ -548,6 +680,16 @@ interface V2Entry {
   pendingReadSeq: number;
   lastReadSeq: number;
   lastVm: SessionViewModel | null;
+}
+
+interface AwSessionSearchItem {
+  readonly sessionId: string;
+  readonly snippet?: string;
+}
+
+interface AwSessionSearchValue {
+  readonly items: AwSessionSearchItem[];
+  readonly hasMore: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -698,7 +840,7 @@ class AwV2SessionFace implements SessionFace {
 
   /**
    * Drop the retained DSH-shaped event window of an unretained, idle session so
-   * an unlimited Load-earlier history does not leak after the user switches away.
+   * a large Load-earlier history does not leak after the user switches away.
    * The face snapshot (running/queued/unread projections) is kept; the next open
    * re-opens the sync controller and replaces this empty window with a cold
    * snapshot, so the conversation shows loading and then a coherent window.
@@ -1009,7 +1151,12 @@ class AwV2SessionFace implements SessionFace {
           promptError: {
             op: "send",
             error: remoteFailure(
-              new Error("会话正在等待你的确认：请在 DSH Web 打开本会话选择答案，或直接发送文字说明。"),
+              new Error(
+                t(
+                  "会话正在等待你的确认：请在 DSH Web 打开本会话选择答案，或直接发送文字说明。",
+                  "This session is waiting for your confirmation. Open it in DSH Web to choose an answer, or send a text message explaining your reply.",
+                ),
+              ),
               "waiting_input",
             ),
           },
@@ -1097,17 +1244,20 @@ class AwV2SessionFace implements SessionFace {
     const text = promptText(content);
     const attachments = attachmentIdsFromPrompt(content);
     if (attachments.unsupported) {
-      const error = remoteFailure(new Error(ATTACHMENT_UNSUPPORTED_MESSAGE), "unsupported_capability");
+      const error = remoteFailure(
+        new Error(t(ATTACHMENT_UNSUPPORTED_MESSAGE[0], ATTACHMENT_UNSUPPORTED_MESSAGE[1])),
+        "unsupported_capability",
+      );
       this.update({ promptError: { op: "send", error } });
       return { ok: false, error };
     }
     if (text === "") {
-      const error = remoteFailure(new Error("消息内容为空。"), "gateway/bad-request");
+      const error = remoteFailure(new Error(t("消息内容为空。", "The message is empty.")), "gateway/bad-request");
       this.update({ promptError: { op: "send", error } });
       return { ok: false, error };
     }
     if (signal?.aborted === true) {
-      const error = remoteFailure(new Error("发送已取消。"), "gateway/bad-request");
+      const error = remoteFailure(new Error(t("发送已取消。", "Sending was cancelled.")), "gateway/bad-request");
       this.update({ promptError: { op: "send", error } });
       return { ok: false, error };
     }
@@ -1119,7 +1269,11 @@ class AwV2SessionFace implements SessionFace {
     // no second send (and no way to lose half of the message).
     if (this.serverId === null) {
       const materialize = this.materializeDraft;
-      if (materialize === undefined) return failed(new Error("会话尚未创建，发送接口不可用"));
+      if (materialize === undefined) {
+        return failed(
+          new Error(t("会话尚未创建，发送接口不可用。", "The session has not been created yet, so sending is unavailable.")),
+        );
+      }
       const submitted = this.submissions.get(submissionId);
       if (submitted !== undefined) submitted.retireOnFirstUserMessage = true;
       this.materializeAbort = new AbortController();
@@ -1137,7 +1291,7 @@ class AwV2SessionFace implements SessionFace {
           this.pendingSend = false;
           this.retireSubmission(submissionId);
           this.update({ running: false, awaitingFirstTurn: false });
-          return failed(new Error("发送已取消。"), "gateway/bad-request");
+          return failed(new Error(t("发送已取消。", "Sending was cancelled.")), "gateway/bad-request");
         }
         this.acceptSubmission(submissionId);
         return accepted();
@@ -1228,7 +1382,7 @@ class AwV2SessionFace implements SessionFace {
         this.admittedSend = false;
         this.retireSubmission(submissionId);
         this.update({ running: false, awaitingFirstTurn: false });
-        return failed(new Error("发送已取消。"), "gateway/bad-request");
+        return failed(new Error(t("发送已取消。", "Sending was cancelled.")), "gateway/bad-request");
       }
     } catch (error) {
       this.pendingSend = false;
@@ -1483,7 +1637,13 @@ class AwV2SessionFace implements SessionFace {
       return accepted();
     }
     if (!current.selectionAvailable) {
-      return unsupported("当前 Harness 不支持在线切换模型/推理强度。", "unsupported_capability");
+      return unsupported(
+        t(
+          "当前 Harness 不支持在线切换模型/推理强度。",
+          "The current Harness does not support switching model or reasoning effort while the session is open.",
+        ),
+        "unsupported_capability",
+      );
     }
     const previous = {
       model: current.model,
@@ -1529,19 +1689,25 @@ class AwV2SessionFace implements SessionFace {
 
   async updateQueue(itemId: unknown, action: unknown): Promise<RemoteResult<{ accepted: true }>> {
     const target = this.serverId;
-    if (target === null) return failed(new Error("会话尚未创建。"), "session_not_found");
+    if (target === null) return failed(new Error(t("会话尚未创建。", "The session has not been created yet.")), "session_not_found");
     const id = asString(itemId);
     const kind = asString(asRecord(action)?.kind);
     const list = this.client.queueList;
     if (typeof list !== "function") {
-      return unsupported("当前服务端未声明 queue.v2，无法操作服务端队列。");
+      return unsupported(
+        t("当前服务端未声明 queue.v2，无法操作服务端队列。", "The server does not advertise queue.v2, so the server queue cannot be used."),
+      );
     }
     try {
       const snapshot = await list.call(this.client, target);
       const item = snapshot.items.find((candidate) => candidate.id === id);
-      if (item === undefined) return failed(new Error("队列项不存在或已派发。"), "gateway/bad-request");
+      if (item === undefined) {
+        return failed(new Error(t("队列项不存在或已派发。", "The queued item does not exist or has already been dispatched.")), "gateway/bad-request");
+      }
       if (kind === "remove") {
-        if (typeof this.client.queueRemove !== "function") return unsupported("队列删除接口不可用。");
+        if (typeof this.client.queueRemove !== "function") {
+          return unsupported(t("队列删除接口不可用。", "The queue removal API is unavailable."));
+        }
         await this.client.queueRemove.call(this.client, target, id, item.revision);
         if (item.clientItemId !== "") {
           const removed = this.submissions.get(item.clientItemId);
@@ -1554,12 +1720,16 @@ class AwV2SessionFace implements SessionFace {
         return accepted();
       }
       if (kind === "edit") {
-        if (typeof this.client.queueEdit !== "function") return unsupported("队列编辑接口不可用。");
+        if (typeof this.client.queueEdit !== "function") {
+          return unsupported(t("队列编辑接口不可用。", "The queue edit API is unavailable."));
+        }
         const content = asRecord(action)?.content;
         const text = Array.isArray(content)
           ? content.map((part) => asString(asRecord(part)?.text)).join("").trim()
           : "";
-        if (text === "") return failed(new Error("队列消息不能为空。"), "gateway/bad-request");
+        if (text === "") {
+          return failed(new Error(t("队列消息不能为空。", "The queued message cannot be empty.")), "gateway/bad-request");
+        }
         // The stock inline editor edits only the text. Keep the uploaded image
         // and file blocks attached to the queue row instead of rewriting the
         // message as text-only on save.
@@ -1603,16 +1773,23 @@ class AwV2SessionFace implements SessionFace {
         return accepted();
       }
       if (kind === "retry") {
-        if (typeof this.client.queueRetry !== "function") return unsupported("队列重试接口不可用。");
+        if (typeof this.client.queueRetry !== "function") {
+          return unsupported(t("队列重试接口不可用。", "The queue retry API is unavailable."));
+        }
         await this.client.queueRetry.call(this.client, target, id, item.revision);
         return accepted();
       }
       if (kind === "steer") {
         if (this.getSnapshot().running) {
           if (!this.supportsSteer) {
-            return failed(new Error("当前 Harness 不支持插话发送。"), "session/steer-unavailable");
+            return failed(
+              new Error(t("当前 Harness 不支持插话发送。", "The current Harness does not support steering sends.")),
+              "session/steer-unavailable",
+            );
           }
-          if (typeof this.client.queueSteer !== "function") return unsupported("队列插话接口不可用。");
+          if (typeof this.client.queueSteer !== "function") {
+            return unsupported(t("队列插话接口不可用。", "The queue steer API is unavailable."));
+          }
           try {
             await this.client.queueSteer.call(this.client, target, id, item.revision);
           } catch (error) {
@@ -1631,7 +1808,7 @@ class AwV2SessionFace implements SessionFace {
         // Idle: the dispatcher will send it as the next turn; no steer needed.
         return accepted();
       }
-      return failed(new Error("未知队列操作。"), "gateway/bad-request");
+      return failed(new Error(t("未知队列操作。", "Unknown queue action.")), "gateway/bad-request");
     } catch (error) {
       const failure = remoteFailure(error);
       if (failure.code === "queue_revision_conflict") {
@@ -1645,12 +1822,17 @@ class AwV2SessionFace implements SessionFace {
     const record = asRecord(attachment);
     const assetId = asString(record?.attachmentId) || asString(record?.assetId) || asString(record?.receiptId);
     if (assetId === "") {
-      return unsupported(ATTACHMENT_READ_UNSUPPORTED_MESSAGE, "gateway/bad-request") as Promise<
+      return unsupported(
+        t(ATTACHMENT_READ_UNSUPPORTED_MESSAGE[0], ATTACHMENT_READ_UNSUPPORTED_MESSAGE[1]),
+        "gateway/bad-request",
+      ) as Promise<
         RemoteResult<{ attachment: unknown; data: Uint8Array }>
       >;
     }
     const readAsset = this.client.readAsset;
-    if (typeof readAsset !== "function") return unsupported(ATTACHMENT_READ_UNSUPPORTED_MESSAGE);
+    if (typeof readAsset !== "function") {
+      return unsupported(t(ATTACHMENT_READ_UNSUPPORTED_MESSAGE[0], ATTACHMENT_READ_UNSUPPORTED_MESSAGE[1]));
+    }
     try {
       const asset = await readAsset.call(this.client, assetId);
       return { ok: true, value: { attachment, data: asset.bytes } };
@@ -1661,12 +1843,12 @@ class AwV2SessionFace implements SessionFace {
 
   rename(title: string): Promise<RemoteResult<{ title: string; seq: number }>> {
     void title;
-    return unsupported("v2 暂不支持重命名会话。");
+    return unsupported(t("v2 暂不支持重命名会话。", "Renaming sessions is not supported by v2 yet."));
   }
 
   command(line: string): Promise<RemoteResult<{ matched: boolean }>> {
     void line;
-    return unsupported("v2 暂不支持斜杠命令。");
+    return unsupported(t("v2 暂不支持斜杠命令。", "Slash commands are not supported by v2 yet."));
   }
 
   /* ------------------------------- internals ----------------------------- */
@@ -1769,9 +1951,8 @@ class AwV2Sessions implements AwSessionsService {
   private readonly unsubscribeActiveSession: () => void;
   private readonly unsubscribeResumeHooks: () => void;
   private rows: AwSessionRow[] = [];
+  private readonly searchCache = new Map<string, { expiresAt: number; value: AwSessionSearchValue }>();
   private disposed = false;
-  /** When the page went hidden; used to decide whether a suspended socket must be replaced. */
-  private hiddenAt: number | null = null;
 
   constructor(client: AwClient, options: AwV2SessionsOptions = {}) {
     this.client = client;
@@ -1808,31 +1989,24 @@ class AwV2Sessions implements AwSessionsService {
       entry.controller = null;
     }
     this.entries.clear();
+    this.searchCache.clear();
     this.v2.dispose();
   }
 
   /**
-   * A backgrounded browser tab can be suspended with the WebSocket left
-   * half-open and a reconnect timer delayed by throttling. On resume, force a
-   * fresh connection after a longer hide and always refresh the REST catalog so
-   * sessions created elsewhere appear without a manual reload.
+   * Refresh the REST catalog when the page resumes or comes back online so
+   * sessions created elsewhere appear without a manual reload. Socket wake /
+   * reconnect policy has a single owner in `aw-services.client.ts`
+   * (`resume-policy`); this layer must not call `v2.wake` itself.
    */
   private installResumeHooks(): () => void {
     if (typeof document === "undefined" || typeof window === "undefined") return () => undefined;
     const onVisibility = (): void => {
-      if (document.visibilityState === "hidden") {
-        this.hiddenAt = Date.now();
-        return;
-      }
-      const hiddenMs = this.hiddenAt === null ? 0 : Date.now() - this.hiddenAt;
-      this.hiddenAt = null;
-      this.v2.wake(hiddenMs > 5_000);
+      if (document.visibilityState !== "visible") return;
       void this.refresh();
     };
     const onActive = (event: Event): void => {
       if (event.type === "pageshow" && !(event as PageTransitionEvent).persisted) return;
-      this.hiddenAt = null;
-      this.v2.wake(true);
       void this.refresh();
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -1848,6 +2022,7 @@ class AwV2Sessions implements AwSessionsService {
   /* ------------------------------- catalog ------------------------------- */
 
   async refresh(): Promise<void> {
+    this.searchCache.clear();
     try {
       // REST rows derive harness capabilities (selection/steer/attachments) from
       // the host cache. A boot that lists sessions before /hosts resolves would
@@ -1891,8 +2066,90 @@ class AwV2Sessions implements AwSessionsService {
     return Promise.resolve();
   }
 
-  search(_query: string, _signal?: AbortSignal): Promise<RemoteResult<{ items: unknown[]; hasMore: boolean }>> {
-    return Promise.resolve({ ok: true, value: { items: [], hasMore: false } });
+  /**
+   * Search sessions through the Server search endpoint (`GET /api/v1/sessions
+   * ?query=&limit=`), mapping rows to the stock SearchResults item shape
+   * (`{ sessionId, snippet? }`). Empty queries never hit the network; aborted
+   * requests resolve as an `aborted` failure without poisoning the cache; only
+   * the first page is requested (no unbounded pagination).
+   */
+  async search(
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<{ items: unknown[]; hasMore: boolean }>> {
+    const term = query.trim();
+    if (term === "") return { ok: true, value: { items: [], hasMore: false } };
+    if (isAborted(signal)) return { ok: false, error: searchAbortFailure() };
+    const cacheKey = `${this.searchResultLimit}:${term.toLowerCase()}`;
+    const cached = this.searchCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (cached.expiresAt > Date.now()) {
+        return {
+          ok: true,
+          value: {
+            items: cached.value.items.map((item) => ({ ...item })),
+            hasMore: cached.value.hasMore,
+          },
+        };
+      }
+      this.searchCache.delete(cacheKey);
+    }
+    try {
+      let value: AwSessionSearchValue;
+      const searchSessions = this.client.searchSessions;
+      if (typeof searchSessions === "function") {
+        const page = await searchSessions.call(this.client, term, {
+          limit: this.searchResultLimit,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (isAborted(signal)) return { ok: false, error: searchAbortFailure() };
+        value = {
+          items: page.rows.map((row) => ({
+            sessionId: row.id,
+            ...(row.snippet !== undefined && row.snippet !== "" ? { snippet: row.snippet } : {}),
+          })),
+          hasMore: page.hasMore,
+        };
+      } else {
+        value = await this.searchRowsLocally(term);
+        if (isAborted(signal)) return { ok: false, error: searchAbortFailure() };
+      }
+      this.rememberSearch(cacheKey, value);
+      return {
+        ok: true,
+        value: { items: value.items.map((item) => ({ ...item })), hasMore: value.hasMore },
+      };
+    } catch (error) {
+      if (isAborted(signal) || isAbortLikeError(error)) {
+        return { ok: false, error: searchAbortFailure() };
+      }
+      return { ok: false, error: remoteFailure(error, "gateway/internal") };
+    }
+  }
+
+  /** Compatibility fallback for clients without the search endpoint. */
+  private async searchRowsLocally(term: string): Promise<AwSessionSearchValue> {
+    const rows = (await this.client.listSessions?.()) ?? [];
+    const needle = term.toLowerCase();
+    const matches = rows.filter(
+      (row) =>
+        row.archived !== true &&
+        (row.title.toLowerCase().includes(needle) || row.cwd.toLowerCase().includes(needle)),
+    );
+    const limit = Math.max(1, this.searchResultLimit);
+    const items = matches.slice(0, limit).map((row) => ({ sessionId: row.id }));
+    return { items, hasMore: matches.length > items.length };
+  }
+
+  private rememberSearch(key: string, value: AwSessionSearchValue): void {
+    if (this.searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
+      const oldest = this.searchCache.keys().next();
+      if (oldest.done !== true) this.searchCache.delete(oldest.value);
+    }
+    this.searchCache.set(key, {
+      expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+      value: { items: value.items.map((item) => ({ ...item })), hasMore: value.hasMore },
+    });
   }
 
   async create(request?: { workspaceId?: string; cwd?: string; sessionId?: string; agentPreset?: string }): Promise<string> {
@@ -1924,7 +2181,10 @@ class AwV2Sessions implements AwSessionsService {
     // 0.3 callers inspect `SessionForkError` + `rpcError.code`; returning a
     // structured business failure keeps the workspace toast readable instead of
     // a generic TypeError/unhandled rejection.
-    const rpcError = remoteFailure(new Error("AW 暂不支持 Fork 会话。"), "session/fork-unavailable");
+    const rpcError = remoteFailure(
+      new Error(t("AW 暂不支持 Fork 会话。", "Waystation does not support forking sessions yet.")),
+      "session/fork-unavailable",
+    );
     const error = Object.assign(new Error(`session fork failed: ${rpcError.code}: ${rpcError.message}`), {
       name: "SessionForkError",
       rpcError,
@@ -1941,7 +2201,7 @@ class AwV2Sessions implements AwSessionsService {
 
   retain(target: unknown, options?: SessionReferenceOptions): SessionReference {
     const sessionId = resolveTarget(target);
-    if (sessionId === "") throw new Error("retain() 需要一个会话 id。");
+    if (sessionId === "") throw new Error(t("retain() 需要一个会话 id。", "retain() requires a session id."));
     const signal = options?.signal;
     if (signal?.aborted === true) throw signal.reason ?? new Error("retain() aborted");
     const connection = options?.connection !== false;
@@ -2044,7 +2304,7 @@ class AwV2Sessions implements AwSessionsService {
     selection: { model?: string; reasoningEffort?: string; permissionMode?: string },
   ): Promise<RemoteResult<{ accepted: true }>> {
     const entry = this.entries.get(this.realToDraft.get(sessionId) ?? sessionId);
-    if (entry === undefined) return failed(new Error("会话尚未打开。"), "session_not_found");
+    if (entry === undefined) return failed(new Error(t("会话尚未打开。", "The session is not open.")), "session_not_found");
     return entry.face.setSelection(selection);
   }
 
@@ -2102,7 +2362,7 @@ class AwV2Sessions implements AwSessionsService {
       });
       return;
     }
-    throw new Error("没有已打开的会话包含该审批。");
+    throw new Error(t("没有已打开的会话包含该审批。", "No open session contains this approval."));
   }
 
   /** Interrupt a draft (by draft id or real id) through its materialised target. */
@@ -2223,7 +2483,7 @@ class AwV2Sessions implements AwSessionsService {
 
   private async openController(entry: V2Entry): Promise<SessionSyncController> {
     const target = entry.face.targetId;
-    if (target === null) throw new Error("草稿会话尚未创建，无法打开。");
+    if (target === null) throw new Error(t("草稿会话尚未创建，无法打开。", "The draft session has not been created yet and cannot be opened."));
     const handle = this.v2.ensureSession(target);
     if (entry.controller !== handle.controller || entry.controllerUnsub === null) {
       entry.controllerUnsub?.();
@@ -2311,7 +2571,7 @@ class AwV2Sessions implements AwSessionsService {
 
   private publishMappedWindow(entry: V2Entry, window: DshSessionEventWindow): void {
     const entries = window.entries as unknown as SessionEventEntry[];
-    const signatures = entries.map((entryValue) => JSON.stringify(entryValue));
+    const signatures = windowSignatures(entries);
     if (entry.face.isHoldingOlder()) {
       // A deferred Load-earlier page is held until consumeOlder(); live events
       // landing in the meantime stay visible while the prepared full window is
@@ -2383,7 +2643,7 @@ class AwV2Sessions implements AwSessionsService {
         revision: 0,
         change: { kind: "replace", entries },
       } as unknown as DshSessionEventWindow;
-      this.applyMappedWindow(entry, window, entries.map((candidate) => JSON.stringify(candidate)));
+      this.applyMappedWindow(entry, window, windowSignatures(entries));
     }
   }
 
@@ -2556,7 +2816,7 @@ class AwV2Sessions implements AwSessionsService {
     signal?: AbortSignal,
   ): Promise<string> {
     const draft = this.drafts.get(entry.id);
-    if (draft === undefined) throw new Error("草稿会话已失效，请新建会话。");
+    if (draft === undefined) throw new Error(t("草稿会话已失效，请新建会话。", "The draft session has expired. Create a new session."));
     const selection = entry.face.selectionSnapshot();
     // The composer's Harness picker writes the create target through
     // client.selectHost(); a draft must create the session on that
@@ -2693,8 +2953,8 @@ class AwV2Sessions implements AwSessionsService {
    * Free the AW-side mapped event window (the DSH-shaped `entry.eventSource`
    * entries plus the last fold VM) of an unretained, idle session. The raw event
    * store is owned by the sync controller and is dropped by closeSession; the
-   * mapped window used to live for the whole app lifetime, which leaked an
-   * unlimited Load-earlier history after the user switched away. Re-opening the
+   * mapped window used to live for the whole app lifetime, which leaked a
+   * large Load-earlier history after the user switched away. Re-opening the
    * session re-subscribes (cold open) and republishes a fresh window.
    */
   private releaseMappedWindow(entry: V2Entry): void {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -116,7 +117,36 @@ func (g *gatewayRuntime) handleRealtimeTicket(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusServiceUnavailable, "host_offline", "host is offline", true, "")
 		return
 	}
-	ticket, expiresAt, err := g.tickets.issue(user.ID, req.DeviceID, req.HostID, realtimeTicketTTL)
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		// A client that omits deviceId should still get a ticket bound to the
+		// viewer device carried by its session access token when available.
+		if claims, parseErr := g.server.auth.Parse(accessTokenFromRequest(r)); parseErr == nil {
+			deviceID = strings.TrimSpace(claims.DeviceID)
+		}
+	}
+	if deviceID != "" {
+		device, deviceErr := g.server.store.GetDevice(r.Context(), user.ID, deviceID)
+		if errors.Is(deviceErr, ErrNotFound) {
+			// Browser clients send their localStorage viewer id, which may not
+			// have a row yet (portal login minted a different server id). Create
+			// the viewer row here so the ticket's authoritative device claim is
+			// resolvable at WebSocket auth time.
+			device, deviceErr = g.server.store.UpsertViewerDevice(r.Context(), user.ID, deviceID, "Web viewer", "web")
+		}
+		switch {
+		case errors.Is(deviceErr, ErrNotFound):
+			writeError(w, http.StatusForbidden, "device_forbidden", "device does not belong to this user", false, "")
+			return
+		case deviceErr != nil:
+			writeError(w, http.StatusInternalServerError, "internal", "could not resolve viewer device", true, "")
+			return
+		case device.RevokedAt != nil:
+			writeError(w, http.StatusForbidden, "device_revoked", "device is revoked", false, "")
+			return
+		}
+	}
+	ticket, expiresAt, err := g.tickets.issue(user.ID, deviceID, req.HostID, realtimeTicketTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not issue ticket", true, "")
 		return
@@ -130,7 +160,9 @@ func (g *gatewayRuntime) handleRealtimeTicket(w http.ResponseWriter, r *http.Req
 }
 
 // consumeRealtimeTicket validates a single-use ticket for a WebSocket auth
-// frame. The frame must name the same host the ticket was minted for.
+// frame. The frame must name the same host the ticket was minted for. Ticket
+// expiry is enforced here at consumption; it does not bound the established
+// WebSocket session after authentication.
 func (s *Server) consumeRealtimeTicket(ctx context.Context, token, hostID string) (User, string, bool) {
 	if s.gateway == nil || token == "" || hostID == "" {
 		return User{}, "", false

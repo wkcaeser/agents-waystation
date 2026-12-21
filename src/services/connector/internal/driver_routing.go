@@ -171,6 +171,29 @@ func isDriverFallbackError(err error) bool {
 	}
 }
 
+// shouldFallbackCreateToACP decides whether a create that failed on the native
+// driver (before side effects) may be retried through the bound ACP driver.
+// A selection request the native Harness advertised cannot be silently dropped
+// by ACP, which has no selection channel.
+func shouldFallbackCreateToACP(native *HarnessDescriptor, payload sessionCreatePayload, err error, adapter *ACPAdapter) bool {
+	if adapter == nil || !isDriverFallbackError(err) {
+		return false
+	}
+	selectionRequested := strings.TrimSpace(payload.Model) != "" ||
+		strings.TrimSpace(payload.ReasoningEffort) != "" ||
+		strings.TrimSpace(payload.PermissionMode) != ""
+	if selectionRequested && native != nil && native.nativeHasCapability("selection") {
+		return false
+	}
+	return true
+}
+
+// shouldFallbackSendToACP decides whether a send that failed before reaching
+// the native harness may be retried through the bound ACP driver.
+func shouldFallbackSendToACP(adapter *ACPAdapter, err error) bool {
+	return adapter != nil && isDriverFallbackError(err)
+}
+
 func (r *Runtime) driverApprovalAvailable(kind string, native bool) bool {
 	if native {
 		return true

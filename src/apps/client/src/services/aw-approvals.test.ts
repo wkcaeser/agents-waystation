@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { getAwLocale, setAwLocale } from "../i18n";
 import {
+  approvalStateMessage,
   approvalCardState,
   approvalCapabilityEnabled,
   classifyNoticeError,
@@ -8,6 +10,7 @@ import {
   mergeAwNotice,
   noticeDecisionRoles,
   noticeEffectiveStatus,
+  noticeKindLabel,
   noticeIsActionable,
   parseAwNotice,
   parseAwNoticeItem,
@@ -18,6 +21,15 @@ import {
 } from "./aw-approvals";
 
 const NOW = 1_700_000_000_000;
+
+let previousLocale: "zh" | "en";
+beforeAll(() => {
+  previousLocale = getAwLocale();
+  setAwLocale("zh");
+});
+afterAll(() => {
+  setAwLocale(previousLocale);
+});
 
 function notice(overrides: Partial<AwNotice> = {}): AwNotice {
   return {
@@ -255,5 +267,30 @@ describe("aw-approvals: DSH bridge", () => {
     expect(emitted).toHaveLength(1);
     expect(bus).toHaveBeenCalledTimes(1);
     expect(bus.mock.calls[0]![0]).toBe("approval/request");
+  });
+});
+
+describe("aw-approvals: localization", () => {
+  it("maps notice kind labels and state copy for both locales", () => {
+    const previous = getAwLocale();
+    try {
+      setAwLocale("en");
+      expect(noticeKindLabel({ kind: "command_approval" })).toBe("Command approval");
+      expect(noticeKindLabel({ kind: "file_change_approval" })).toBe("File change approval");
+      expect(noticeKindLabel({ kind: "permissions" })).toBe("Permission request");
+      expect(noticeKindLabel({ kind: "question" })).toBe("Question");
+      expect(noticeKindLabel({ kind: " custom_kind " })).toBe("custom_kind");
+      expect(approvalStateMessage("resolved")).toBe("This approval has been handled");
+      expect(approvalStateMessage("readonly")).toBe("The current Harness does not support approvals (read-only)");
+      expect(classifyNoticeError({ code: "host_offline" }).message).toBe(
+        "The Host is offline, so the approval cannot be delivered right now. Respond again once it is back.",
+      );
+      setAwLocale("zh");
+      expect(noticeKindLabel({ kind: "command_approval" })).toBe("命令审批");
+      expect(approvalStateMessage("resolved")).toBe("该审批已处理");
+      expect(classifyNoticeError({ code: "host_offline" }).message).toContain("Host 离线");
+    } finally {
+      setAwLocale(previous);
+    }
   });
 });

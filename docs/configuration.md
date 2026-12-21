@@ -35,7 +35,7 @@ signed attachment URLs. Refresh tokens are opaque and unaffected by the secret.
 | --- | --- | --- |
 | `WAYSTATION_ACCESS_TTL` | `15m` | Access JWT lifetime, stored in the `HttpOnly`, same-site `ws_session` cookie |
 | `WAYSTATION_REFRESH_TTL` | `720h` | Refresh-token lifetime (30 days); rotation is per family with a grace window |
-| `WAYSTATION_REFRESH_GRACE` | `30s` | Window in which a just-rotated token still works, so two tabs do not log each other out |
+| `WAYSTATION_REFRESH_GRACE` | `30s` | Window in which a just-rotated token still works, so two tabs do not log each other out; `0` disables the grace window, so reuse of a rotated token is treated as replay |
 | `WAYSTATION_REFRESH_RETENTION` | `720h` | Rows that expired longer ago than this are deleted (revoked rows are always kept at least the grace window); `0` disables cleanup |
 
 ### Session history and retention
@@ -57,6 +57,15 @@ stored log and is re-materialized from the host the next time it is opened.
 
 If a Connector is too old to advertise the history relay capability, the server
 logs a warning and "load earlier" cannot page below the retained window.
+
+### Audit retention
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `WAYSTATION_AUDIT_RETENTION` | `720h` | Audit rows older than this are pruned by the periodic cleanup (30 days); `0` disables cleanup |
+
+Anonymous logout requests are rate-limited per IP and do not write audit rows;
+authenticated logout still records `auth.logout`.
 
 ### Email
 
@@ -148,15 +157,24 @@ not exceed it). The image cap must be positive, and `ASSET_URL_TTL` positive.
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `WAYSTATION_ALLOWED_ORIGINS` | empty (development: `http://localhost:5173`, `http://127.0.0.1:5173` and the Tauri origins) | Comma-separated origins for a separately hosted client. CORS matches them exactly; the realtime WebSocket allows their hosts. The web client served by the server is same-origin and needs no entry. The three Tauri origins are always allowed by CORS for the local Connect screen's native sign-in |
-| `WAYSTATION_TRUST_PROXY` | `false` | When true, the first `X-Forwarded-For` hop supplies the client IP used by rate limits. Enable only behind a reverse proxy you control; otherwise clients keep the proxy's address |
+| `WAYSTATION_TRUST_PROXY` | `false` | When true, the rightmost validated `X-Forwarded-For` hop supplies the client IP used by rate limits and audit rows (safe when one trusted reverse proxy appends the peer address). Enable only behind a reverse proxy you control; otherwise clients keep the proxy's address |
 | `WAYSTATION_RATE_LIMIT_ENABLED` | `true` | Fixed-window limits for login, registration, refresh, email verification, pairing, asset upload, WebSocket connects/commands and queue operations; Redis or in-memory |
 
 Rate-limit highlights (per client IP or user, fixed window): login 10/min,
-registration 5/10 min, refresh 60/min, app OAuth token exchange 30/min, email
+registration 5/10 min, refresh 60/min, logout 30/min, app OAuth token exchange 30/min, email
 verification 20/min, email resend 3/10 min, pairing-code creation 5/min,
 connector pairing 10/min, asset upload 30/min, WebSocket connect 30/min,
 WebSocket commands 120/min per user, and queue operations 30/min per session
 and 60/min per user.
+
+The portal's login and registration form posts share the API scopes above. When
+Redis is configured, each rate-limit call has a 200 ms timeout; a failure opens
+a 5-second circuit breaker and uses the bounded in-memory counter instead of
+stalling requests.
+
+Push endpoint validation is enforced when a subscription is created **and**
+again before every delivery: stored rows whose endpoint no longer passes the
+allowlist are skipped and deleted instead of being sent.
 
 ### Logs, metrics and frames
 
@@ -183,6 +201,7 @@ limits and error codes are documented in [Durable send queue](queue.md).
 | --- | --- | --- |
 | `WAYSTATION_VAPID_PUBLIC_KEY` / `WAYSTATION_VAPID_PRIVATE_KEY` | empty | VAPID key pair for browser push. If either is unset, the server generates **ephemeral** keys at startup and warns; existing subscriptions stop working after a restart |
 | `WAYSTATION_VAPID_SUBJECT` | `mailto:admin@example.com` | Subject claim sent with pushes |
+| `WAYSTATION_PUSH_ALLOWED_ENDPOINT_HOSTS` | empty | Comma-separated extra host patterns appended to the built-in push-service allowlist (`fcm.googleapis.com`, `updates.push.services.mozilla.com`, `*.push.services.mozilla.com`, `web.push.apple.com`, `*.push.apple.com`, `*.notify.windows.com`). A leading `*.` matches subdomains only. Endpoints must be `https://`; IP literals, credentials and local/private names are rejected |
 
 ### Locale
 
@@ -215,7 +234,7 @@ Connector. Its commands:
 | --- | --- |
 | `run` (default) | Scan, stream sessions, execute commands and stay connected |
 | `pair --pair-code <code>` | Pair this machine; `--force` replaces an existing pairing, `--device-name` sets the displayed name |
-| `doctor [--offline]` | Check state directory, token, server reachability and harnesses |
+| `doctor [--offline]` | Check state directory, token, server reachability, harnesses, DSH Web/Bridge configuration, ACP config, watcher health, outbox age/quarantined rows (read-only checks also support a pre-quarantine index.db schema) and unsupported DSH session formats |
 | `status [--online]` | Show local status; `--online` adds a read-only server check |
 | `harness list` | List detected harnesses and their capabilities |
 | `session list [--limit N]` | List sessions found in local agent stores |
@@ -253,9 +272,10 @@ Where noted, an environment variable is used when the flag is omitted.
 | `--attachment-max-bytes` | `WAYSTATION_CONNECTOR_ATTACHMENT_MAX_BYTES` | `104857600` | Outbound attachment cap |
 | `--attachment-image-max-bytes` | `WAYSTATION_CONNECTOR_ATTACHMENT_IMAGE_MAX_BYTES` | `20971520` | Outbound image cap |
 | `--attachment-allowed-mime` | `WAYSTATION_CONNECTOR_ATTACHMENT_ALLOWED_MIME` | same list as the server | Outbound MIME allow-list |
-| `--outbox-max-rows` | — | `10000` | Pending frames kept while offline |
+| `--outbox-max-rows` | — | `10000` | Active pending frames kept while offline; quarantined rows are excluded and capped at 1,000, and `status`/`doctor` report them as `outboxQuarantined` |
 | `--outbox-max-bytes` | `WAYSTATION_CONNECTOR_OUTBOX_MAX_BYTES` | `134217728` (128 MiB) | Pending payload budget |
 | `--host-root` | `WAYSTATION_HOST_ROOT` | — | Read-only host filesystem root (e.g. `/host`) for disk monitoring in Docker |
+| `--notice-max-wait` | `WAYSTATION_NOTICE_MAX_WAIT` | `0` (wait until answered) | Optional cap on how long a no-TTL approval/question notice stays open; when set, an unanswered notice expires with a reason and the harness responder is notified of the timeout |
 
 Additional environment-only settings:
 
@@ -284,7 +304,13 @@ unless an explicit flag enables it.
 | `--dsh-bridge-request-timeout` | — | `30s` | Bounded timeout for one bridge start/create RPC (at most `5m`) |
 
 `waystation-connector dsh-bridge release` hands the DSH Desktop rendezvous back
-to its previous owner.
+to its previous owner. The bridge supports Stop through the protocol-2.x
+`interruptSession` RPC, so the Harness advertises `interrupt` when the probed
+bridge does; an accepted bridge turn stays active until the native session
+settles or a 30-minute timeout expires, and a failed interrupt returns a
+mapped error without clearing the pending turn. DSH Web-owned sessions persist
+their ownership and fail closed when DSH Web is unavailable instead of falling
+back to the CLI or bridge.
 
 ### Server URL precedence
 
@@ -296,6 +322,22 @@ Pairing persists the URL, so a paired machine only needs
 `waystation-connector run`. To move it to another server, pair again with
 `--server` and `--force`. `http://` connects over `ws://`, `https://` over
 `wss://`; TLS uses the system trust store.
+
+The stored token is bound to the `serverUrl` recorded beside it in
+`state.json`:
+
+- when the server is explicit (`--server` or `WAYSTATION_SERVER_URL`, even when
+  it names the built-in default), a `state.json` that contains a token but no
+  `serverUrl` is refused with an origin-unknown error unless `--token` or
+  `--pair-code` supplies a replacement;
+- a token whose recorded `serverUrl` differs from the resolved server is refused
+  rather than presented to that server;
+- an unpinned run (no explicit server) may still use an origin-less legacy token
+  with the built-in default, but does not rewrite `state.json` to claim an
+  origin;
+- pairing itself persists the explicit `serverUrl`; loading before a pairing
+  attempt does not rewrite the old token's origin, and `doctor` reports
+  `token_origin_mismatch` for the same conditions.
 
 ### Services
 
@@ -318,7 +360,7 @@ Pairing persists the URL, so a paired machine only needs
 | ACP | the configured agent command, run with the configured `env` |
 
 The Connector never stores these credentials; it passes its process environment
-to the agent CLIs.
+to the agent CLIs after removing every `WAYSTATION_*` control-plane variable.
 
 ### ACP configuration
 
@@ -386,9 +428,12 @@ The first-run server URL is also build-time configuration
 packages point at the hosted instance; a fork sets the variable to its own
 server, and the value is never a secret. Users can override it at any time on
 the Connect screen (**Change server**), and the choice is stored in the
-WebView's local storage. Android accepts cleartext `http://` for LAN/loopback
-servers; use HTTPS beyond a trusted network. See [Desktop app](desktop.md) and
-[Android app](android.md).
+WebView's local storage. The Android build rejects cleartext traffic by default
+except for `localhost`/`127.0.0.1` servers and the app-local `tauri.localhost`
+asset origin (not `::1` or other loopback aliases); the Connect screen accepts
+`http://` only for `localhost`/`127.0.0.1` and requires `https://` for every
+other server (bare LAN hosts default to https). See
+[Desktop app](desktop.md) and [Android app](android.md).
 
 ## While the agent is busy
 
