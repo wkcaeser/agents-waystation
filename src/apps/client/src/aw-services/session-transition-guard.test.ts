@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { isNewSessionControlLabel } from './new-session-guard'
+import { isNewSessionControlLabel, sessionIdFromRowKey } from './session-transition-guard'
 
-describe('new session transition guard', () => {
+describe('session transition guard', () => {
   it('matches every known new-session control label', () => {
     expect(isNewSessionControlLabel('新建会话')).toBe(true)
     expect(isNewSessionControlLabel('新会话')).toBe(true)
@@ -18,5 +18,14 @@ describe('new session transition guard', () => {
     expect(isNewSessionControlLabel('搜索会话')).toBe(false)
     expect(isNewSessionControlLabel('新建会话并发送')).toBe(false)
     expect(isNewSessionControlLabel('New session settings')).toBe(false)
+  })
+
+  it('extracts the destination session id from sidebar row keys', () => {
+    expect(sessionIdFromRowKey('session:5b3bf255-e48a-55ed-b8d0-79150da6998f')).toBe(
+      '5b3bf255-e48a-55ed-b8d0-79150da6998f',
+    )
+    expect(sessionIdFromRowKey('workspace:aw:/home/ubuntu/projects')).toBe('')
+    expect(sessionIdFromRowKey(null)).toBe('')
+    expect(sessionIdFromRowKey('session:')).toBe('')
   })
 })
