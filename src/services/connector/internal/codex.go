@@ -738,21 +738,21 @@ func codexSyntheticUserPrompt(text string) bool {
 }
 
 // sanitizeCodexAssistantText reduces Codex automation wrappers to their
-// user-visible message and removes ::inbox-item remark directives.
+// user-visible text and removes ::inbox-item remark directives. Heartbeat
+// blocks may be leading or trailing (or multiple); surrounding report text is
+// kept without appending the embedded message a second time.
 func sanitizeCodexAssistantText(text string) (string, bool) {
-	trimmed := strings.TrimSpace(text)
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "<heartbeat") {
-		openEnd := strings.IndexByte(trimmed, '>')
-		if openEnd < 0 {
-			return "", false
+	remaining, inners, found := codexExtractHeartbeatBlocks(text)
+	if found {
+		outside := strings.TrimSpace(remaining)
+		if outside != "" {
+			cleaned := stripCodexInboxDirectives(outside)
+			return cleaned, strings.TrimSpace(cleaned) != ""
 		}
-		closeRel := strings.Index(strings.ToLower(trimmed[openEnd+1:]), "</heartbeat>")
-		if closeRel < 0 {
-			return "", false
+		var messages []string
+		for _, inner := range inners {
+			messages = append(messages, codexHeartbeatMessages(inner)...)
 		}
-		inner := trimmed[openEnd+1 : openEnd+1+closeRel]
-		messages := codexHeartbeatMessages(inner)
 		if len(messages) == 0 {
 			return "", false
 		}
@@ -767,6 +767,48 @@ func sanitizeCodexAssistantText(text string) (string, bool) {
 		return stripCodexInboxDirectives(text), true
 	}
 	return text, true
+}
+
+// codexExtractHeartbeatBlocks removes every complete
+// <heartbeat...>...</heartbeat> block (case-insensitive) and returns the
+// remaining text plus each block's inner content. A literal "<heartbeat" with
+// no closing tag is left untouched as ordinary text.
+func codexExtractHeartbeatBlocks(text string) (string, []string, bool) {
+	lower := strings.ToLower(text)
+	var remaining strings.Builder
+	inners := []string{}
+	found := false
+	search := 0
+	for search < len(text) {
+		rel := strings.Index(lower[search:], "<heartbeat")
+		if rel < 0 {
+			remaining.WriteString(text[search:])
+			break
+		}
+		start := search + rel
+		openEndRel := strings.IndexByte(lower[start:], '>')
+		if openEndRel < 0 {
+			remaining.WriteString(text[search:])
+			break
+		}
+		openEnd := start + openEndRel
+		closeRel := strings.Index(lower[openEnd+1:], "</heartbeat>")
+		if closeRel < 0 {
+			// Not a balanced heartbeat block: preserve the literal text and keep
+			// scanning after this opening prefix.
+			next := start + len("<heartbeat")
+			remaining.WriteString(text[search:next])
+			search = next
+			continue
+		}
+		closeStart := openEnd + 1 + closeRel
+		closeEnd := closeStart + len("</heartbeat>")
+		remaining.WriteString(text[search:start])
+		inners = append(inners, text[openEnd+1:closeStart])
+		found = true
+		search = closeEnd
+	}
+	return remaining.String(), inners, found
 }
 
 func codexHeartbeatMessages(inner string) []string {

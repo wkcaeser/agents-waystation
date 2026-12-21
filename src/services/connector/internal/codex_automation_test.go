@@ -620,3 +620,46 @@ func TestCodexInProgressLastTurnStaysOpenWhenRunning(t *testing.T) {
 		t.Fatalf("failed native turn did not map to error: %v", eventTypes(draftEvents(drafts)))
 	}
 }
+
+func TestCodexSanitizerTrailingAndMultipleHeartbeatBlocks(t *testing.T) {
+	reportWithTrailing := "WorkBuddy report line\n<heartbeat><decision>NOTIFY</decision><message>duplicate summary</message></heartbeat>"
+	if got, ok := sanitizeCodexAssistantText(reportWithTrailing); !ok || got != "WorkBuddy report line" {
+		t.Fatalf("report + trailing heartbeat = %q ok=%v", got, ok)
+	}
+	reportWithDirective := "WorkBuddy report line\n<heartbeat><decision>NOTIFY</decision><message>ignored</message></heartbeat>\n::inbox-item{title=积分 summary=成功}"
+	if got, ok := sanitizeCodexAssistantText(reportWithDirective); !ok || got != "WorkBuddy report line" {
+		t.Fatalf("report + heartbeat + directive = %q ok=%v", got, ok)
+	}
+	leadingBlockThenReport := "<heartbeat><message>ignored</message></heartbeat>\nActual report"
+	if got, ok := sanitizeCodexAssistantText(leadingBlockThenReport); !ok || got != "Actual report" {
+		t.Fatalf("leading heartbeat + report = %q ok=%v", got, ok)
+	}
+	multipleHeartbeatOnly := "<heartbeat><message>one</message></heartbeat>\n<heartbeat><message>two</message></heartbeat>"
+	if got, ok := sanitizeCodexAssistantText(multipleHeartbeatOnly); !ok || got != "one\n\ntwo" {
+		t.Fatalf("multiple heartbeat-only blocks = %q ok=%v", got, ok)
+	}
+	multipleAroundReport := "<heartbeat><message>one</message></heartbeat>\nReport text\n<heartbeat><message>two</message></heartbeat>"
+	if got, ok := sanitizeCodexAssistantText(multipleAroundReport); !ok || got != "Report text" {
+		t.Fatalf("multiple blocks around report = %q ok=%v", got, ok)
+	}
+	literalHeartbeat := "Compare <heartbeat threshold before notifying"
+	if got, ok := sanitizeCodexAssistantText(literalHeartbeat); !ok || got != literalHeartbeat {
+		t.Fatalf("literal <heartbeat text = %q ok=%v", got, ok)
+	}
+	unclosedHeartbeat := "<heartbeat>unclosed automation wrapper"
+	if got, ok := sanitizeCodexAssistantText(unclosedHeartbeat); !ok || got != unclosedHeartbeat {
+		t.Fatalf("unclosed heartbeat text = %q ok=%v", got, ok)
+	}
+	emptyBlockWithReport := "Keep this report<heartbeat>no message</heartbeat>"
+	if got, ok := sanitizeCodexAssistantText(emptyBlockWithReport); !ok || got != "Keep this report" {
+		t.Fatalf("report + message-less heartbeat = %q ok=%v", got, ok)
+	}
+	if _, ok := sanitizeCodexAssistantText("<heartbeat><decision>NOTIFY</decision></heartbeat>"); ok {
+		t.Fatal("heartbeat block with no message must drop the item")
+	}
+	// Rollout normalization applies the same trailing-block handling.
+	item, ok := normalizeCodexItem([]byte(`{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"Report body\n<heartbeat><decision>NOTIFY</decision><message>dup</message></heartbeat>"}]}`), 1, "2026-12-18T10:00:00Z")
+	if !ok || codexMessageText(&item) != "Report body" {
+		t.Fatalf("rollout normalized trailing heartbeat = %+v ok=%v", item, ok)
+	}
+}
