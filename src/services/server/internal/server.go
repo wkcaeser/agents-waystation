@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -1371,40 +1372,45 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
-	dir := s.cfg.WebDir
-	if _, err := os.Stat(filepath.Join(dir, "index.html")); err != nil {
+	root, err := os.OpenRoot(s.cfg.WebDir)
+	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"service": "agents-waystation", "api": "/api/v1/meta", "web": "not built", "startedAt": s.started})
 		return
 	}
-	// URL paths are always slash-separated. Clean them with path.Clean (never
-	// filepath.Clean, which rewrites separators on Windows) and only convert to
-	// an OS path when joining the on-disk web root. The previous filepath.Clean
-	// made "/assets/app.js" become "\assets\app.js" on Windows, which broke the
-	// immutable cache branch and could point the join outside the web root.
+	defer root.Close()
+	index, err := root.Open("index.html")
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"service": "agents-waystation", "api": "/api/v1/meta", "web": "not built", "startedAt": s.started})
+		return
+	}
+	defer index.Close()
+	// Use slash semantics for URLs and let os.Root confine filesystem access,
+	// including symlink resolution, to the configured web directory.
 	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if rel == "" || rel == "." {
 		rel = "index.html"
 	}
-	if rel == ".." || strings.HasPrefix(rel, "../") || strings.Contains(rel, "\\") {
+	local, err := filepath.Localize(rel)
+	if err != nil || !fs.ValidPath(rel) || strings.Contains(rel, "\\") {
 		http.NotFound(w, r)
 		return
 	}
-	full := filepath.Join(dir, filepath.FromSlash(rel))
-	servedPath := rel
-	info, statErr := os.Stat(full)
-	if statErr != nil {
-		// Missing hashed/bundled static namespaces must be a real 404. Falling
-		// back to index.html here turns a missing bundle into an HTML 200 that
-		// browsers execute as a script or service worker.
-		if isStaticAssetNamespace(rel) {
+	servedPath, file := "index.html", index
+	if rel != "index.html" {
+		asset, err := root.Open(local)
+		switch {
+		case err == nil:
+			defer asset.Close()
+			servedPath, file = rel, asset
+		case errors.Is(err, fs.ErrNotExist) && !isStaticAssetNamespace(rel):
+			// Client-side route. A missing bundle must instead stay a 404.
+		default:
 			http.NotFound(w, r)
 			return
 		}
-		full = filepath.Join(dir, "index.html")
-		servedPath = "index.html"
-	} else if info.IsDir() && isStaticAssetNamespace(rel) {
-		// Do not expose directory listings (or a redirect into one) for the
-		// bundled asset namespaces.
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
@@ -1421,7 +1427,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeFile(w, r, full)
+	http.ServeContent(w, r, path.Base(servedPath), info.ModTime(), file)
 }
 
 func isStaticAssetNamespace(rel string) bool {

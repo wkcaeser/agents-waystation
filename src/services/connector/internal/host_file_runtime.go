@@ -286,36 +286,33 @@ func (r *Runtime) handleHostFile(ctx context.Context, peer *wsPeer, requestID st
 		return
 	}
 	offset := request.GetOffset()
-	if offset > uint64(info.Size()) {
+	if info.Size() < 0 || offset > uint64(info.Size()) {
 		result.ErrorCode, result.ErrorMessage = "file_range", "offset is past end of file"
 		peer.enqueue(&waystationv2.ConnectorFrame{RequestId: requestID, Body: &waystationv2.ConnectorFrame_HostFile{HostFile: result}})
 		return
 	}
-	limit := int(request.GetMaxBytes())
-	if limit <= 0 || limit > maxHostFileChunk {
+	limit := int64(request.GetMaxBytes())
+	if limit == 0 || limit > maxHostFileChunk {
 		limit = maxHostFileChunk
 	}
-	remaining := info.Size() - int64(offset)
-	if int64(limit) > remaining {
-		limit = int(remaining)
-	}
+	limit = min(limit, info.Size()-int64(offset))
 	if _, err := file.Seek(int64(offset), io.SeekStart); err != nil {
 		result.ErrorCode, result.ErrorMessage = "file_read_failed", err.Error()
 		peer.enqueue(&waystationv2.ConnectorFrame{RequestId: requestID, Body: &waystationv2.ConnectorFrame_HostFile{HostFile: result}})
 		return
 	}
-	buf := make([]byte, limit)
-	n, readErr := io.ReadFull(file, buf)
-	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+	// Grow the result only from bytes actually read; never preallocate from
+	// a request field. The reader enforces the upper bound even if the file grows.
+	buf, readErr := io.ReadAll(io.LimitReader(file, limit))
+	if readErr != nil {
 		result.ErrorCode, result.ErrorMessage = "file_read_failed", readErr.Error()
 		peer.enqueue(&waystationv2.ConnectorFrame{RequestId: requestID, Body: &waystationv2.ConnectorFrame_HostFile{HostFile: result}})
 		return
 	}
-	buf = buf[:n]
 	result.Data = buf
 	result.Offset = offset
 	result.Size = uint64(info.Size())
-	result.Eof = offset+uint64(n) >= uint64(info.Size())
+	result.Eof = offset+uint64(len(buf)) >= uint64(info.Size())
 	result.Name = filepath.Base(cleanPath)
 	if media := mime.TypeByExtension(filepath.Ext(cleanPath)); media != "" {
 		result.Mime = media

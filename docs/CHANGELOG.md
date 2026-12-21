@@ -17,6 +17,14 @@ No unreleased entries yet.
 
 [Downloads, upgrade instructions and known limitations](releases/v0.1.2.md)
 
+### 2026-12-21 — File serving and verification mail
+
+- The Server confines static file access to the web root even when resolving
+  symlinks. The Connector bounds download reads without reserving memory from a
+  request's declared size.
+- Verification mail keeps the recipient in the SMTP envelope and encodes the
+  text body separately from its headers.
+
 ### 2026-12-21 — Keep newer conversation state during navigation and reconnect
 
 - **Connector recovery.** Restarting between history replay chunks no longer

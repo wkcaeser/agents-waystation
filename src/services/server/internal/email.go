@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -190,7 +191,7 @@ func (d *smtpEmailDelivery) SendVerification(ctx context.Context, to, link strin
 	if err != nil || recipient.Address == "" {
 		return fmt.Errorf("%w: invalid recipient", errEmailDelivery)
 	}
-	message, err := verificationMessage(d.endpoint.from, recipient, link, time.Now().UTC())
+	message, err := verificationMessage(d.endpoint.from, link, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("%w: %v", errEmailDelivery, err)
 	}
@@ -249,9 +250,9 @@ func (d *smtpEmailDelivery) SendVerification(ctx context.Context, to, link strin
 	return nil
 }
 
-func verificationMessage(from, to *mail.Address, link string, now time.Time) ([]byte, error) {
-	if from == nil || to == nil || from.Address == "" || to.Address == "" {
-		return nil, errors.New("from and to addresses are required")
+func verificationMessage(from *mail.Address, link string, now time.Time) ([]byte, error) {
+	if from == nil || from.Address == "" {
+		return nil, errors.New("from address is required")
 	}
 	if strings.ContainsAny(link, "\r\n") {
 		return nil, errors.New("verification link contains a line break")
@@ -260,15 +261,25 @@ func verificationMessage(from, to *mail.Address, link string, now time.Time) ([]
 		"Open this link to finish verification:\r\n\r\n" + link + "\r\n\r\n" +
 		"This link expires in 24 hours and can only be used once.\r\n" +
 		"If you did not create this account, you can ignore this message.\r\n"
+	// Keep the recipient only in the SMTP envelope. Encode the body as MIME
+	// base64 so body data cannot alter the message headers or line framing.
 	message := "From: " + from.String() + "\r\n" +
-		"To: " + to.String() + "\r\n" +
+		"To: undisclosed-recipients:;\r\n" +
 		"Subject: Verify your Agents Waystation email\r\n" +
 		"Date: " + now.Format(time.RFC1123Z) + "\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=UTF-8\r\n" +
-		"Content-Transfer-Encoding: 8bit\r\n" +
-		"\r\n" + body
-	return []byte(message), nil
+		"Content-Transfer-Encoding: base64\r\n\r\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(body))
+	var out strings.Builder
+	out.WriteString(message)
+	for len(encoded) > 0 {
+		n := min(len(encoded), 76)
+		out.WriteString(encoded[:n])
+		out.WriteString("\r\n")
+		encoded = encoded[n:]
+	}
+	return []byte(out.String()), nil
 }
 
 func normalizeEmail(raw string) (string, error) {

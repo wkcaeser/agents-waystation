@@ -97,6 +97,23 @@ func TestStaticMissingAssetNamespacesReturn404(t *testing.T) {
 	}
 }
 
+func TestStaticRootRejectsExternalSymlink(t *testing.T) {
+	dir := newStaticFixture(t)
+	outside := filepath.Join(t.TempDir(), "test-file.txt")
+	if err := os.WriteFile(outside, []byte("private fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "assets", "test-file.txt")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	server := &Server{cfg: Config{WebDir: dir}}
+	recorder := httptest.NewRecorder()
+	server.handleStatic(recorder, httptest.NewRequest(http.MethodGet, "/assets/test-file.txt", nil))
+	if recorder.Code != http.StatusNotFound || strings.Contains(recorder.Body.String(), "private fixture") {
+		t.Fatalf("external symlink returned unexpected response: %d", recorder.Code)
+	}
+}
+
 func TestStaticDoesNotSwallowAPI(t *testing.T) {
 	server := &Server{cfg: Config{WebDir: newStaticFixture(t)}}
 	recorder := httptest.NewRecorder()

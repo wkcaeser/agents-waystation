@@ -910,6 +910,10 @@ disables pruning). There is no separate audit export job.
 
 - The Server never runs agent processes; the Connector does, with the
   permissions of its OS user.
+- The Server serves regular static files through the configured web root,
+  without following symlinks outside it. Verification emails encode the body
+  separately from the headers and use the SMTP envelope for the recipient.
+- Host downloads grow the response only from bytes read within the chunk limit.
 - Connector file access is limited to configured workspace roots and the
   selected session's working directory, enforced with symlink-safe `os.Root`
   containment. The batch file stat request has no session id and uses workspace
