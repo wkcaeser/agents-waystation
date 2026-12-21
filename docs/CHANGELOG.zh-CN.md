@@ -8,6 +8,17 @@
 
 ## 未发布
 
+### 2026-12-21 — Codex 自动化输入与 DSH 流式步骤对齐
+
+- **Codex 自动化触发输入。** 顶层 rollout `response_item` 中以 `<external_automation_run` 或 `<heartbeat` 开头的
+  用户消息会捕获为 `automation_input` 条目，仅携带自动化名称/ID 元数据（`Automation:`、`Automation ID:`、`<automation_id>`）；
+  原始指令不存储也不渲染。转换器在助手/工具事件前输出标记为 `自动化任务：<干净线程名>` 的用户/消息输入气泡
+  （依次回退到 `automationName`、`automationId`、`自动化任务`），若该回合已有真实 `UserMessage` 则跳过。
+  Codex 缓存规范化升级为 `native-turns-titles-automation-v2`，使既有会话重新解析并刷新。
+- **DSH 流式步骤身份。** `dshStreamDurableTurnKey` 从持久转换推导流式回合键：存在原生回合的 `turn_start` 时使用
+  `native-turn:<n>`，否则使用位置回退 `turn:<n>`。临时的 `assistant/delta` 步骤 ID 现在与持久的 `step/start` 及助手结算 ID 一致，
+  避免 DSH 完成回合折叠时出现幽灵步骤和隐藏最终答复。受影响的既有 DSH 窗口会被重新物化并丢弃过期 delta。
+
 ### 2026-12-21 — Codex 原生回合与自动化显示修复
 
 - **原生回合边界。** Codex rollout 解析器捕获 `event_msg` 的 `task_started`、`task_complete`、`turn_aborted`

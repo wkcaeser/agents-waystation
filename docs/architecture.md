@@ -469,6 +469,14 @@ readable error message for a failed model turn (for example `429 RATE_LIMIT`),
 and opens a new turn for a synthetic continuation that has no human user
 message. An actively running native turn stays open across a scan.
 
+DSH live streaming derives provisional `assistant/delta` step ids from the
+durable turn key: `native-turn:<n>` when the turn was opened by a `turn_start`
+boundary with a native turn, otherwise the positional `turn:<n>` fallback.
+Transient deltas therefore match the durable `step/start` and assistant
+settlement ids, avoiding phantom steps and hidden final answers in
+completed-turn folding; existing affected DSH windows are rematerialized and
+stale transient deltas dropped.
+
 For Codex, rollout `event_msg` `task_started`, `task_complete` and
 `turn_aborted` markers (with `turn_id` and started/completed timestamps) plus
 per-item `turn_id` are authoritative; the SQLite history fallback reads
@@ -478,6 +486,15 @@ per-item `turn_id` are authoritative; the SQLite history fallback reads
 open, and falls back to the legacy positional fold only when turn metadata is
 absent. Interrupted user turns therefore stay separate from later automation
 or heartbeat runs instead of merging into one long turn.
+
+Top-level rollout `response_item` user messages beginning with
+`<external_automation_run` or `<heartbeat` are captured as `automation_input`
+items carrying only automation name/ID metadata (`Automation:`,
+`Automation ID:` or `<automation_id>`); raw instructions are not stored or
+rendered. The converter emits a user/message input bubble labeled
+`自动化任务：<clean thread name>` before assistant/tool events, falling back
+through `automationName`, `automationId`, then `自动化任务`, and skips it when
+the turn also has a real `UserMessage`.
 
 Codex display normalization removes every complete
 `<heartbeat>...</heartbeat>` block anywhere in assistant text (leading,
@@ -491,7 +508,7 @@ quoted-string awareness, and synthetic user prompts (`<external_automation_run>`
 and SQLite paths. User messages with an attachment preamble containing a
 `## My request:` marker are reduced to the trimmed request text (LF or CRLF),
 while text without the marker is left untouched. Automation threads remain visible as conversations with clean
-titles and message text rather than merging into user chat. Scan summaries,
+titles, the labeled automation input and cleaned message text rather than merging into user chat. Scan summaries,
 SQLite discovery and SQLite history use `state_5.sqlite` `threads.name` (or a
 non-synthetic `first_user_message`) when the raw title is empty, a
 heartbeat/automation prompt or a generic `Codex session …` fallback, while
@@ -504,8 +521,9 @@ ordinals remain in place so newly inserted turn boundaries and generated items
 sort ahead of the events they delimit instead of folding a continuation turn
 into the previous turn. For Codex the cache also persists session
 `native_turns_json` and item `turn_id`; the one-time
-`native-turns-titles-v1` normalization clears cached Codex offsets/items so
-existing sessions are re-parsed and refreshed or rematerialized as needed.
+`native-turns-titles-automation-v2` normalization clears cached Codex
+offsets/items so existing sessions (including automation inputs) are
+re-parsed and refreshed or rematerialized as needed.
 
 DSH Web is the optional loopback driver for the DSH Native Store. It exchanges
 the DSH Web launch token from `web.log` for an API cookie, reads the model

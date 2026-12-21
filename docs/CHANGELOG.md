@@ -11,6 +11,26 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-21 — Codex automation input and DSH live step alignment
+
+- **Codex automation trigger input.** Top-level rollout `response_item` user
+  messages starting with `<external_automation_run` or `<heartbeat` are
+  captured as `automation_input` items carrying only automation name/ID
+  metadata (`Automation:`, `Automation ID:`, `<automation_id>`); raw
+  instructions are not stored or rendered. The converter emits a user/message
+  input bubble labeled `自动化任务：<clean thread name>` (falling back through
+  `automationName`, `automationId`, then `自动化任务`) before assistant/tool
+  events, and skips it when the turn has a real `UserMessage`. Codex cache
+  normalization bumps to `native-turns-titles-automation-v2` so existing
+  sessions are re-parsed and refreshed.
+- **DSH live stream step identity.** `dshStreamDurableTurnKey` derives the
+  streaming turn key from the durable conversion: `native-turn:<n>` when a
+  `turn_start` carries a native turn, otherwise the positional `turn:<n>`
+  fallback. Provisional `assistant/delta` step ids now match the durable
+  `step/start` and assistant settlement ids, preventing phantom steps and
+  hidden final answers in DSH completed-turn folding. Existing affected DSH
+  windows are rematerialized and stale deltas dropped.
+
 ### 2026-12-21 — Codex native turns and automation display
 
 - **Native turn boundaries.** The Codex rollout parser captures `event_msg`
