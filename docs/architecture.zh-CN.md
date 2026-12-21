@@ -173,11 +173,15 @@ Android 应用仅用于查看和控制。
   与 `/s/<id>` 同步，并规范化旧别名。待处理的深链只会被 2 秒意图窗口内发生在侧边栏容器中的会话/工作区控件上的真实用户手势取代，
   用户主动新建草稿会取消正在打开的深链并清理 `/s/<id>`；选择被清空时不会写入会话 URL。
   对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
-- 已知新建会话控件（`新建会话`、`新会话`、`new session`/`chat`/`conversation`，以及工作区行中的变体）会在执行原版动作前被拦截：
-  页面先绘制带 `正在打开新会话… / Opening a new session…` 提示药丸的全屏点击阻断过渡守卫，模糊旧输入区/IME 焦点，
-  并在两帧后再重放原按钮点击。守卫会在同步 React/DOM 切换期间阻止点击落到仍可见的旧页面（包括文件下载卡片），
-  并在活动 `[data-conversation-session]` 变化后清除（4 秒兜底）。该时序/竞态问题并非 Android 专属，但在较慢的
-  Android WebView 上更容易触发。
+- 会话切换守卫（`src/apps/client/src/aw-services/session-transition-guard.ts`，由 `installSessionTransitionGuard` 安装）
+  拦截已知新建会话控件（`新建会话`、`新会话`、`new session`/`chat`/`conversation` 及工作区行变体）、
+  侧边栏会话树行（`[data-row-key^="session:"]`，跳过已选行以及操作菜单或按钮等行内控件上的点击，并从行 key 取得已知目标 ID），
+  以及搜索结果会话行（带 `searchResult` 类且无 row key 的 `role="treeitem"`，不暴露目标 ID）。
+  它先绘制带提示药丸的全屏点击阻断守卫（新建会话显示 `正在打开新会话… / Opening a new session…`，切换显示
+  `正在切换会话… / Switching session…`），模糊旧输入区/IME 焦点，并在两帧后重放原点击。守卫在同步 React/DOM 切换期间
+  阻止点击落到仍可见的旧页面（包括文件下载卡片），并在活动 `[data-conversation-session]` 变化后清除。
+  新建会话与侧边栏目标 4 秒兜底；搜索结果切换还会在结果行消失（例如选择当前会话关闭搜索）或 1.5 秒后清除。
+  该时序/竞态问题并非 Android 专属，但在较慢 Android WebView 上更容易触发。
 - 认证恢复为三态：只有确认的 401/403（或缺少凭据）才算认证拒绝；网络失败、超时、5xx 和 429 会让会话保持“未验证”并返回可重试的
   `auth_unverified`，不会跳转登录页。认证 HTTP 探测和刷新各限时 8 秒，认证恢复校验（`ensureAuth` + `me`）有一个 8 秒总期限；连接准备（`beforeConnect` 和设备身份）只有一个 20 秒总期限，
   失败的初始/建连前连接从 1 秒到 30 秒退避重试。每个 401 周期只发一次刷新 POST，其结果复用 1 秒；并发 `connect()`

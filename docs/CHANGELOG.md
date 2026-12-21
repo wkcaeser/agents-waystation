@@ -11,19 +11,31 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
-### 2026-12-21 — New-session transition guard
+### 2026-12-21 — Session transition guard
 
-- Known new-session controls (`新建会话`, `新会话`, `new session`/`chat`/
-  `conversation`, including workspace-row variants) are intercepted before the
-  stock action. A full-screen click-blocking transition guard with a subtle
-  `正在打开新会话… / Opening a new session…` pill is painted, the old
-  composer/IME focus is blurred, and the original button click is replayed
-  after two animation frames once the guard is visible. The guard blocks taps
-  from reaching the still-visible old page (including file download cards)
-  while the synchronous React/DOM switch is in progress and clears as soon as
-  the active `[data-conversation-session]` changes, with a 4-second fallback.
-  This fixes a timing/race that is not Android-only but is much easier to hit
-  on slower Android WebViews.
+- The new-session guard is generalized to session switching in
+  `session-transition-guard.ts` (installed via
+  `installSessionTransitionGuard`): besides known new-session controls
+  (`新建会话`, `新会话`, `new session`/`chat`/`conversation`, including
+  workspace-row variants), it intercepts sidebar session-tree rows
+  (`[data-row-key^="session:"]`) except already-selected rows and clicks on
+  inner controls (action menus, buttons), using the row key as the known
+  destination id. It also intercepts search-result session rows
+  (`role="treeitem"` with a `searchResult` class and no row key), which expose
+  no destination id.
+- Every intercepted flow paints a full-screen click-blocking transition guard
+  before the stock action, blurs the outgoing composer/IME focus, and replays
+  the original click after two animation frames. New-session actions show
+  `正在打开新会话… / Opening a new session…`; session switches show
+  `正在切换会话… / Switching session…`. The guard blocks taps from reaching
+  the still-visible outgoing page (including file download cards) during the
+  synchronous React/DOM switch and clears when the active
+  `[data-conversation-session]` changes. Known-destination flows (new-session
+  and sidebar rows) fall back after 4 seconds; search-result switches clear
+  when the conversation changes, the result row disappears (for example
+  selecting the current session closes search), or after 1.5 seconds. This
+  timing/race is not Android-only but is much easier to hit on slower Android
+  WebViews.
 
 ### 2026-12-21 — Codex automation input and DSH live step alignment
 

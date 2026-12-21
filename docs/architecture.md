@@ -272,17 +272,25 @@ viewer/controller only.
   selection is handled without writing a session URL.
   Dialogs trap focus, close on Escape and restore focus; file paths and host
   rows are keyboard operable.
-- Known new-session controls (`新建会话`, `新会话`, `new session`/`chat`/
-  `conversation`, including workspace-row variants) are intercepted before the
-  stock action: a full-screen click-blocking transition guard with a subtle
-  `正在打开新会话… / Opening a new session…` pill is painted, the old
-  composer/IME focus is blurred, and the original button click is replayed
-  after two animation frames. The guard blocks taps from reaching the
-  still-visible old page (including file download cards) while the synchronous
-  React/DOM switch is pending and clears when the active
-  `[data-conversation-session]` changes, with a 4-second fallback. This
-  timing/race is not Android-only but is much easier to hit on slower Android
-  WebViews.
+- The session transition guard (`src/apps/client/src/aw-services/session-transition-guard.ts`,
+  installed via `installSessionTransitionGuard`) intercepts known new-session
+  controls (`新建会话`, `新会话`, `new session`/`chat`/`conversation`, including
+  workspace-row variants), sidebar session-tree rows
+  (`[data-row-key^="session:"]`, skipping already-selected rows and clicks on
+  inner controls such as action menus or buttons, using the row key as the
+  known destination id), and search-result session rows (`role="treeitem"`
+  with a `searchResult` class and no row key, which expose no destination id).
+  It paints a full-screen click-blocking guard with a subtle hint
+  (`正在打开新会话… / Opening a new session…` for new sessions,
+  `正在切换会话… / Switching session…` for switches), blurs the outgoing
+  composer/IME focus, and replays the original click after two animation
+  frames. The guard blocks taps from reaching the still-visible outgoing page
+  (including file download cards) while the synchronous React/DOM switch is
+  pending and clears when the active `[data-conversation-session]` changes.
+  New-session and sidebar targets fall back after 4 seconds; search-result
+  switches also clear when the result row disappears (for example selecting
+  the current session closes search) or after 1.5 seconds. This timing/race is
+  not Android-only but is much easier to hit on slower Android WebViews.
 - Auth recovery is tri-state: only a confirmed 401/403 (or missing credential)
   is an auth rejection; network failure, timeout, 5xx and 429 leave the session
   unverified with the retryable `auth_unverified` code and never redirect to
