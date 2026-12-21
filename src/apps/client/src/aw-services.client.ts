@@ -38,6 +38,7 @@ import { installFilePreviewLinks, installSidebarRightFileBridge, setActiveSessio
 import { createHarnessFooter, createHarnessPicker } from './aw-services/harness-picker'
 import { mountHostsPanel } from './aw-services/hosts-panel'
 import { createDirectoryPicker } from './aw-services/misc'
+import { installNewSessionGuard } from './aw-services/new-session-guard'
 import type { PluginContext } from './aw-services/types'
 import { createQuestionSheetStore, mountQuestionSheet } from './aw-services/question-sheet'
 import type { AwQuestionNoticeView } from './aw-services/question-types'
@@ -65,6 +66,7 @@ async function apply(ctx: PluginContext): Promise<void> {
     installComposerLayoutStyles()
     installHostMonitorStyles()
     installSelectionStyles()
+    installNewSessionGuard()
     installFilePreviewLinks()
     installSidebarRightFileBridge(ctx)
     const client = createAwClient()
