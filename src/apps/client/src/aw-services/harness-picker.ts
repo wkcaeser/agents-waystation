@@ -8,6 +8,11 @@ import { modelPickerGroups, modelPickerLabel } from '../model-picker'
 import type { AwSessionsService } from '../services/aw-sessions-contract'
 import { HARNESS_LABELS } from './brand'
 import { harnessTargets, loadHarnessTargets, refreshHarnessCatalogs, rememberNewSessionSelection, rememberNewSessionTarget, savedNewSessionSelection } from './harness-targets'
+import {
+  activatePickerHistoryGuard,
+  armPickerHistoryRewind,
+  clearPickerHistoryRewind,
+} from './picker-history'
 import { selectionIcon } from './selection'
 import type { SelectionView } from './selection'
 import type { createAwClient } from '../services/aw-client'
@@ -70,24 +75,34 @@ export function createHarnessPicker(
     const sessionIdRef = useRef(sessionId)
     const selectionOpenRef = useRef(false)
     const historyGuardRef = useRef(false)
+    const historyEntryReleaseRef = useRef<(() => void) | null>(null)
     const suppressPopstateRef = useRef(false)
     const suppressTimerRef = useRef<number | null>(null)
     const pickerUrlRef = useRef('')
     selectionOpenRef.current = selectionOpen
+    const releaseHistoryEntry = (): void => {
+      historyGuardRef.current = false
+      const release = historyEntryReleaseRef.current
+      historyEntryReleaseRef.current = null
+      release?.()
+    }
     const releaseHistoryGuard = (): void => {
       if (!historyGuardRef.current || typeof window === 'undefined') return
-      historyGuardRef.current = false
+      releaseHistoryEntry()
+      armPickerHistoryRewind()
       suppressPopstateRef.current = true
       try {
         window.history.back()
       } catch {
         suppressPopstateRef.current = false
+        clearPickerHistoryRewind()
         return
       }
       if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current)
       suppressTimerRef.current = window.setTimeout(() => {
         suppressPopstateRef.current = false
         suppressTimerRef.current = null
+        clearPickerHistoryRewind()
       }, 1200)
     }
     const row = sessionId === null ? undefined : sessionList.byId[sessionId]
@@ -134,7 +149,7 @@ export function createHarnessPicker(
     useEffect(() => {
       if (sessionIdRef.current === sessionId) return
       sessionIdRef.current = sessionId
-      historyGuardRef.current = false
+      releaseHistoryEntry()
       setSelectionOpen(false)
       setSelectionView('main')
       setModelQuery('')
@@ -154,16 +169,17 @@ export function createHarnessPicker(
             window.clearTimeout(suppressTimerRef.current)
             suppressTimerRef.current = null
           }
+          clearPickerHistoryRewind()
           event.stopImmediatePropagation()
           return
         }
         if (!historyGuardRef.current) return
         const currentUrl = window.location.pathname + window.location.search + window.location.hash
         if (currentUrl !== pickerUrlRef.current) {
-          historyGuardRef.current = false
+          releaseHistoryEntry()
           return
         }
-        historyGuardRef.current = false
+        releaseHistoryEntry()
         if (!selectionOpenRef.current) return
         event.stopImmediatePropagation()
         setSelectionOpen(false)
@@ -179,6 +195,9 @@ export function createHarnessPicker(
           window.clearTimeout(suppressTimerRef.current)
           suppressTimerRef.current = null
         }
+        historyEntryReleaseRef.current?.()
+        historyEntryReleaseRef.current = null
+        historyGuardRef.current = false
       }
     }, [])
     useEffect(() => {
@@ -402,6 +421,8 @@ export function createHarnessPicker(
           )
           pickerUrlRef.current = window.location.pathname + window.location.search + window.location.hash
           historyGuardRef.current = true
+          historyEntryReleaseRef.current?.()
+          historyEntryReleaseRef.current = activatePickerHistoryGuard()
         } catch {
           historyGuardRef.current = false
         }

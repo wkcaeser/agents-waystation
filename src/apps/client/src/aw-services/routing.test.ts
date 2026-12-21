@@ -7,6 +7,11 @@ import {
   sessionPath,
   sessionRouteUrl,
 } from './route-helpers'
+import {
+  activatePickerHistoryGuard,
+  armPickerHistoryRewind,
+  resetPickerHistoryGuardForTests,
+} from './picker-history'
 import { startRouteSync } from './route-sync'
 
 function publishActive(): () => void {
@@ -135,6 +140,7 @@ const sidebarSearchInputTarget = intentTarget({ sidebar: true, input: true })
 afterEach(() => {
   vi.unstubAllGlobals()
   setActiveSession(null)
+  resetPickerHistoryGuardForTests()
 })
 
 describe('pure session route helpers', () => {
@@ -412,6 +418,122 @@ describe('startRouteSync: stock selection ↔ URL', () => {
     expect(workspace.openSession).not.toHaveBeenCalled()
     expect(browser.location.pathname).toBe('/')
     expect(getActiveSession()).toBeNull()
+    handle.dispose()
+  })
+
+  it('clears the previous session URL when a draft is selected without a pending route', async () => {
+    const selection = fakeSelection('A')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/A?x=1#h')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: async (id: string) => id,
+    })
+    await flush()
+    expect(browser.location.pathname).toBe('/s/A')
+    expect(browser.entries()).toHaveLength(1)
+
+    selection.set('draft:123')
+    expect(browser.location.pathname).toBe('/')
+    expect(browser.location.search).toBe('?x=1')
+    expect(browser.location.hash).toBe('#h')
+    expect(browser.entries()).toHaveLength(1)
+    expect(getActiveSession()).toBeNull()
+    handle.dispose()
+  })
+
+  it('ignores the model-picker rewind popstate so Apply cannot revive the previous session', async () => {
+    const selection = fakeSelection('A')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/s/A')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: async (id: string) => id,
+    })
+    await flush()
+    selection.set('draft:123')
+    expect(browser.location.pathname).toBe('/')
+
+    // Picker opens: same-URL history entry + route-sync suppression guard.
+    const release = activatePickerHistoryGuard()
+    browser.window.history.pushState({ awPicker: true }, '', browser.location.pathname + browser.location.search)
+    expect(browser.entries()).toHaveLength(2)
+
+    // Picker Apply/Cancel rewinds the pushed entry; route-sync must ignore the
+    // resulting popstate while the draft remains selected.
+    armPickerHistoryRewind()
+    release()
+    browser.back()
+    await flush()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(workspace.clearMain).not.toHaveBeenCalled()
+    expect(selection.getSnapshot().sessionId).toBe('draft:123')
+    expect(browser.location.pathname).toBe('/')
+    handle.dispose()
+  })
+
+  it('keeps an active draft when popstate lands on / without a picker guard', async () => {
+    const selection = fakeSelection('draft:123')
+    const workspace = {
+      selection,
+      openSession: vi.fn(),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: async (id: string) => id,
+    })
+    await flush()
+    browser.dispatchPopState()
+    await flush()
+    expect(workspace.clearMain).not.toHaveBeenCalled()
+    expect(selection.getSnapshot().sessionId).toBe('draft:123')
+    handle.dispose()
+  })
+
+  it('does not open a URL session while the picker history entry is active', async () => {
+    const selection = fakeSelection('A')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+    }
+    const browser = fakeBrowser('/s/A')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    const handle = startRouteSync({
+      getWorkspace: () => workspace,
+      publish: publishActive(),
+      fetchCanonical: async (id: string) => id,
+    })
+    await flush()
+    workspace.openSession.mockClear()
+    const release = activatePickerHistoryGuard()
+    browser.location.pathname = '/s/B'
+    browser.dispatchPopState()
+    await flush()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    release()
+    browser.dispatchPopState()
+    await flush()
+    expect(workspace.openSession).toHaveBeenCalledWith('B')
     handle.dispose()
   })
 

@@ -5,6 +5,7 @@
  * `publishRoute` callback in production.
  */
 import { parseSessionId, planSessionRoute, sessionPath, sessionRouteUrl } from './route-helpers'
+import { isPickerHistoryNavigationGuarded } from './picker-history'
 
 /* ------------------------------------------------------------------ */
 /* Active-session ↔ URL sync                                           */
@@ -235,6 +236,9 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
         return
       }
     } else if (isDraft) {
+      // The picker's history guard and a browser refresh must not revive the
+      // session that was open before this ephemeral draft was started.
+      if (parseSessionId(loc.pathname) !== null) historyWrite('replace', '/')
       return
     }
     const plan = planSessionRoute(loc.pathname, next)
@@ -247,9 +251,19 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
 
   const onPopState = (): void => {
     if (disposed) return
+    // The harness/model picker has its own same-URL history entry. Its Back
+    // gesture and its UI-close rewind belong to the picker, not to route
+    // navigation; reacting here would reopen the previous session (or clear a
+    // new-session draft) behind the sheet.
+    if (isPickerHistoryNavigationGuarded()) return
     const id = parseSessionId(loc.pathname)
-    publish()
     if (id === null || id === '') {
+      // `/` is the canonical URL for an ephemeral new-session draft. Popstate
+      // arriving there (for example a duplicate picker entry or browser
+      // Forward) must not clear the active draft.
+      const selection = readSelection()
+      if (selection !== null && selection.startsWith('draft:')) return
+      publish()
       pendingRoute = null
       pendingSelection = null
       openToken += 1
@@ -260,6 +274,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       }
       return
     }
+    publish()
     if (readSelection() === id) {
       pendingRoute = null
       pendingSelection = null
