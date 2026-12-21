@@ -671,6 +671,18 @@ func readCompleteJSONLines(file *os.File, start int64, consume func([]byte)) (in
 	}
 }
 
+// codexStripUserRequestWrapper removes Codex's attachment preamble when a user
+// text block carries the explicit "## My request:" marker, keeping only the
+// trimmed request text. Text without the marker is returned untouched.
+func codexStripUserRequestWrapper(text string) string {
+	const marker = "## My request:"
+	index := strings.Index(text, marker)
+	if index < 0 {
+		return text
+	}
+	return strings.TrimSpace(text[index+len(marker):])
+}
+
 func codexContentBlocks(raw json.RawMessage, role string) []map[string]any {
 	var content []codexContent
 	if err := json.Unmarshal(raw, &content); err != nil {
@@ -694,8 +706,15 @@ func codexContentBlocks(raw json.RawMessage, role string) []map[string]any {
 					blocks = append(blocks, map[string]any{"type": "text", "text": cleaned})
 					continue
 				}
-				blocks = append(blocks, map[string]any{"type": "text", "text": c.Text})
-				textParts = append(textParts, c.Text)
+				text := c.Text
+				if role == "user" {
+					text = codexStripUserRequestWrapper(text)
+					if text == "" {
+						continue
+					}
+				}
+				blocks = append(blocks, map[string]any{"type": "text", "text": text})
+				textParts = append(textParts, text)
 			}
 		case "local_image", "input_image", "image":
 			path := fileURLToPath(strings.TrimSpace(c.Path))

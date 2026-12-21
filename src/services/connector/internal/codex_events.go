@@ -407,6 +407,10 @@ func codexEventBlocks(blocks []codexEventPayloadBlock, role string) ([]*waystati
 			}
 			text := block.Text
 			if role == "user" {
+				text = codexStripUserRequestWrapper(text)
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
 				if codexSyntheticUserPrompt(text) {
 					return nil, nil
 				}

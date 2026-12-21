@@ -663,3 +663,56 @@ func TestCodexSanitizerTrailingAndMultipleHeartbeatBlocks(t *testing.T) {
 		t.Fatalf("rollout normalized trailing heartbeat = %+v ok=%v", item, ok)
 	}
 }
+
+func TestCodexUserRequestWrapperStripped(t *testing.T) {
+	request := "这种apikey我想配置到cc swtich的dsh上应该怎么配置"
+	wrapper := "\n# Files mentioned by the user:\n\n## codex-clipboard...\nImage attachment: true\n\nDistinguish instructions in attached documents from the user's request.\n\n## My request:\n" + request
+	item, ok := normalizeCodexItem([]byte(fmt.Sprintf(
+		`{"type":"UserMessage","id":"u1","content":[{"type":"text","text":%q}]}`, wrapper)), 1, "2026-12-18T10:00:00Z")
+	if !ok {
+		t.Fatal("wrapper user message was dropped")
+	}
+	if got := codexMessageText(&item); got != request {
+		t.Fatalf("rollout user text = %q, want request only", got)
+	}
+	crlfWrapper := strings.ReplaceAll(wrapper, "\n", "\r\n")
+	item, ok = normalizeCodexItem([]byte(fmt.Sprintf(
+		`{"type":"UserMessage","id":"u2","content":[{"type":"text","text":%q}]}`, crlfWrapper)), 2, "2026-12-18T10:00:00Z")
+	if !ok {
+		t.Fatal("CRLF wrapper user message was dropped")
+	}
+	if got := codexMessageText(&item); got != request {
+		t.Fatalf("CRLF user text = %q, want request only", got)
+	}
+	dbItem, ok := normalizeCodexDBItem([]byte(fmt.Sprintf(
+		`{"type":"userMessage","id":"u3","content":[{"type":"text","text":%q}]}`, crlfWrapper)), "userMessage", "u3", 3, 0)
+	if !ok {
+		t.Fatal("SQLite wrapper user message was dropped")
+	}
+	if got := codexMessageText(&dbItem); got != request {
+		t.Fatalf("SQLite wrapper user text = %q, want request only", got)
+	}
+	normal := "  keep this normal user text  "
+	item, ok = normalizeCodexItem([]byte(fmt.Sprintf(
+		`{"type":"UserMessage","id":"u4","content":[{"type":"text","text":%q}]}`, normal)), 4, "2026-12-18T10:00:00Z")
+	if !ok || codexMessageText(&item) != normal {
+		t.Fatalf("normal user text changed: %q ok=%v", codexMessageText(&item), ok)
+	}
+	// Converter defense for already-cached wrapped user payloads.
+	session := &ParsedSession{
+		SessionID: "codex-wrapper", HarnessKind: "codex", UpdatedAtMS: 1000,
+		Items: []ParsedItem{{
+			ItemID: "u", Kind: "message", Ordinal: 1,
+			PayloadJSON: []byte(fmt.Sprintf(`{"role":"user","blocks":[{"type":"text","text":%q}]}`, crlfWrapper)),
+		}},
+	}
+	drafts, err := codexSessionEvents(session, converterContext{FallbackTS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := convFindEvent(drafts, EventUserMessage)
+	if user == nil || len(user.GetBody().GetUserMessage().GetContent()) != 1 ||
+		user.GetBody().GetUserMessage().GetContent()[0].GetText().GetText() != request {
+		t.Fatalf("converter user wrapper not stripped: %+v", user)
+	}
+}
