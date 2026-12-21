@@ -11,6 +11,38 @@ for version-specific downloads and installation instructions.
 
 ## Unreleased
 
+### 2026-12-21 — Codex native turns and automation display
+
+- **Native turn boundaries.** The Codex rollout parser captures `event_msg`
+  `task_started`, `task_complete` and `turn_aborted` markers (turn id and
+  started/completed timestamps) plus per-item `turn_id`; the SQLite history
+  fallback reads `thread_turns` and `thread_items.turn_id`. The converter emits
+  explicit `turn/start`/`turn/end` per native turn, maps interrupted/aborted
+  outcomes to `aborted` and failed outcomes to `error`, and keeps an
+  in-progress running turn open. Interrupted user turns no longer merge with
+  later automation/heartbeat runs into one long turn, while logs without turn
+  metadata keep the legacy positional fold.
+- **Automation and heartbeat display sanitization.** Assistant
+  `<heartbeat>...</heartbeat>` blocks are removed wherever they appear (leading,
+  trailing, embedded or multiple, case-insensitive) while surrounding report
+  text is kept; if only heartbeat blocks remain, their `<message>` text is
+  extracted (and the item is dropped when no message remains). Literal or
+  unclosed `<heartbeat` text is left untouched. `::inbox-item{...}` remark
+  directives are stripped afterward with balanced-brace and quoted-string
+  awareness; synthetic user prompts (`<external_automation_run>`, `<heartbeat>`, `<turn_aborted>`,
+  environment/skills/permissions blocks) are filtered in both rollout and
+  SQLite paths. User messages carrying an attachment preamble with a
+  `## My request:` marker are reduced to the trimmed request text (LF or CRLF);
+  normal user text is left untouched. Automation threads remain visible as conversations with clean
+  titles and message text instead of being merged into user chat.
+- **Titles and cache refresh.** Scan summaries, SQLite discovery and SQLite
+  history prefer `state_5.sqlite` `threads.name` (or a non-synthetic
+  `first_user_message`) when the raw title is empty, a heartbeat/automation
+  prompt or a generic `Codex session …` fallback, while preserving normal
+  titles. The Connector index persists `native_turns_json` and item `turn_id`
+  and runs the `native-turns-titles-v1` cache normalization once so existing
+  Codex sessions are re-parsed and refreshed/rematerialized as needed.
+
 ### 2026-12-21 — Handoff, priming, streaming and shell follow-ups
 
 Follow-up implementation tightened ticket handoff, priming/scan coordination,

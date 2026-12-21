@@ -276,12 +276,29 @@ Connector 在发布扫描快照前应用以下规则：
 ### 原生事件投影
 
 原生存储解析器决定规范事件流；执行驱动只运行回合和报告控制状态。解析器根据稳定的原生行标识生成确定性的事件 ID，保留原生回合顺序，
-并在原生日志没有边界（如 Codex 和 ACP）时合成规范的 `turn/start`/`turn/end` 事件。DSH v4 显式记录 `turn/start` 和 `turn/end`：
+并在原生日志没有边界（如旧版 Codex 日志和 ACP）时合成规范的 `turn/start`/`turn/end` 事件。DSH v4 显式记录 `turn/start` 和 `turn/end`：
 转换器将 DSH 的 `TurnEndReason` 联合类型映射到规范的 `completed`/`aborted`/`interrupted`/`error`/`max_tokens` 原因，
 保留模型回合失败时可读的错误消息（如 `429 RATE_LIMIT`），并为没有真人用户消息的合成续接开启新回合。扫描过程中，正在运行的原生回合保持打开状态。
+Codex rollout 或 SQLite `thread_turns` 标记会变成显式原生回合边界，保留 interrupted/aborted 与 failed 结果，进行中的运行回合保持打开。
+
+Codex rollout 的 `event_msg` `task_started`、`task_complete`、`turn_aborted` 标记（带 `turn_id` 及开始/完成时间戳）和条目的
+`turn_id` 是权威来源；SQLite 历史回退读取 `thread_turns` 与 `thread_items.turn_id`。转换器为每个原生回合输出显式
+`turn/start`/`turn/end`，把 interrupted/aborted 结果映射为 `aborted`、failed 映射为 `error`，进行中的运行回合保持打开；
+仅在缺少回合元数据时回退到旧版位置折叠。因此被中断的用户回合不会与之后的自动化或心跳运行合并为一个超长回合。
+
+Codex 显示清理会移除助手文本中任意位置（开头、结尾、嵌入或多个，大小写不敏感）的完整 `<heartbeat>...</heartbeat>` 块，
+保留周围报告文本且不会重复附加内嵌消息；若只剩心跳块，则提取其中的 `<message>` 文本（没有消息时丢弃该条目），
+字面量或未闭合的 `<heartbeat` 文本会原样保留。随后按配对花括号和带引号字符串规则剥离 `::inbox-item{...}` 提示指令，
+并在 rollout 与 SQLite 两条路径过滤合成用户提示词
+（`<external_automation_run>`、`<heartbeat>`、`<turn_aborted>` 及环境/技能/权限块）。带 `## My request:` 标记的用户消息附件前言
+会缩减为去掉首尾空白的请求文本（兼容 LF/CRLF）；不含该标记的文本保持不变。自动化会话仍作为带干净标题和消息文本的
+对话显示，不并入用户聊天。扫描摘要、SQLite 发现和 SQLite 历史在原始标题为空、为心跳/自动化提示词或通用 `Codex session …`
+回退时，使用 `state_5.sqlite` 的 `threads.name`（或非合成的 `first_user_message`），同时保留正常标题。
 
 Connector 的 SQLite 缓存存储解析后每个条目的内容哈希、修订号和顺序号。全量重建 DSH 缓存时，未变化条目沿用原修订号，但不沿用原顺序号：
 保留新分配的顺序号，使新插入的回合边界和生成条目排在其划分的事件之前，避免把续接回合折叠进上一回合。
+对 Codex 还持久化会话的 `native_turns_json` 与条目的 `turn_id`；一次性的 `native-turns-titles-v1` 规范化会清除 Codex 缓存的
+偏移与条目，使既有会话被重新解析并按需刷新或重新物化。
 
 DSH Web 是 DSH 原生存储可选的环回驱动。它用 `web.log` 中的 DSH Web 启动令牌换取 API Cookie，通过 0.3 的 `models/catalog`
 Remote 读取模型目录（较旧主机回退到 `session/modelCatalog` 端点），并使用 DSH Web 会话控制器处理提示词、引导（`session/prompt`，

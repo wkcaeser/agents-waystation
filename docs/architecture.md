@@ -172,7 +172,10 @@ viewer/controller only.
   `turn/start`/`turn/end` records become canonical turn boundaries with their
   `completed`/`aborted`/`interrupted`/`error`/`max_tokens` outcome and readable
   error reason; synthetic continuation turns without a human user message open
-  their own turn. The DSH Web driver speaks the DSH Web 0.3 Typert Remote API
+  their own turn. Codex rollout or SQLite `thread_turns` markers become
+  explicit native turn boundaries with interrupted/aborted and failed
+  outcomes, while an in-progress running turn stays open. The DSH Web driver
+  speaks the DSH Web 0.3 Typert Remote API
   (`models/catalog` with a legacy `session/modelCatalog` fallback, session
   create, prompt/steer and event-stream answer waterfalls), and the local DSH
   cache rebuild keeps freshly assigned item ordinals so turn boundaries sort
@@ -459,19 +462,50 @@ The Native Store parser decides the canonical event stream; execution drivers
 only run turns and report control state. Parsers derive deterministic event ids
 from stable native row identities, preserve the native turn order and synthesize
 canonical `turn/start`/`turn/end` boundaries where the native log omits them
-(for example Codex and ACP). DSH v4 records turn/start and turn/end explicitly:
+(for example legacy Codex logs and ACP). DSH v4 records turn/start and turn/end explicitly:
 the converter maps DSH's `TurnEndReason` union onto the canonical
 `completed`/`aborted`/`interrupted`/`error`/`max_tokens` reasons, keeps the
 readable error message for a failed model turn (for example `429 RATE_LIMIT`),
 and opens a new turn for a synthetic continuation that has no human user
 message. An actively running native turn stays open across a scan.
 
+For Codex, rollout `event_msg` `task_started`, `task_complete` and
+`turn_aborted` markers (with `turn_id` and started/completed timestamps) plus
+per-item `turn_id` are authoritative; the SQLite history fallback reads
+`thread_turns` and `thread_items.turn_id`. The converter emits explicit
+`turn/start`/`turn/end` per native turn, maps interrupted/aborted outcomes to
+`aborted` and failed outcomes to `error`, keeps an in-progress running turn
+open, and falls back to the legacy positional fold only when turn metadata is
+absent. Interrupted user turns therefore stay separate from later automation
+or heartbeat runs instead of merging into one long turn.
+
+Codex display normalization removes every complete
+`<heartbeat>...</heartbeat>` block anywhere in assistant text (leading,
+trailing, embedded or multiple, case-insensitive), keeping the surrounding
+report text without appending the embedded message a second time. When only
+heartbeat blocks remain it extracts their `<message>` text (dropping the item
+when none remains); literal or unclosed `<heartbeat` text is left untouched.
+Balanced `::inbox-item{...}` remark directives are stripped afterward with
+quoted-string awareness, and synthetic user prompts (`<external_automation_run>`, `<heartbeat>`,
+`<turn_aborted>`, and environment/skills/permissions blocks) in both rollout
+and SQLite paths. User messages with an attachment preamble containing a
+`## My request:` marker are reduced to the trimmed request text (LF or CRLF),
+while text without the marker is left untouched. Automation threads remain visible as conversations with clean
+titles and message text rather than merging into user chat. Scan summaries,
+SQLite discovery and SQLite history use `state_5.sqlite` `threads.name` (or a
+non-synthetic `first_user_message`) when the raw title is empty, a
+heartbeat/automation prompt or a generic `Codex session …` fallback, while
+normal titles are preserved.
+
 The Connector's SQLite cache stores each parsed item with its content hash,
 revision and ordinal. When a full DSH cache rebuild encounters unchanged items,
 it carries over the old revision but never the old ordinal: freshly assigned
 ordinals remain in place so newly inserted turn boundaries and generated items
 sort ahead of the events they delimit instead of folding a continuation turn
-into the previous turn.
+into the previous turn. For Codex the cache also persists session
+`native_turns_json` and item `turn_id`; the one-time
+`native-turns-titles-v1` normalization clears cached Codex offsets/items so
+existing sessions are re-parsed and refreshed or rematerialized as needed.
 
 DSH Web is the optional loopback driver for the DSH Native Store. It exchanges
 the DSH Web launch token from `web.log` for an API cookie, reads the model

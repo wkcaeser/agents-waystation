@@ -8,6 +8,25 @@
 
 ## 未发布
 
+### 2026-12-21 — Codex 原生回合与自动化显示修复
+
+- **原生回合边界。** Codex rollout 解析器捕获 `event_msg` 的 `task_started`、`task_complete`、`turn_aborted`
+  标记（回合 ID 及开始/完成时间戳）和条目的 `turn_id`；SQLite 历史回退读取 `thread_turns` 与 `thread_items.turn_id`。
+  转换器为每个原生回合输出显式的 `turn/start`/`turn/end`，把 interrupted/aborted 结果映射为 `aborted`、failed 映射为
+  `error`，并让进行中的运行回合保持打开。被中断的用户回合不再与之后的自动化/心跳运行合并成一个超长回合；
+  缺少回合元数据的日志仍保留旧版位置折叠。
+- **自动化与心跳显示清理。** 助手文本中任意位置（开头、结尾、嵌入或多个，大小写不敏感）的完整
+  `<heartbeat>...</heartbeat>` 块都会被移除并保留周围报告文本；若只剩心跳块，则提取其中的 `<message>` 文本
+  （没有消息时丢弃该条目）。字面量或未闭合的 `<heartbeat` 会原样保留；`::inbox-item{...}` 提示指令随后按配对花括号和
+  带引号字符串规则剥离；rollout 与 SQLite 两条路径都会过滤合成用户提示词
+  （`<external_automation_run>`、`<heartbeat>`、`<turn_aborted>` 及环境/技能/权限块）。自动化会话仍作为带干净标题和
+  消息文本的对话可见，不会并入用户聊天。带 `## My request:` 标记的用户消息附件前言会缩减为去掉首尾空白的请求文本
+  （兼容 LF/CRLF）；普通用户文本保持不变。
+- **标题与缓存刷新。** 当原始标题为空、为心跳/自动化提示词或通用 `Codex session …` 回退时，扫描摘要、SQLite 发现和
+  SQLite 历史会优先使用 `state_5.sqlite` 的 `threads.name`（或非合成的 `first_user_message`），同时保留正常标题。
+  Connector 索引持久化 `native_turns_json` 和条目的 `turn_id`，并执行一次 `native-turns-titles-v1` 缓存规范化，
+  使既有 Codex 会话被重新解析并按需刷新/重新物化。
+
 ### 2026-12-21 — 握手、priming、流式与外壳后续修复
 
 后续实现收紧了票据握手、priming/扫描协调、Connector 发件箱/ACP/Bridge 顺序、客户端恢复和 Android OAuth 信任。
