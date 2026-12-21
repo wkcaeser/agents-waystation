@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 
-export const BRAND_VERSION = '0.1.1'
+export const BRAND_VERSION = '0.1.2'
 
 /** Create-capable Host/Harness targets offered by the stock hero composer. */
 /** Harnesses whose sessions are already reachable by a native adapter. */

@@ -1237,12 +1237,16 @@ func TestRestartReloadsExistingResyncBatchBeforeLaterEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := index.EnqueueOutbox(OutboxRecord{
-		ID: resyncFrame.GetBatchId(), Kind: "event_batch", SessionID: sessionID, Payload: resyncPayload, CreatedAtMS: nowMS(),
-	}); err != nil {
+	if err := index.MarkOutboxResync(sessionID); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.MarkOutboxResync(sessionID); err != nil {
+	if err := index.BeginOutboxResync(sessionID, resyncFrame.GetBatchId()); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.EnqueueOutbox(OutboxRecord{
+		ID: resyncFrame.GetBatchId(), Kind: "event_batch", SessionID: sessionID, Payload: resyncPayload, CreatedAtMS: nowMS(),
+		ResyncFinalID: resyncFrame.GetBatchId(),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	restarted := newV2TestRuntime(t, index)
@@ -1289,6 +1293,210 @@ func largeResyncTestSession(sessionID string) *ParsedSession {
 		SessionID: sessionID, NativeSessionID: "native-" + sessionID,
 		HarnessID: "mock-1", HarnessKind: "mock", Title: "large resync",
 		UpdatedAtMS: 1760000000000, Items: items,
+	}
+}
+
+func TestRestartDiscardsIncompleteResyncAndDoesNotMistakeWindowForRepair(t *testing.T) {
+	stateDir := t.TempDir()
+	index, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	const sessionID = "incomplete-resync-session"
+	const oldFinalID = "old-resync-final"
+	if err := index.MarkOutboxResync(sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.BeginOutboxResync(sessionID, oldFinalID); err != nil {
+		t.Fatal(err)
+	}
+	enqueue := func(id, generation string, materialization, final bool) {
+		t.Helper()
+		frame := outboxTestBatchFrame(sessionID, id+"-event")
+		frame.BatchId = id
+		frame.GetEvents().Materialization = materialization
+		frame.GetEvents().Final = final
+		payload, err := proto.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := index.EnqueueOutbox(OutboxRecord{
+			ID: id, Kind: "event_batch", SessionID: sessionID, ResyncFinalID: generation, Payload: payload, CreatedAtMS: nowMS(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue("old-resync-prefix", oldFinalID, true, false) // Crash before persisting Final.
+	enqueue("ordinary-window-final", "", true, true)
+	enqueue("later-live", "", false, false)
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err = OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := newV2TestRuntime(t, index)
+	peer := newV2TestPeer()
+	restarted.peer = peer
+	restarted.rebuildOutboxResyncState()
+	restarted.drainOutbox(context.Background(), peer)
+	if frames := drainPeerFrames(peer); len(frames) != 0 {
+		t.Fatalf("unscanned session emitted old replay/window/live frames: %v", frames)
+	}
+	if _, exists, err := index.OutboxSession("old-resync-prefix"); err != nil || exists {
+		t.Fatalf("old prefix still queued: exists=%v, err=%v", exists, err)
+	}
+	ack := func(batchID string) {
+		restarted.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: batchID, State: "accepted"})
+	}
+	checkMarkers := func(want int) {
+		t.Helper()
+		if ids, err := index.ResyncSessions(10); err != nil || len(ids) != want {
+			t.Fatalf("repair markers = %v err=%v, want %d", ids, err, want)
+		}
+	}
+	session := largeResyncTestSession(sessionID)
+	restarted.scan = ScanResult{Sessions: []*ParsedSession{session}, ByID: map[string]*ParsedSession{sessionID: session}}
+	restarted.drainOutbox(context.Background(), peer)
+	first := nextV2Frame(t, peer)
+	if !first.GetEvents().GetMaterialization() || first.GetEvents().GetFinal() || first.GetBatchId() == "old-resync-prefix" {
+		t.Fatalf("first replacement frame is not the new replay prefix: %s", first.GetBatchId())
+	}
+	ack("old-resync-prefix")
+	ack(oldFinalID)
+	checkMarkers(1)
+	ack(first.GetBatchId())
+	checkMarkers(1)
+	for {
+		restarted.flushOutbox(context.Background(), peer)
+		next := nextV2Frame(t, peer)
+		if !next.GetEvents().GetMaterialization() || next.GetBatchId() == "ordinary-window-final" {
+			t.Fatalf("ordinary frame overtook replacement repair: %s", next.GetBatchId())
+		}
+		ack(next.GetBatchId())
+		if next.GetEvents().GetFinal() {
+			break
+		}
+		checkMarkers(1)
+	}
+	checkMarkers(0)
+	restarted.flushOutbox(context.Background(), peer)
+	window := nextV2Frame(t, peer)
+	if window.GetBatchId() != "ordinary-window-final" {
+		t.Fatalf("ordinary window didn't resume: %s", window.GetBatchId())
+	}
+	ack(window.GetBatchId())
+	restarted.flushOutbox(context.Background(), peer)
+	if live := nextV2Frame(t, peer); live.GetBatchId() != "later-live" {
+		t.Fatalf("later live frame didn't resume: %s", live.GetBatchId())
+	}
+}
+
+func TestOutboxResyncUpgradeDropsAmbiguousLegacyChunksOnlyForMarkedSessions(t *testing.T) {
+	stateDir := t.TempDir()
+	index, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	const marked = "marked-legacy-session"
+	if err := index.MarkOutboxResync(marked); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id, sessionID string
+		window        bool
+	}{
+		{"legacy-replay-prefix", marked, true},
+		{"legacy-live-event", marked, false},
+		{"unaffected-window", "unmarked-legacy-session", true},
+	} {
+		frame := outboxTestBatchFrame(tc.sessionID, tc.id+"-event")
+		frame.BatchId = tc.id
+		frame.GetEvents().Materialization = tc.window
+		payload, err := proto.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := index.EnqueueOutbox(OutboxRecord{
+			ID: tc.id, Kind: "event_batch", SessionID: tc.sessionID, Payload: payload, CreatedAtMS: nowMS(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reproduce the previous schema without touching the retained contents.
+	if _, err := index.db.Exec(`ALTER TABLE outbox DROP COLUMN resync_final_id;
+		ALTER TABLE outbox_resync DROP COLUMN final_batch_id;
+		ALTER TABLE outbox_resync DROP COLUMN start_seq`); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err = OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := index.ResyncSessions(10); err != nil || len(ids) != 1 || ids[0] != marked {
+		t.Fatalf("legacy marker did not survive migration: %v, %v", ids, err)
+	}
+	rows, err := index.PendingOutbox(10)
+	if err != nil || len(rows) != 2 || rows[0].ID != "legacy-live-event" || rows[1].ID != "unaffected-window" {
+		t.Fatalf("legacy migration retained wrong rows: %v, %v", rows, err)
+	}
+}
+
+func TestOutboxResyncFinalAckDoesNotClearLaterEventLoss(t *testing.T) {
+	for _, mode := range []string{"trim", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			index, err := OpenIndex(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer index.Close()
+			const sessionID, finalID = "session-later-loss", "resync-final"
+			if err := index.MarkOutboxResync(sessionID); err != nil {
+				t.Fatal(err)
+			}
+			if err := index.BeginOutboxResync(sessionID, finalID); err != nil {
+				t.Fatal(err)
+			}
+			persist := func(id, sessionID, generation string) {
+				t.Helper()
+				frame := outboxTestBatchFrame(sessionID, id+"-event")
+				frame.BatchId = id
+				if generation != "" {
+					frame.GetEvents().Materialization = true
+					frame.GetEvents().Final = true
+				}
+				payload, err := proto.Marshal(frame)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := index.EnqueueOutbox(OutboxRecord{
+					ID: id, Kind: "event_batch", SessionID: sessionID, ResyncFinalID: generation, Payload: payload, CreatedAtMS: nowMS(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The new live event arrived after the replay generation acquired its
+			// native snapshot boundary but before its final batch was persisted.
+			persist("newer-native-events", sessionID, "")
+			persist(finalID, sessionID, finalID)
+			if mode == "trim" {
+				index.SetOutboxLimits(2, 1<<30)
+				persist("trigger-eviction", "other-session", "")
+			} else if err := index.QuarantineOutbox("newer-native-events"); err != nil {
+				t.Fatal(err)
+			}
+			restarted := newV2TestRuntime(t, index)
+			restarted.acknowledgeOutbox(&waystationv2.ConnectorAckFrame{BatchId: finalID, State: "accepted"})
+			if markers, err := index.ResyncSessions(10); err != nil || len(markers) != 1 || markers[0] != sessionID {
+				t.Fatalf("stale final ACK removed newer repair obligation: %v, %v", markers, err)
+			}
+		})
 	}
 }
 

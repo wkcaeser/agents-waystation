@@ -838,16 +838,21 @@ func readCompleteJSONLines(file *os.File, start int64, consume func([]byte)) (in
 	}
 }
 
-// codexStripUserRequestWrapper removes Codex's attachment preamble when a user
-// text block carries the explicit "## My request:" marker, keeping only the
-// trimmed request text. Text without the marker is returned untouched.
+// codexStripUserRequestWrapper removes a Codex attachment preamble, not an
+// arbitrary occurrence of the request heading in the user's own text.
 func codexStripUserRequestWrapper(text string) string {
-	const marker = "## My request:"
-	index := strings.Index(text, marker)
-	if index < 0 {
+	preamble, rest, ok := strings.Cut(strings.TrimLeft(text, " \t\r\n"), "\n")
+	if !ok || strings.TrimSuffix(preamble, "\r") != "# Files mentioned by the user:" {
 		return text
 	}
-	return strings.TrimSpace(text[index+len(marker):])
+	for rest != "" {
+		line, remainder, _ := strings.Cut(rest, "\n")
+		if strings.TrimSuffix(line, "\r") == "## My request:" {
+			return strings.TrimSpace(remainder)
+		}
+		rest = remainder
+	}
+	return text
 }
 
 func codexContentBlocks(raw json.RawMessage, role string) []map[string]any {

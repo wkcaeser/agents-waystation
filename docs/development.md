@@ -96,7 +96,10 @@ edited. A fork (or a private build) can override them through the environment:
 The server serves that directory at the origin root, using `WAYSTATION_WEB_DIR`
 (default `src/apps/client/dist`). Rebuild and restart deployments that use the
 Docker image after client changes, and refresh the browser after a local
-rebuild: there is no client dev server.
+rebuild: there is no client dev server. The Go release binaries do not embed
+the web client; Compose images build and include it, while native binary
+deployments must build and deploy `dist` from the same tag and point
+`WAYSTATION_WEB_DIR` at it.
 
 The DSH web shell and browser packages under `src/apps/client/vendor/dsh/` are
 mirrored from npm. The checked-in tree is authoritative for builds, and
@@ -199,10 +202,11 @@ needs tests.
 
 ## Version policy
 
-`version.json` is the single release source:
+`version.json` is the single release source for the version, channel and
+protocol:
 
 ```json
-{ "version": "0.1.1", "channel": "preview", "protocol": "2" }
+{ "version": "0.1.2", "channel": "preview", "protocol": "2" }
 ```
 
 `python3 scripts/version.py --check` (also part of `make check`) requires these
@@ -211,16 +215,17 @@ literals to match it:
 - `src/apps/shell-desktop/src-tauri/tauri.conf.json` (`version`)
 - `src/apps/shell-desktop/src-tauri/Cargo.toml` (`package.version`)
 - `src/services/connector/internal/version.go` (`ConnectorVersion`)
-- `src/apps/client/src/aw-services.client.ts` (`BRAND_VERSION`)
+- `src/apps/client/src/aw-services/brand.ts` (`BRAND_VERSION`)
 
 The Android `versionCode` is derived in CI as
-`major * 1_000_000 + minor * 1_000 + patch`, which is `1001` for `0.1.1`. It
+`major * 1_000_000 + minor * 1_000 + patch`, which is `1002` for `0.1.2`. It
 must never decrease: Android rejects an upgrade whose `versionCode` is lower
 than the installed APK's.
 
 Those files are consumed by Tauri, Cargo, the Connector binary and the client;
 run `make version-check` after any bump and let it name the files that still
-drift. `make version-check` also runs the version-check unit tests.
+drift. `make version-check` also runs the version-check unit tests. Read
+`version.json` for the current values; the examples in this guide use `0.1.2`.
 
 ## Protocol generation
 
@@ -281,13 +286,14 @@ mock steering and 15-second slow turns.
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | Push to `main`, pull request, manual | `check` (repository/version/protocol, vendor integrity, budget-gate tests, Go tests/vet, TypeScript checks/tests against a PostgreSQL service), `race` (Go race tests with PostgreSQL), `boot-audit` (production client build plus Playwright boot audits at desktop and phone viewports), `vendor-replay` (npm mirror and patch replay into a temp dir), `docker-smoke` (build the image, Compose up, `/readyz`, `/healthz`, register and pairing-code probe), and Go cross-builds for five targets: `windows/amd64`, `darwin/amd64`, `darwin/arm64`, `linux/amd64`, `linux/arm64` |
-| `.github/workflows/release.yml` | Manual dispatch with a tag, or a pushed `v*` tag | Validates that `version.json` equals the tag, runs `make check`, builds server and Connector binaries for six `GOOS`/`GOARCH` targets (adding `windows/arm64` to the CI matrix), writes `artifact-manifest.json` and `SHA256SUMS`, and creates a **draft** GitHub release |
+| `.github/workflows/release.yml` | Pushed `v*` tag (forced tag updates are skipped), or manual dispatch with `tag`, optional `prerelease` and `build_only` | Validates that `version.json` equals the tag, runs `make check` against PostgreSQL, builds Server and Connector binaries for six `GOOS`/`GOARCH` targets (12 Go binaries, adding `windows/arm64` to the CI matrix), writes `artifact-manifest.json` and `SHA256SUMS`, and creates a **draft** GitHub release; `build_only` stops without creating the release |
 | `.github/workflows/e2e.yml` | Manual dispatch only | Runs the full Playwright `e2e/v2` suite on the self-hosted `waystation-e2e` runner (or a focused `specs` list); requires Docker Compose, built client, installed DSH with web/headless profiles, and `codex`/`claude` on `PATH` |
-| `.github/workflows/desktop-mobile.yml` | Manual dispatch (`all`, `both`, `windows`, `android`, or `macos`) | Windows, macOS, and arm64 Android Tauri builds; artifacts are unsigned (Windows/macOS) or signed with the shared preview (debug) keystore (Android) and are **not** attached to the release automatically |
+| `.github/workflows/desktop-mobile.yml` | Manual dispatch (`all`, `both`, `windows`, `android`, or `macos`) | Windows NSIS (x64), macOS arm64 (dmg/app), and arm64 Android Tauri builds uploaded as workflow artifacts (`waystation-windows`, `waystation-macos-arm64`, `waystation-android-preview`); unsigned (Windows/macOS) or signed with the shared preview (debug) keystore (Android); **not** attached to a release automatically |
 | `.github/workflows/codeql.yml` | Push to `main`, pull request, weekly schedule | CodeQL analysis for Go and JavaScript/TypeScript with the vendored DSH tree ignored |
 
-The release job requires `docs/releases/<tag>.md` and uses it as the release
-body. It fails if the file is missing.
+The release workflow's draft job requires `docs/releases/<tag>.md` (including
+the `v`, for example `docs/releases/v0.1.2.md`) and uses it as the release body.
+It fails if the file is missing.
 
 **The public pull-request CI does not run the full Playwright E2E suite.** It
 does run the offline boot audit inside the `boot-audit` job. The full
@@ -295,33 +301,89 @@ does run the offline boot audit inside the `boot-audit` job. The full
 Codex and Claude installations, so it runs only through the manual `e2e.yml`
 workflow on the self-hosted `waystation-e2e` runner or locally.
 
-**Desktop packaging is manual.** The desktop-mobile workflow builds Windows,
-macOS, and Android artifacts on demand (`all` and `both` currently build all
-three jobs), but those artifacts are unsigned or signed with the shared preview
-(debug) keystore and are uploaded as workflow artifacts, not attached to the
-draft release automatically. The release workflow's generated
-`artifact-manifest.json` covers the 12 Go binaries; when uploading a Windows
-installer and Android APK, stage all 14 files and regenerate the
-manifest/checksums before publishing the draft.
+**Desktop packaging is manual.** The `desktop-mobile.yml` workflow builds
+Windows, macOS and Android artifacts on demand (`all` and `both` build all three
+jobs), unsigned (Windows/macOS) or signed with the shared preview (debug)
+keystore (Android). They are uploaded as workflow artifacts and are never
+attached to a release automatically.
+
+### Published release assets
+
+Every published release carries the same asset set, all built from the release
+tag commit:
+
+| Artifact | Count | Built by |
+| --- | --- | --- |
+| Go binaries: `<os>-<arch>_waystation-server[.exe]` and `<os>-<arch>_waystation-connector[.exe]` for `linux`, `darwin` and `windows` × `amd64` and `arm64` | 12 | `release.yml` |
+| Windows installer `waystation-<version>-x64-windows-setup.exe` (per-user NSIS, unsigned) | 1 | `desktop-mobile.yml` (`windows` target) |
+| Android APK `waystation-<version>-arm64-android.apk` (arm64, signed with the shared preview debug keystore) | 1 | `desktop-mobile.yml` (`android` target) |
+| `artifact-manifest.json` and `SHA256SUMS` covering the 14 artifacts above | metadata | `scripts/artifact_manifest.py` |
+
+- **Same commit.** Build every artifact from the release tag. The manifest
+  records the commit in `gitSha`; a package built from another commit is not
+  part of the release. Dispatch `desktop-mobile.yml` on the release tag (or
+  otherwise confirm the run's commit).
+- **Draft first.** `release.yml` creates a draft release containing the 12 Go
+  binaries plus a manifest and checksums covering those 12. It does not build
+  the Windows installer or Android APK. Review the draft before publishing.
+- **Attach the packages.** Download the `waystation-windows` and
+  `waystation-android-preview` workflow artifacts from the same-tag run, extract
+  the NSIS installer and signed APK, and rename them to the published names
+  above (the workflow artifacts keep their original names).
+- **Not published:** the macOS arm64 dmg/app from `desktop-mobile.yml` is a
+  workflow artifact only; there is no published macOS package. The Android APK
+  uses the shared preview (debug) keystore and is not a production-signed
+  distribution. If that preview signing key changes between releases, call out
+  the required uninstall-before-install step in the release notes.
+- **Checksum all 14.** Place all 14 files in one staging directory, then
+  regenerate and verify the manifest and checksums:
+
+```bash
+TAG="$(git describe --tags --exact-match HEAD)"   # run on the release tag
+python3 scripts/artifact_manifest.py \
+  --version "$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')" \
+  --component bundle --os multi --arch multi \
+  --git-sha "$(git rev-parse "${TAG}^{commit}")" \
+  --out-dir staging staging
+( cd staging && sha256sum -c SHA256SUMS )
+```
+
+The regenerated manifest must list all 14 files and record the tag commit in
+`gitSha`. Upload the two packages and replace the manifest and checksum files on
+the draft (for example with `gh release upload "$TAG" ... --clobber`), then
+verify the draft's asset list before publishing.
 
 ## Release procedure
 
-1. For a new version, bump `version.json` and the mirrored literals named under
-   [Version policy](#version-policy); verify with `make version-check`.
-2. Add or update `docs/releases/vX.Y.Z.md` with the release notes and upgrade
-   warnings. The release workflow reads exactly that path.
-3. Run `make check` (and the E2E suite if the change touches sessions,
-   transport, or the Connector).
-4. Commit the bump, tag the commit `vX.Y.Z`, and push the tag. Alternatively
-   dispatch `release.yml` with the tag and optional pre-release flag.
-5. The workflow re-runs checks, builds binaries for the six targets, generates
-   the manifest and checksums, and opens a draft release. Review the assets and
-   publish.
-6. Build desktop and Android artifacts separately with the manual
-   `desktop-mobile.yml` workflow (or locally); sign them before distributing
-   beyond testers.
-7. Deploy the server and the client from the same tag: the client is served by
-   the server and the two are released as a compatible pair.
+1. Prepare and verify the release commit. Bump `version.json` and the mirrored
+   literals named under [Version policy](#version-policy), add or update
+   `docs/releases/vX.Y.Z.md` with the release notes and upgrade warnings, and
+   ensure the architecture and changelog updates are included. Verify with
+   `make version-check`, then run `make check` (and the E2E suite if the change
+   touches sessions, transport or the Connector).
+2. Commit the release, tag it `vX.Y.Z`, and push the tag. Alternatively dispatch
+   `release.yml` with the tag on that commit; use `prerelease` to mark the GitHub
+   release as a pre-release and `build_only` to validate and build without
+   creating a release. Forced tag updates are skipped.
+3. Wait for the release workflow. It re-runs checks, verifies that `version.json`
+   equals the tag, builds the 12 Go binaries, writes the initial manifest and
+   checksums, and opens the draft with the release notes.
+4. Dispatch `desktop-mobile.yml` on the same tag/commit for `windows` and
+   `android` (or `all`/`both` if macOS is also wanted). Download the resulting
+   workflow artifacts and stage the Windows NSIS installer and arm64 Android APK
+   under the published asset names.
+5. Complete the draft using the [published release assets](#published-release-assets):
+   add the two packages, regenerate `artifact-manifest.json` and `SHA256SUMS`
+   over all 14 files with the same version and tag commit, verify
+   `sha256sum -c SHA256SUMS`, review the asset list and release notes, then
+   publish. Do not publish a draft that contains only the 12 Go binaries.
+6. Deploy the Server and web client from the same release tag; refresh clients
+   after the Server is healthy. Use the same release's Connector binaries for
+   Hosts, and install new desktop packages when their bundled Connector sidecar
+   or native shell changed. Android loads the Server's web client and needs a
+   new APK only when its native shell changed. Standalone Go binaries do not
+   bundle the web client, so a native deployment also needs the same-tag client
+   build in `WAYSTATION_WEB_DIR`.
 
 ## Code conventions
 

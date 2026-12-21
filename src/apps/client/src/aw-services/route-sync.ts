@@ -98,8 +98,10 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let openToken = 0
   let pendingRoute: string | null = null
-  /** Selection observed when the pending route open started (restored/stale). */
-  let pendingSelection: string | null = null
+  const cancelRouteOpen = (): void => {
+    pendingRoute = null
+    openToken += 1
+  }
   /** Gesture token captured when the pending route open started. */
   let pendingIntentToken = 0
   let userIntentToken = 0
@@ -164,14 +166,12 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
   const openRoute = (sessionId: string): void => {
     const token = ++openToken
     pendingRoute = sessionId
-    pendingSelection = readSelection()
     pendingIntentToken = userIntentToken
     void (async () => {
       const ws = await waitForWorkspace()
       if (disposed || token !== openToken) return
       if (ws === undefined) {
         pendingRoute = null
-        pendingSelection = null
         return
       }
       let canonical: string | null = null
@@ -202,7 +202,6 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       }
       if (pendingRoute === target) {
         pendingRoute = null
-        pendingSelection = null
       }
     })()
   }
@@ -218,7 +217,6 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       // gesture after the open started may supersede the route.
       if (!isDraft && next === pendingRoute) {
         pendingRoute = null
-        pendingSelection = null
         return
       }
       const userChose =
@@ -228,9 +226,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       // route open was still resolving: their choice wins, so cancel the
       // in-flight open. A draft id is never written to the URL; remove a stale
       // /s/<id> address instead so a reload does not reopen the deep link.
-      pendingRoute = null
-      pendingSelection = null
-      openToken += 1
+      cancelRouteOpen()
       if (isDraft) {
         if (parseSessionId(loc.pathname) !== null) historyWrite('replace', '/')
         return
@@ -256,17 +252,17 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     // navigation; reacting here would reopen the previous session (or clear a
     // new-session draft) behind the sheet.
     if (isPickerHistoryNavigationGuarded()) return
+    // Even when the destination needs no new workspace open, this navigation
+    // supersedes every earlier alias lookup that might still resolve.
+    cancelRouteOpen()
     const id = parseSessionId(loc.pathname)
+    publish()
     if (id === null || id === '') {
       // `/` is the canonical URL for an ephemeral new-session draft. Popstate
       // arriving there (for example a duplicate picker entry or browser
       // Forward) must not clear the active draft.
       const selection = readSelection()
       if (selection !== null && selection.startsWith('draft:')) return
-      publish()
-      pendingRoute = null
-      pendingSelection = null
-      openToken += 1
       try {
         workspace?.clearMain?.()
       } catch (error) {
@@ -274,13 +270,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
       }
       return
     }
-    publish()
-    if (readSelection() === id) {
-      pendingRoute = null
-      pendingSelection = null
-      return
-    }
-    openRoute(id)
+    if (readSelection() !== id) openRoute(id)
   }
 
   const attachWorkspace = (ws: RouteWorkspaceLike): void => {
@@ -302,7 +292,6 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     if (pendingRoute !== null) {
       if (readSelection() === pendingRoute) {
         pendingRoute = null
-        pendingSelection = null
       } else {
         openRoute(pendingRoute)
       }
@@ -352,10 +341,7 @@ export function startRouteSync(options: RouteSyncOptions): RouteSyncHandle {
     dispose: () => {
       if (disposed) return
       disposed = true
-      pendingRoute = null
-      pendingSelection = null
-      pendingIntentToken = 0
-      openToken += 1
+      cancelRouteOpen()
       if (pollTimer !== undefined) {
         clearTimeout(pollTimer)
         pollTimer = undefined

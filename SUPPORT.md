@@ -1,7 +1,8 @@
 # Support
 
-Agents Waystation is a developer preview (currently `0.1.1`, protocol v2)
-maintained on a best-effort basis. There is no commercial support and no
+Agents Waystation is a developer preview (protocol v2) maintained on a
+best-effort basis. See the [latest release](https://github.com/wkcaeser/agents-waystation/releases/latest)
+for downloads. There is no commercial support and no
 response-time guarantee. Please use the channel that matches your question so
 the answer stays searchable for others.
 

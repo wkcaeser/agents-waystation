@@ -404,26 +404,10 @@ func (s *v2Subscription) bufferLocked(frame *waystationv2.ServerFrame) bool {
 	return true
 }
 
-// observeSnapshotLocked advances the watermark to the seqs a snapshot already
-// covers so a subsequent live broadcast cannot re-send events the snapshot
-// carried. Snapshots are full-window replacements, so everything at or below
-// their head is represented.
-func (s *v2Subscription) observeSnapshotLocked(snapshot *waystationv2.SnapshotFrame) {
-	if s == nil || snapshot == nil {
-		return
-	}
-	if to := snapshot.GetToSeq(); to > s.lastSeq {
-		s.lastSeq = to
-	}
-	if coverage := snapshot.GetCoverage(); coverage != nil && coverage.GetLatestSeq() > s.lastSeq {
-		s.lastSeq = coverage.GetLatestSeq()
-	}
-}
-
 // deliverFrameLocked enqueues one frame on an active subscription, filtering
-// EventsFrames by the watermark so a broadcast can never duplicate an event
-// already covered by the snapshot/replay. enqueue is non-blocking, so holding
-// the subscription mutex here never applies backpressure to ingest.
+// timeline frames by the watermark so a broadcast can neither duplicate events
+// nor replace the initial window with an older buffered snapshot. enqueue is
+// non-blocking, so holding the mutex here never applies backpressure to ingest.
 func (s *v2Subscription) deliverFrameLocked(frame *waystationv2.ServerFrame) {
 	if s == nil || frame == nil || s.conn == nil {
 		return
@@ -450,8 +434,16 @@ func (s *v2Subscription) deliverFrameLocked(frame *waystationv2.ServerFrame) {
 			SessionId: body.Events.GetSessionId(), Events: filtered,
 		}}})
 	case *waystationv2.ServerFrame_Snapshot:
+		snapshot := body.Snapshot
+		head := max(snapshot.GetToSeq(), snapshot.GetCoverage().GetLatestSeq())
+		// Full-window snapshots must not roll back the timeline. Do not drop
+		// equal heads: a repair or empty materialization can finish pending at
+		// the same seq, including when the empty window has ToSeq=0.
+		if head < s.lastSeq {
+			return
+		}
 		s.conn.enqueue(frame)
-		s.observeSnapshotLocked(body.Snapshot)
+		s.lastSeq = head
 	default:
 		s.conn.enqueue(frame)
 	}

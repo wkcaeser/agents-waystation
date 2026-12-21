@@ -719,6 +719,18 @@ func TestCodexUserRequestWrapperStripped(t *testing.T) {
 	}
 }
 
+func TestCodexUserRequestHeadingIsNotAnAttachmentWrapper(t *testing.T) {
+	for _, text := range []string{
+		"Consider the title `## My request:` in the examples.",
+		"Review this context first.\n\n## My request:\nKeep the context in this message.",
+		"# Files mentioned by the user:\nThe quoted text uses `## My request:` as a heading.",
+	} {
+		if got := codexStripUserRequestWrapper(text); got != text {
+			t.Errorf("normal user text was changed: got %q, want %q", got, text)
+		}
+	}
+}
+
 func TestCodexAutomationInputFromResponseItemWorkBuddy(t *testing.T) {
 	home := t.TempDir()
 	const threadID = "01a2966d-2db7-7000-8000-000000000001"

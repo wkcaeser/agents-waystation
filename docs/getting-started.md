@@ -5,10 +5,11 @@ client. You can start on the hosted instance in under a minute, or self-host
 with Docker Compose (recommended for private code); a source checkout is
 described at the end.
 
-Agents Waystation is at **0.1.1 preview** (API v1, WTP v2). Desktop installers
-are unsigned, the CI Android APK is signed with the repository's shared preview
-(debug) keystore, and the web client is Chinese-first (English strings are
-included). See the [0.1.1 downloads](releases/v0.1.1.md#downloads) for the
+Agents Waystation is at **0.1.2 preview** (API v1, WTP v2). Desktop installers
+are unsigned, the CI Android APK is a preview build signed with the project
+preview (debug) key (v0.1.2 uses a different key from v0.1.1, so uninstall the
+old APK first), and the web client is Chinese-first (English strings are
+included). See the [0.1.2 downloads](releases/v0.1.2.md#downloads) for the
 Windows x64 installer, Android arm64 APK, and Server/Connector binaries.
 
 ## Before you start
@@ -129,7 +130,7 @@ The installer:
 
 - uses `--binary`/`-Binary`, an existing `bin/waystation-connector[.exe]`, a
   local Go build, or downloads the matching release asset (`--download` forces
-  the download on Linux/macOS; `--version 0.1.1` / `-Version 0.1.1` pins the
+  the download on Linux/macOS; `--version 0.1.2` / `-Version 0.1.2` pins the
   asset when downloading);
 - installs `waystation-connector` into `~/.local/bin` (or `/usr/local/bin` when
   run as root), and on Windows into `%LOCALAPPDATA%\AgentsWaystation`;

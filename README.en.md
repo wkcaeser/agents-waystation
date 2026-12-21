@@ -3,14 +3,14 @@
 **Run coding agents on the machines that own your code — and review, approve, and steer them from anywhere.**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.1](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1)
+[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
-**Version:** `0.1.1` preview (protocol v2) · **Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-x64-windows-setup.exe) ·
-[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.1/waystation-0.1.1-arm64-android.apk) ·
-[Server / Connector and checksums](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.1). The client packages default to the hosted instance.
+**Version:** `0.1.2` preview (protocol v2) · **Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
+[Server / Connector and checksums](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2). The client packages default to the hosted instance.
 
 ![Agents Waystation conversation view](docs/images/web-session.png)
 
@@ -41,10 +41,9 @@ Waystation takes the opposite path:
   history.
 - **One Harness per native session store.** The Claude Code, Codex, and DSH
   session files are the source of truth; CLI, ACP, and Web transports are
-  execution drivers bound to that one Harness. Capabilities are the union of
-  the available drivers, commands route by capability/session state with safe
-  pre-delivery fallback, and only an ACP agent with no native file-backed store
-  is exposed as its own ACP Harness.
+  execution drivers bound to that one Harness, and capabilities are the union of
+  the available drivers. See [Architecture](docs/architecture.md#harness-model-native-stores-and-drivers)
+  for details.
 - **Access comes from anywhere.** One account, one session list, and one approval
   flow across every paired machine and every device you sign in from.
 
@@ -52,22 +51,23 @@ Waystation takes the opposite path:
 
 - **One account, every machine.** Pair as many Hosts as you need and see every
   session in one list, regardless of which harness produced it.
-- **Session search and audit log.** The server lists sessions with keyset
-  pagination and searches titles, working directories, native session ids and
-  harness/host metadata (never transcripts; archived sessions are excluded).
-  User actions are recorded in a user-scoped audit log; rows older than
-  `WAYSTATION_AUDIT_RETENTION` are pruned.
+- **Session search and audit log.** The server paginates sessions and searches
+  titles, working directories, native session ids, and harness/host metadata —
+  never transcripts; archived sessions are excluded. User actions go to a
+  per-user audit log, and rows older than `WAYSTATION_AUDIT_RETENTION` (default
+  30 days; `0` disables cleanup) are pruned. See [Security](docs/security.md#audit-log).
 - **Cross-host workspaces.** Sessions are grouped by their canonical working
   directory, so the same directory reported by different harnesses stays in
   one workspace. Workspace titles name the reporting host, and list every host
   when a path is shared, so identically named directories stay distinct.
 - **Live conversations with tool calls.** Stream assistant output, reasoning, and
   tool calls; older history is loaded from the native session when you scroll
-  back. The client adaptation layer connects DSH 0.3 history, pending
-  attachments, live status, and tool results.
+  back. DSH 0.3 sessions show history, pending attachments, live status, and
+  tool results.
 - **Approvals and interrupts.** Answer permission prompts and stop a running turn
   from any device. Codex and Claude Code expose approval flows; DSH can answer
-  questions and approval requests when the DSH Web remote-event bridge is configured.
+  questions and approval requests when the DSH Web remote-event bridge is
+  configured.
 - **Queued follow-ups and steering.** Keep typing while a turn runs. Every harness
   can queue through the server; Codex and DSH sessions can also be steered.
   Steering affordances follow the session's capability, while Stop/cancel stays
@@ -87,47 +87,31 @@ Waystation takes the opposite path:
   targeting and **Download**, and adapts its width on mobile. Host file
   downloads still stream through `/api/file` and the Connector; Android uses the
   system **save as** picker. Access is bounded by the Connector's workspace
-  roots.
+  roots. See [Files and attachments](docs/files.md).
 - **How external links open.** External http(s) links are handed to the system
-  browser: the **web client** opens them in a new browser tab/window; in the
-  **desktop and Android shells** the remote client calls the Tauri opener
-  plugin's `open_url` command. The remote capability's opener grant covers only
-  `http://`/`https://` URL opening. `index.html` intercepts external anchor
-  clicks and `window.open` to route them; same-origin links stay inside the
-  app. The shells' top-level navigation guard also checks committed page loads
-  and replaces a disallowed page with the local Connect page; platform webviews
-  do not expose every redirect before commit (for example POST 307/308), so a
-  disallowed request may begin or briefly commit before replacement. The guard
-  is defense in depth; the remote capability ACL remains the boundary.
+  browser: a new browser tab/window in the **web client**, or the Tauri opener
+  plugin in the **desktop and Android shells**. Same-origin links stay inside
+  the app. See [Security](docs/security.md#packaged-shells-and-external-links)
+  for the shell navigation limits and remote capability boundary.
 - **Host monitoring.** CPU, memory, load, disks, network, NVIDIA GPUs, Ascend
   NPUs, and DCU accelerators, plus on-demand processes and read-only Docker.
 - **Accounts that fit the deployment.** Email/password and Google sign-in, open
   or invite-only registration, and an active-user cap. Android Google sign-in
   runs in the system browser and returns through a PKCE deep link
-  (`waystation://oauth/callback`). Access tokens and realtime tickets are bound
-  to a device and stop working when it is revoked; a ticket is a single-use
-  60-second handoff whose expiry is checked when consumed at WebSocket
-  authentication and does not close the established socket. Ticket issuance
-  validates or creates the supplied viewer device (rejecting another account's
-  or revoked device). The web client distinguishes a confirmed auth rejection
-  from a transient network/5xx failure, keeping the session and retrying in the
-  latter case.
+  (`waystation://oauth/callback`). Access tokens and realtime connections are
+  bound to a device and stop working when it is revoked; transient network/5xx
+  failures keep the session and retry. See [Security](docs/security.md).
 - **Web push.** Optional browser push notifications for subscribed devices when
   something needs your attention, enabled or disabled from the account settings
   dialog.
 - **Web, desktop, and Android clients.** The server serves the React web client
   from the same origin; Windows/macOS desktop shells bundle a Connector sidecar;
   Android is a viewer/controller with no sidecar that loads the server's web
-  client.
-- **DeepSeek Harness Web 0.3.0-rc.3 client integration.** The web client embeds
-  vendored DSH Web `0.3.0-rc.3` (28 browser packages plus the single Vite shell)
-  and keeps AW's own session transport, model/Harness picker, and branding
-  slots. `scripts/vendor-dsh.mjs` re-mirrors the tree, applies patches under
-  `src/apps/client/vendor/dsh/patches/` and writes the `vendor/dsh/INTEGRITY.json`
-  manifest; every build verifies that manifest offline, and a production build
-  fails when the first-screen gzip total exceeds 2 MB unless
-  `--allow-budget-overrun` is passed. `scripts/aw-boot-audit.mjs` checks a built
-  client's boot entries and mounts.
+  client. See [Clients](#clients).
+- **Embedded DeepSeek Harness Web.** The web client embeds the vendored
+  DeepSeek Harness Web `0.3.0-rc.3` tree while keeping AW's own session
+  transport, model/Harness picker, and branding slots. See the
+  [embedded DSH Web feature inventory](docs/DSH_WEB_FEATURES.md).
 
 | Harness | Approvals | Mid-turn steer | Queue |
 | --- | --- | --- | --- |
@@ -145,100 +129,28 @@ Waystation takes the opposite path:
 
 The web client is always served by your own server at the same origin, so every
 URL is naturally same-origin. It embeds the vendored DeepSeek Harness Web
-`0.3.0-rc.3` client (28 browser packages plus the single Vite shell) under
-Waystation's sessions, hosts, account, and picker surfaces. Windows/macOS
-desktop shells bundle a Connector sidecar; the Android shell has no sidecar and,
-after sign-in, loads the same server-provided web client.
+`0.3.0-rc.3` client under Waystation's sessions, hosts, account, and picker
+surfaces. Windows/macOS desktop shells bundle a Connector sidecar; the Android
+shell has no sidecar and, after sign-in, loads the same server-provided web
+client.
 
 > **Updating clients.** The server serves the web client at its own origin, so a
-> server update only needs a refresh or app restart; no client reinstall is
-> needed. The Android shell has no Connector and does not need a new APK for
-> server-side updates; it loads the server's web client. The desktop package
-> bundles a Connector sidecar; reinstall it only when that sidecar or the native
-> shell changes. Remote external links require a current shell package that
-> includes the opener plugin and its remote capability.
+> server update only needs a refresh or app restart; no browser client or Android
+> APK reinstall is needed. The desktop package bundles a Connector sidecar;
+> reinstall it only when that sidecar or the native shell changes. Remote external
+> links require a current shell package that includes the opener plugin and its
+> remote capability.
 
-The web client also exposes the browser push enable/disable control in the
-account settings dialog, synchronizes the active session with `/s/<id>`, offers
-session search, makes dialogs and file/host rows keyboard operable, and stops
-reconnecting (and redirects to login when needed) on fatal auth or protocol
-errors. A short hidden period does not reset a healthy connection; hiding for
-60 seconds or more may force a reconnect, and bfcache restores are handled
-separately; an `online` event wakes only an offline socket. A pending deep link
-is superseded only by a real user gesture on a session/workspace control inside
-the sidebar container. Auth
-probes and refresh time out after 8 seconds each, recovery verification
-(`ensureAuth` + `me`) has one 8-second deadline, connect preparation has one
-20-second deadline, and failed initial connects retry from 1 to 30 seconds; a
-failed recovery reconnect or socket connect timeout closes the stale socket and
-arms transient backoff. One
-refresh POST per 401 cycle is reused for 1 second; a concurrent connect joining
-a transient recovery returns retryable `reconnect_pending` unless explicitly
-retried (user-initiated session creation passes `retryNow`). Route gestures only
-count on session/workspace controls inside the sidebar container, and a hidden
-initial tab seeds its hidden timestamp. Boot auth after 15 seconds and script
-loading after 20 seconds show the
-retry panel; the Connect screen's automatic resume returns to the credentials
-form after 12 seconds.
-On desktop, changing the server stops the bundled Connector; auto-start
-requires the content WebView to be on the configured server, a stored token is
-reused only when the shell's pairing record names the same server, and
-reconnecting or re-pairing after a server change is an explicit action.
-Exit-time server persistence requires a configured server URL and rejects
-login/API/auth/asset/service-worker/local pages. Every OAuth callback (valid,
-invalid or cancelled) supersedes a previous
-callback/exchange and pending navigation; register/Google/login async chains
-re-check the navigation sequence after every await; native Google sign-in is
-single-flight across remember_server/sign_in/token exchange with the browser
-fallback used only for the current attempt.
+> **Preview packaging.** Desktop installers are unsigned. The CI Android APK is
+> a preview build signed with the project preview (debug) key and is for
+> preview/testing only. v0.1.2 uses a different Android signing key from v0.1.1,
+> so uninstall the v0.1.1 APK before installing this one; local server settings
+> and WebView data are cleared. Install only from a source you trust, and expect
+> version/source warnings.
 
-### File preview and downloads
+Platform details are in [Desktop](docs/desktop.md) and [Android](docs/android.md).
 
-Clicking a file link in session Markdown — DSH 0.3 `fileMention`/`fileLink`
-buttons or a `dsh-resource://file/...` resource — opens AW's own preview panel
-(AW does not include the stock document-preview sidebar tab). The panel reads
-through the authenticated `/api/file` endpoint: text and images preview
-directly, relative paths resolve against the active session's working directory,
-a requested line number is positioned, and **Download** is available; on narrow
-screens and phones the panel width adapts. Other file types direct the user to
-Download.
-
-Host file downloads still flow through `/api/file` and stream from the Connector
-in chunks, bounded by the Connector's workspace roots. Android uses the system
-**save as** picker to choose a destination and reports progress and completion.
-
-### Opening external links
-
-The client routes clicked `a[href]` elements and `window.open` calls (see
-`index.html`):
-
-- **Web client:** external http(s) links open in a new browser tab or window.
-- **Desktop and Android:** the remote client calls the Tauri opener plugin's
-  `open_url` command to open the link in the system default browser. The remote
-  capability's opener grant covers only
-  `http://`/`https://` URL opening; the local Connect screen still uses the
-  `open_external` app command. The top-level navigation guard checks committed
-  page loads and replaces a disallowed page, but platform webviews may begin or
-  briefly commit some redirects (for example POST 307/308) before replacement;
-  the guard is defense in depth and the remote capability ACL is the boundary.
-- **Same-origin links:** stay inside the app; non-http(s) links are not touched
-  by this routing.
-
-### Android sign-in and downloads
-
-Android Google sign-in runs in the system browser and returns through a PKCE
-deep link (`waystation://oauth/callback`); downloads use the system **save as**
-picker. Official packages point at the hosted instance by default, and the
-Connect screen (below) accepts any other server address.
-
-Android builds disable cleartext traffic by default: the platform policy allows
-`http://` only for `localhost`/`127.0.0.1` servers and the app-local
-`tauri.localhost` asset origin (bundled pages). The Connect screen accepts
-`http://` only for `localhost`/`127.0.0.1` (not `::1` or other loopback aliases),
-and a bare LAN hostname is completed to `https://`. Deployments
-that used plain LAN `http://` must move to TLS or a tunnel; for local
-development use `http://127.0.0.1:8080` (the phone/emulator itself) or an HTTPS
-tunnel.
+### Screens
 
 ![Web client: new session](docs/images/web-overview.png)
 
@@ -251,12 +163,6 @@ tunnel.
 ![Connect screen](docs/images/connect-desktop.png)
 
 *The first-run Connect screen rendered by the desktop and Android shells. Official packages pre-fill the hosted instance; enter any other server URL. Only `localhost`/`127.0.0.1` may use `http://` (not `::1`); LAN and public origins must use HTTPS in both shells.*
-
-> **Preview packaging.** Desktop installers are unsigned, and the CI Android APK
-> is signed with the repository's shared preview (debug) keystore. It is for
-> preview/testing only. A fresh install defaults to the hosted instance and can
-> be repointed with **Change server**. Install only from a source you trust, and
-> expect warnings.
 
 ## Quick Start
 
@@ -324,48 +230,34 @@ make dev-connector     # terminal 2
 There is no separate Vite dev-server step. The server serves the built client
 from `src/apps/client/dist` at the origin root, and `make build` runs
 `make build-client` (`pnpm --filter @waystation/client build`) for you. The
-embedded DSH Web `0.3.0-rc.3` sources live under
-`src/apps/client/vendor/dsh`; `node scripts/vendor-dsh.mjs` re-mirrors the tree
-and applies the recorded patches, and `node scripts/aw-boot-audit.mjs` audits a
-built client's boot entries. See [Development](docs/development.md).
+embedded DSH Web sources live under `src/apps/client/vendor/dsh`; see
+[Development](docs/development.md) for re-mirroring, builds, and boot audits.
 
 ## How it fits together
 
 - **Server** (`src/services/server`) is the Go control plane: REST API, WTP v2
   realtime protocol, accounts and pairing, session event mirroring, and
   attachments. PostgreSQL is the durable source of truth; Redis is optional.
+  Each deployment runs one server instance.
 - **Connector** (`src/services/connector`) runs on each working machine, scans
   the native stores of Codex, Claude Code, DSH, and ACP agents, and executes
-  commands on demand. It dials out to the Server and opens no inbound port. For
+  commands on demand. It dials out to the server and opens no inbound port. For
   DSH, the DSH Web bridge, when available, supplies the model catalog, live
-  stream, approvals and questions, and steering; `turn/start` and `turn/end` are
-  explicit turn boundaries, failed turns keep their error (for example
-  `429 RATE_LIMIT`), and synthetic or continuation turns with no human user
-  message start their own turn. When events arrive after a closed turn's
-  `turn/end`, the Server re-materializes the window from the native session;
-  during a DSH cache rebuild the Connector keeps fresh ordinals and carries over
-  only old revisions.
+  stream, approvals and questions, and steering.
 - **Web client** (`src/apps/client`) is the React/TypeScript UI served by the
-  Server at the origin root; the desktop and Android shells reuse it.
-  `aw.services` adapts to the DSH 0.3 session contract: history loading with
-  deferred `consumeOlder`, retain facets and connection counts, pending
-  submission attachments, `remote.$stream`/`sessionStatus`, `toolResults`,
-  session events, and Cordis 4.2 session scope; AW keeps its own model/Harness
-  picker. `aw-services.client.ts` is a small entry module; the services live in
-  focused modules under `src/apps/client/src/aw-services/`.
-  `node scripts/vendor-dsh.mjs` mirrors the vendored tree and applies the
-  patches under `src/apps/client/vendor/dsh/patches/`; builds verify
-  `vendor/dsh/INTEGRITY.json` offline, the first-screen gzip budget is 2 MB
-  (production overruns fail), and `scripts/aw-boot-audit.mjs` checks entry
-  activation, boot errors, mounted slots, and root UI rendering.
+  server at the origin root; the desktop and Android shells reuse it. See
+  [Architecture](docs/architecture.md) and [Development](docs/development.md) for
+  the embedded DSH Web adaptation, vendoring, and build gates.
 
 See [Architecture](docs/architecture.md) for the component diagram, protocol,
 and data model; [Configuration](docs/configuration.md) for server variables and
-Connector flags; and [API](docs/api.md) for the realtime and REST surfaces.
+Connector flags; [API](docs/api.md) for the realtime and REST surfaces;
+[Security](docs/security.md) for the trust model; and [Operations](docs/operations.md)
+for deployment, backups, and upgrades.
 
 ## Requirements and status
 
-**Agents Waystation 0.1.1 is a preview using protocol v2.** Interfaces and
+**Agents Waystation 0.1.2 is a preview using protocol v2.** Interfaces and
 schemas may change. The server, web client, and Linux/macOS Connector are the
 supported path.
 
@@ -375,11 +267,11 @@ supported path.
 | Linux / macOS Connector | Works, including the systemd unit and LaunchAgent installers. |
 | Windows Connector | Preview. Runs from a per-user startup entry; a native Windows service is not implemented. |
 | Desktop app | Windows/macOS preview with a bundled Connector sidecar. Installers are **unsigned**. |
-| Android app | Arm64 preview APK from CI is signed with the shared **preview (debug) keystore**. It is a viewer/controller with no sidecar and loads the server's web client. |
+| Android app | Arm64 preview APK from CI is signed with the project preview (debug) key. v0.1.2 uses a different signing key from v0.1.1, so uninstall the old APK first. It is a viewer/controller with no sidecar and loads the server's web client. |
 | Hosted instance | [aw.wkcaeser.top](https://aw.wkcaeser.top) — best-effort preview, open registration; use it to try the product, self-host for anything private. |
 | iOS | Not supported. |
 | Scaling | Single server instance; multi-replica deployment is not supported. |
-| Language | The UI is Chinese-first with an English locale available (coverage still improving); the README is bilingual and the detailed guides are English. |
+| Language | The UI is Chinese-first with an English locale available (coverage still improving); the README is bilingual and the detailed guides are mostly English. |
 
 ## Documentation
 
@@ -389,7 +281,7 @@ entry points, grouped by task:
 **Get started**
 
 - [Getting started](docs/getting-started.md) — Docker, first user, Connector, clients.
-- [0.1.1 release notes](docs/releases/v0.1.1.md) — full current behavior and upgrade notes.
+- [0.1.2 release notes](docs/releases/v0.1.2.md) — full current behavior and upgrade notes.
 
 **Run and operate**
 
@@ -414,16 +306,10 @@ entry points, grouped by task:
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 first. Report security issues through [SECURITY.md](SECURITY.md), not publicly.
 
-- Run `make check` before pushing: repository checks, vendor integrity, the
-  first-screen budget gate, version and protocol checks, Go tests and vet, and
-  TypeScript type checks plus client unit tests. `make test-race` runs the Go
-  race suite. The full `e2e/v2` suite needs the isolated stack and runs through
-  the manual `e2e.yml` workflow on the self-hosted `waystation-e2e` runner or
-  locally; public CI also runs desktop/phone boot audits and the vendor replay
-  job. `scripts/e2e-stack.sh` defaults to mock steering and 15-second slow
-  turns, and a non-default development database container can be named with
-  `E2E_DB_CONTAINER`. See [Development](docs/development.md) for commands and
-  the isolated stack.
+- Run `make check` before pushing; `make test-race` runs the Go race suite. The
+  full `e2e/v2` suite needs the isolated stack and runs through the manual
+  `e2e.yml` workflow or locally; see [Development](docs/development.md) for
+  commands and the stack.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`,
   `fix:`, `docs:`, `refactor:`).
 - Keep pull requests focused. One concern per PR is easier to review and revert.

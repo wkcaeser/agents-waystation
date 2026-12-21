@@ -297,6 +297,55 @@ func TestSessionKeysetPaginationIsStableAcrossNullNativeUpdatedAtAndTies(t *test
 	}
 }
 
+func TestSessionKeysetPaginationSurvivesIdenticalCatalogRescan(t *testing.T) {
+	pool := testStorePool(t)
+	store := NewStore(pool)
+	ctx := context.Background()
+	user, err := store.CreateUser(ctx, "rescan-"+uuid.NewString()+"@example.com", "hash", "Rescan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := pairTestHost(t, store, user.ID, "Host", "host.local")
+	harnessID := upsertTestHarness(t, store, user.ID, host.ID, "codex", "Codex", true)
+	nativeMS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	sessions := []*waystationv2.SessionSummary{
+		{SessionId: "a", HarnessId: "key", NativeSessionId: "native-a", Title: "First", UpdatedAtUnixMs: nativeMS, SourceState: "available", Model: "model-a"},
+		{SessionId: "b", HarnessId: "key", NativeSessionId: "native-b", Title: "Second", UpdatedAtUnixMs: nativeMS, SourceState: "available"},
+	}
+	upsert := func() {
+		t.Helper()
+		if err := store.UpsertSessions(ctx, user.ID, host.ID, map[string]string{"key": harnessID}, sessions); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsert()
+	// Use deterministic old ingestion times rather than sleep for the rescan
+	// to receive a strictly later database timestamp.
+	if _, err := pool.Exec(ctx, `UPDATE agent_sessions SET updated_at='2026-01-01T00:00:00Z' WHERE host_id=$1`, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	first, cursor, err := store.ListSessions(ctx, user.ID, host.ID, "", 1, "")
+	if err != nil || cursor == "" || len(first) != 1 || first[0].ID != "b" {
+		t.Fatalf("first page = %v, cursor %q, error %v; want b and a cursor", first, cursor, err)
+	}
+	// The next complete scan may omit selection fields; omitted values leave
+	// the stored model unchanged and must not move the pagination boundary.
+	sessions[0].Model = ""
+	upsert()
+	second, next, err := store.ListSessions(ctx, user.ID, host.ID, "", 1, cursor)
+	if err != nil || next != "" || len(second) != 1 || second[0].ID != "a" || second[0].Model != "model-a" {
+		t.Fatalf("second page after rescan = %v, cursor %q, error %v; want a with its stored model", second, next, err)
+	}
+
+	// An actual metadata change must still update the row.
+	sessions[0].Title = "Renamed"
+	upsert()
+	changed, _, err := store.ListSessions(ctx, user.ID, host.ID, "renamed", 1, "")
+	if err != nil || len(changed) != 1 || changed[0].ID != "a" {
+		t.Fatalf("renamed search = %v, err %v; want a", changed, err)
+	}
+}
+
 func TestSessionsHandlerUsesQueryAliasCursorAndLimitContract(t *testing.T) {
 	fx := newSessionSearchFixture(t)
 	server := newCommandTestServer(t, fx.store)

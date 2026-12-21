@@ -35,7 +35,7 @@ signed attachment URLs. Refresh tokens are opaque and unaffected by the secret.
 | --- | --- | --- |
 | `WAYSTATION_ACCESS_TTL` | `15m` | Access JWT lifetime, stored in the `HttpOnly`, same-site `ws_session` cookie |
 | `WAYSTATION_REFRESH_TTL` | `720h` | Refresh-token lifetime (30 days); rotation is per family with a grace window |
-| `WAYSTATION_REFRESH_GRACE` | `30s` | Window in which a just-rotated token still works, so two tabs do not log each other out |
+| `WAYSTATION_REFRESH_GRACE` | `30s` | Window in which a just-rotated token still works, so two tabs do not log each other out; `0` disables the grace window, so reuse of a rotated token is treated as replay |
 | `WAYSTATION_REFRESH_RETENTION` | `720h` | Rows that expired longer ago than this are deleted (revoked rows are always kept at least the grace window); `0` disables cleanup |
 
 ### Session history and retention

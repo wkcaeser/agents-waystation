@@ -194,6 +194,67 @@ func TestV2SubscriptionFlushOrdersBufferedFramesAndDedupes(t *testing.T) {
 	assertNoV2Frame(t, client)
 }
 
+func TestV2SubscriptionKeepsNewerInitialSnapshot(t *testing.T) {
+	const sessionID = "session-1"
+	snapshotFrame := func(to, head int64, pending bool, events ...int64) *waystationv2.ServerFrame {
+		from := int64(0)
+		if len(events) > 0 {
+			from = events[0]
+		}
+		return &waystationv2.ServerFrame{Body: &waystationv2.ServerFrame_Snapshot{Snapshot: &waystationv2.SnapshotFrame{
+			SessionId: sessionID, FromSeq: from, ToSeq: to, Events: testEventsForSeq(events...),
+			Coverage: &waystationv2.Coverage{LatestSeq: head}, Pending: pending,
+		}}}
+	}
+	t.Run("older refresh cannot replace initial window", func(t *testing.T) {
+		hub := newV2Hub()
+		client := newClientConnV2(nil, "user-1", "device-1")
+		hub.AddClient(client)
+		sub := hub.Subscribe(client, sessionID)
+
+		// The refresh and seq 2 arrive before the subscribe handler reads its
+		// window. Both are buffered, but its initial window already has seq 2.
+		hub.BroadcastSessionFrame(sessionID, snapshotFrame(1, 1, false, 1))
+		hub.BroadcastSessionEvents(sessionID, testEventsForSeq(2))
+		client.enqueue(snapshotFrame(2, 2, false, 1, 2))
+		if !sub.finish(2) {
+			t.Fatal("subscription did not activate")
+		}
+		if snapshot := nextV2Frame(t, client).GetSnapshot(); snapshot.GetToSeq() != 2 {
+			t.Fatalf("first frame snapshot ends at %d, want 2", snapshot.GetToSeq())
+		}
+		select {
+		case encoded := <-client.send:
+			var frame waystationv2.ServerFrame
+			if err := proto.Unmarshal(encoded, &frame); err != nil {
+				t.Fatal(err)
+			}
+			t.Fatalf("flush sent an older snapshot or duplicate event: %v", &frame)
+		default:
+		}
+	})
+	t.Run("same head can finish an empty materialization", func(t *testing.T) {
+		hub := newV2Hub()
+		client := newClientConnV2(nil, "user-1", "device-1")
+		hub.AddClient(client)
+		sub := hub.Subscribe(client, sessionID)
+
+		// A reset preserves the coverage head despite clearing the window.
+		// Final materialization may find no events but still clears pending.
+		client.enqueue(snapshotFrame(0, 2, true))
+		hub.BroadcastSessionFrame(sessionID, snapshotFrame(0, 2, false))
+		if !sub.finish(2) {
+			t.Fatal("subscription did not activate")
+		}
+		if snapshot := nextV2Frame(t, client).GetSnapshot(); !snapshot.GetPending() {
+			t.Fatal("first frame did not announce pending materialization")
+		}
+		if snapshot := nextV2Frame(t, client).GetSnapshot(); snapshot == nil || snapshot.GetPending() || snapshot.GetCoverage().GetLatestSeq() != 2 {
+			t.Fatalf("same-head refresh did not clear pending: %v", snapshot)
+		}
+	})
+}
+
 // TestV2HubBroadcastRespectsByteBudget verifies large events are split into
 // frames bounded by both the event count and the configured byte budget.
 func TestV2HubBroadcastRespectsByteBudget(t *testing.T) {

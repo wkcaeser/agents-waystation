@@ -2,7 +2,7 @@
 
 Agents Waystation is a self-hosted, single-tenant control plane. This page
 describes the trust model, the controls that are implemented, their limits, and
-a hardening checklist for the 0.1.1 preview (WTP v2). It is a preview release:
+a hardening checklist for the 0.1.2 preview (WTP v2). It is a preview release:
 review the source before exposing an instance to the public internet.
 
 ## Trust model
@@ -45,6 +45,8 @@ Details:
 - Refresh tokens **rotate**. Reusing a just-rotated token inside a 30-second
   grace window is treated as a concurrent tab; reuse outside it, or without an
   active family member, is treated as replay and revokes the whole token family.
+  `WAYSTATION_REFRESH_GRACE=0` disables the grace window, so reuse of a
+  just-rotated token is treated as replay.
 - Every access token carries the device id it was issued for. REST requests and
   the realtime WebSocket reject a token whose device row is missing or revoked;
   tokens without a device claim (legacy tokens) remain accepted.

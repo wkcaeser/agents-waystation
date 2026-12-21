@@ -87,8 +87,8 @@ type SynthItem struct {
 	NativeIdentity string
 	// TurnKey names the native turn (for example the DSH native turn number or
 	// a Claude/ACP user item id). On SynthTurnStart/SynthTurnEnd it anchors the
-	// explicit turn boundary; on SynthUser it anchors the turn that message
-	// opens when no explicit turn is active. When set, turn/step ids derive
+	// explicit turn boundary; on SynthUser it can match a current explicit
+	// turn or anchor a newly opened turn. When set, turn/step ids derive
 	// from it instead of the positional turn counter, so inserting an earlier
 	// turn leaves later turn/step ids stable. Empty preserves positional ids.
 	TurnKey string
@@ -165,8 +165,8 @@ type conversationBuilder struct {
 	turnOpen      bool
 	stepOpen      bool
 	stepTools     bool
-	// explicitTurn marks a turn opened by SynthTurnStart: a following user
-	// message belongs to that same turn instead of starting another one.
+	// explicitTurn lets a user message join a turn opened by SynthTurnStart.
+	// A keyed input can join repeatedly; the legacy unkeyed input joins once.
 	explicitTurn bool
 
 	assistantBlocks []*waystationv2.ContentBlock
@@ -385,10 +385,16 @@ func (b *conversationBuilder) consume(item SynthItem) {
 		b.lastOrdinal = firstNonEmpty(item.Ordinal, ordinal)
 		b.lastTS = ts
 	case SynthUser:
-		if !b.turnOpen || !b.explicitTurn {
-			b.beginTurnWithKey(ts, ordinal, item.TurnKey)
+		turnKey := strings.TrimSpace(item.TurnKey)
+		joinsExplicitTurn := b.turnOpen && b.explicitTurn && (turnKey == "" || turnKey == b.turnKey)
+		if !joinsExplicitTurn {
+			b.beginTurnWithKey(ts, ordinal, turnKey)
+		} else if turnKey != "" {
+			// Separate assistant work on either side of a steer, without
+			// closing the native turn before its actual end arrives.
+			b.closeStep(ts, b.lastOrdinal)
 		}
-		b.explicitTurn = false
+		b.explicitTurn = joinsExplicitTurn && turnKey != ""
 		blocks := compactBlocks(item.Blocks...)
 		if len(blocks) == 0 {
 			blocks = compactBlocks(textBlock("[unsupported user content]"))
@@ -405,6 +411,9 @@ func (b *conversationBuilder) consume(item SynthItem) {
 				partKey = fmt.Sprintf("%s:part%d", baseKey, index)
 			}
 			event := NewUserMessageEvent(b.harnessKind, b.sessionID, partKey, chunk, rpcID, item.TimeZone, ts)
+			if b.explicitTurn {
+				event.TurnId = nativeTurnID(b.harnessKind, b.sessionID, b.turnKey)
+			}
 			assets := remapAssetIndexes(item.LocalAssets, 0, len(item.Blocks), len(chunk))
 			b.appendEventWithAssets(event, b.ord(ordinal, 40+index), assets)
 			if rpcID != "" && len(b.drafts) > 0 {

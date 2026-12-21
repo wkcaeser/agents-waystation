@@ -7,6 +7,21 @@ Server 在这些机器和你用来查看、引导智能体的设备之间转发�
 
 本页介绍各组件、事件模型和存储边界。逐项请求的详细说明见 [API 和实时协议](api.md)。
 
+<a name="contents"></a>
+
+## 目录
+
+- [当前功能一览](#current-feature-map)
+- [组件](#components)
+- [Harness 模型：原生存储与驱动](#harness-model-native-stores-and-drivers)
+- [实时协议（WTP v2）](#realtime-protocol-wtp-v2)
+- [对话事件模型](#conversation-event-model)
+- [数据持久化](#persistence)
+- [单实例部署](#single-instance-deployment)
+- [安全边界](#security-boundaries)
+- [不在范围内](#not-in-scope)
+- [相关文档](#related-documentation)
+
 <a name="current-feature-map"></a>
 
 ## 当前功能一览
@@ -34,9 +49,9 @@ flowchart TD
 
 | 功能 | 当前设计与限制 |
 | --- | --- |
-| 账号与访问 | 登录和验证、与所属账号绑定的主机配对、按所有者隔离的会话/命令/文件访问，以及尽力维护、按用户限定的审计记录。参见[安全](security.md)和 [API](api.md)。 |
+| 账号与访问 | 登录和验证、与所属账号绑定的主机配对、按所有者隔离的会话/命令/文件访问，以及尽力维护、按用户限定的审计记录。刷新宽限期为 0 时不保留宽限。参见[安全](security.md)和 [API](api.md)。 |
 | 主机与 Harness | 原生存储和绑定的执行驱动共同提供合并后的能力与各主机的模型目录。主机详情展示 Connector 能采集的资源监控数据。参见 [Harness 模型](#harness-model-native-stores-and-drivers)和[监控](monitoring.md)。 |
-| 会话与对话记录 | Connector 发现原生会话；Server 管理共享的有序事件窗口和已读状态，以 keyset 分页列出会话并只搜索元数据；客户端通过 WTP v2 同步。参见下文各组件及 [API](api.md)。 |
+| 会话与对话记录 | Connector 发现原生会话；Server 管理共享的有序事件窗口和已读状态，以 keyset 分页列出会话并只搜索元数据。确认没有对话记录和待处理队列的 DSH 空草稿不进入列表，但保留会话身份。客户端通过 WTP v2 同步。参见下文各组件及 [API](api.md)。 |
 | 智能体命令与协作 | 主机执行已获准的提示词，处理审批和提问，并在声明支持时提供引导功能。Server 管理持久化队列，向所属 Connector 派发命令并如实报告失败。参见[队列行为](queue.md)。 |
 | 资源与主机文件 | 附件由 Server 存储；主机文件请求转发给 Connector，由后者在授权路径内处理，并通过符号链接安全的根目录约束进行限制。客户端可预览和下载受支持的资源。参见[文件](files.md)。 |
 | Web 与原生客户端 | 托管的 Web 构建将 DSH 渲染适配到 AW 服务；桌面和 Android 端通过带导航守卫的外壳加载托管客户端。浏览器推送、会话搜索、`/s/<id>` URL 同步和 AW 自有设置位于客户端。参见[客户端功能清单](DSH_WEB_FEATURES.zh-CN.md)和 [DSH Web 升级检查清单](DSH_WEB_UPGRADE_CHECKLIST.zh-CN.md)。 |
@@ -89,7 +104,9 @@ Android 应用仅用于查看和控制。
 - PostgreSQL 是账号、主机、会话、保留的事件窗口、已读状态、队列记录、命令、附件元数据、会话文件索引和最新主机指标快照的权威数据源。
   PostgreSQL 还保存只追加的审计日志。Redis 可选，不保存任何持久化的权威数据。
 - 为每个会话分配连续的 `seq`，校验并持久化来自 Connector 的事件，再分发给订阅者；打开空窗口时从原生会话生成内容，
-  也会识别受损窗口并从原生会话重建。订阅在初始快照/重放发送期间缓冲实时广播，缓冲溢出时关闭连接让客户端重新同步；
+  也会识别受损窗口并从原生会话重建。订阅在初始快照/重放发送期间缓冲实时广播，缓冲溢出时关闭连接让客户端重新同步。
+  序号早于已发送窗口的缓冲快照会被丢弃，但序号相同的快照仍可用于结束物化或修复。只有保留了原生起点（或确认原生窗口为空）才标记历史完整；
+  后续分块不会抹掉仍保留的起点，重放已淘汰的首回合也不会关闭更早历史入口。
   同一会话的日志写入由按会话的锁保护，锁跨提交和广播持有，因此不会阻塞事件接收。尾部物化由按订阅者的引用声明门控。
   Connector 公布 `events.materialization.final`：支持该能力的 Connector 只在 `EventBatch.Final` 时完成
   （10 秒初始/兜底超时，分块到达会延长，并带在途看门狗）。若看门狗在分块仍在途时到期，Server 会立即移除 priming 门控且不进行数据库 I/O，
@@ -107,6 +124,7 @@ Android 应用仅用于查看和控制。
   最多等待 10 秒兜底，以免排队的发送和中断与初始扫描竞争。
 - 提供支持 keyset 分页的 `GET /api/v1/sessions`（`limit` 默认 100、最大 200，不透明 `cursor`）和仅限元数据的搜索
   （`query`，别名 `q`），以及按用户限定、可按 action 过滤的 `GET /api/v1/audit` 审计时间线。
+  Connector 重扫且目录内容不变时，不会刷新用于打破同时间戳排序并列的更新时间，避免会话越过已有游标。
 - 在 PostgreSQL advisory lock 下应用内嵌迁移，为每个已应用迁移校验 SHA-256 校验和，不一致时拒绝启动。
 - 从 `WAYSTATION_WEB_DIR` 提供静态客户端；单节点部署不需要额外的 Web 服务器。静态响应带有
   `X-Content-Type-Options`、`Referrer-Policy` 和不限制脚本、仅固定框架/基准/对象来源的 CSP。
@@ -135,10 +153,10 @@ Android 应用仅用于查看和控制。
   pending/在途标记（并清理孤立标记），每个会话最多只有一个未确认的持久事件批次（瞬时 delta 帧除外）；后续批次在队头确认前保持持久，
   确认会唤醒刷新循环。`internal` 和 `upsert_failed` 拒绝可重试，永久拒绝通过新增的 `outbox.quarantined` 列隔离（最多保留 1,000 行、
   不参与活动裁剪，并以 `outboxQuarantined` 上报）。Harness/会话元数据快照按类型全局有序，旧快照在途或等待重试时新快照不会越过它。
-  被永久拒绝的事件批次会立即触发合并的全窗口物化重同步，并在重同步被接受前暂扣该会话的后续事件帧。持久化的 `outbox_resync` 标记
-  只在一轮完整重放中的所有重放物化批次（使用 Materialization 和 Final）都被确认后清除；重放期间若发生快速永久拒绝或裁剪，
-  该轮重放会中止、丢弃部分重放行并保留/重写持久标记，因此被拒绝、部分完成或被裁剪的重放分块绝不能被误认为已接受。
-  每个连接都会根据持久标记和发件箱行重建内存重同步状态，被裁剪的重放行会再次重放，重启后重同步重放仍排在后续事件行之前。
+  被永久拒绝的事件批次会立即触发合并的全窗口物化重同步，并在重同步被接受前暂扣该会话的后续事件帧。持久化的 `outbox_resync`
+  标记以最终批次 ID 区分重放代次；重连只继续最终批次已落盘的当代重放，不完整或已失效的代次从原生历史重建。普通窗口请求不会
+  完成或越过重放。重放分块或新入队事件若遭永久拒绝或裁剪，可使该代失效。只有当前代全部批次（含最终批次）获确认后，
+  才在删除最终发件箱行的同一事务内清除其标记。
   来自旧对端的过期帧会把会话标记为积压，避免后续帧越过它；来自已关闭旧连接的结果不会在新连接上被标记为在途。
   只读的 `status`/`doctor` 无需写入即可读取隔离列出现之前的 index.db 结构。
 - 采集主机资源指标，通过同一条已认证的 WebSocket 按需提供文件数据块；受控机器不开入站端口。
@@ -170,8 +188,8 @@ Android 应用仅用于查看和控制。
   插槽延迟注册失败会与插槽缺失超时分开报告。
 - 账号设置对话框提供 Web Push 启用/停用开关（不支持、已拒绝、服务端未启用、已启用、已停用和错误状态）。
   会话搜索调用 `GET /api/v1/sessions`，支持取消和短时页面缓存；活动会话通过 `pushState`/`replaceState`/`popstate`
-  与 `/s/<id>` 同步，并规范化旧别名。待处理的深链只会被 2 秒意图窗口内发生在侧边栏容器中的会话/工作区控件上的真实用户手势取代，
-  用户主动新建草稿会取消正在打开的深链并清理 `/s/<id>`；选择被清空时不会写入会话 URL。
+  与 `/s/<id>` 同步，并规范化旧别名。浏览器前进或后退会取消旧查询，即使目标已经选中。对于选择变化，只有 2 秒意图窗口内
+  的侧边栏会话/工作区控件操作才会取代待处理的深链。用户主动新建草稿会取消正在打开的深链并清理 `/s/<id>`；选择被清空时不会写入会话 URL。
   对话框支持焦点陷阱、Escape 关闭和焦点恢复；文件路径和主机行可用键盘操作。
 - 只要选中了临时草稿，路线同步就会把陈旧的 `/s/<上一会话>` URL 替换为 `/`；草稿激活时
   popstate 到 `/` 会保留草稿而不调用 `clearMain`。Harness/模型选择器通过 `picker-history.ts`
@@ -302,6 +320,7 @@ DSH 实时流从持久回合键推导临时 `assistant/delta` 步骤 ID：回合
 Codex rollout 的 `event_msg` `task_started`、`task_complete`、`turn_aborted` 标记（带 `turn_id` 及开始/完成时间戳）和条目的
 `turn_id` 是权威来源；SQLite 历史回退读取 `thread_turns` 与 `thread_items.turn_id`。转换器为每个原生回合输出显式
 `turn/start`/`turn/end`，把 interrupted/aborted 结果映射为 `aborted`、failed 映射为 `error`，进行中的运行回合保持打开；
+同一个原生回合内记录的引导消息保留为该回合的额外用户输入，不会开启新回合。
 仅在缺少回合元数据时回退到旧版位置折叠。因此被中断的用户回合不会与之后的自动化或心跳运行合并为一个超长回合。
 
 顶层 rollout `response_item` 中以 `<external_automation_run` 或 `<heartbeat` 开头的用户消息会捕获为
@@ -313,8 +332,8 @@ Codex 显示清理会移除助手文本中任意位置（开头、结尾、嵌�
 保留周围报告文本且不会重复附加内嵌消息；若只剩心跳块，则提取其中的 `<message>` 文本（没有消息时丢弃该条目），
 字面量或未闭合的 `<heartbeat` 文本会原样保留。随后按配对花括号和带引号字符串规则剥离 `::inbox-item{...}` 提示指令，
 并在 rollout 与 SQLite 两条路径过滤合成用户提示词
-（`<external_automation_run>`、`<heartbeat>`、`<turn_aborted>` 及环境/技能/权限块）。带 `## My request:` 标记的用户消息附件前言
-会缩减为去掉首尾空白的请求文本（兼容 LF/CRLF）；不含该标记的文本保持不变。自动化会话仍作为带干净标题和消息文本的
+（`<external_automation_run>`、`<heartbeat>`、`<turn_aborted>` 及环境/技能/权限块）。只有开头带 Codex 附件前言，且有单独一行
+`## My request:` 时才提取请求正文（兼容 LF/CRLF）；普通 Markdown 中的同名标题保持不变。自动化会话仍作为带干净标题和消息文本的
 对话显示，不并入用户聊天；自动化输入会以带标签的输入气泡显示在助手/工具事件之前。扫描摘要、SQLite 发现和 SQLite 历史在原始标题为空、为心跳/自动化提示词或通用 `Codex session …`
 回退时，使用 `state_5.sqlite` 的 `threads.name`（或非合成的 `first_user_message`），同时保留正常标题。
 
@@ -322,6 +341,12 @@ Connector 的 SQLite 缓存存储解析后每个条目的内容哈希、修订�
 保留新分配的顺序号，使新插入的回合边界和生成条目排在其划分的事件之前，避免把续接回合折叠进上一回合。
 对 Codex 还持久化会话的 `native_turns_json` 与条目的 `turn_id`；一次性的 `native-turns-titles-automation-v2` 规范化会清除
 Codex 缓存的偏移与条目，使既有会话（包括自动化输入）被重新解析并按需刷新或重新物化。
+
+DSH 可以在发送首条提示词之前持久化普通会话。当可读的受支持原生日志只有已知的初始化或选择记录时，Connector 报告
+`dsh_blank`。存在已接收的输入、命令、回合、显式标题或不认识的事件时保持可见；日志缺失或读失败不能作为草稿为空的证据。
+除非 AW 还保留对话事件或进行中、可重试的队列工作，Server 会在分页前将确认的空草稿从列表和元数据搜索中排除，不删除、
+不归档，也不改变其直接地址。Connector 升级后会在首次扫描时重新分类现有草稿；检测到真实活动后，同一条会话重新可见。
+无显式标题的 DSH 会话优先使用首条提示词，无法取得时使用去掉 `session-` 前缀的短 ID。
 
 DSH Web 是 DSH 原生存储可选的环回驱动。它用 `web.log` 中的 DSH Web 启动令牌换取 API Cookie，通过 0.3 的 `models/catalog`
 Remote 读取模型目录（较旧主机回退到 `session/modelCatalog` 端点），并使用 DSH Web 会话控制器处理提示词、引导（`session/prompt`，
@@ -567,10 +592,15 @@ Redis 限流调用 200 ms 超时，失败后熔断 5 秒，将流量交给内存
 
 ## 相关文档
 
+- [文档索引](README.zh-CN.md)
+- [快速入门](getting-started.md)
 - [API 和实时协议](api.md)
+- [开发](development.md)
+- [贡献指南](../CONTRIBUTING.md)
 - [持久化发送队列](queue.md)
 - [主机监控](monitoring.md)
 - [主机文件](files.md)
 - [配置](configuration.md)
 - [运维](operations.md)
 - [安全](security.md)
+- [变更日志](CHANGELOG.zh-CN.md)

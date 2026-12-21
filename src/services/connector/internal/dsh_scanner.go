@@ -40,11 +40,9 @@ func classifyDSHSessionFile(name string) (version int, supported, known bool) {
 // plus session_items to emit only new/changed items.
 //
 // Delegated subagent sessions (origin="subagent" or delegationDepth>0) are
-// parsed for the local cache but never reported. The sync protocol is additive:
-// SessionSnapshot has no delete/tombstone field and the Server ignores Complete,
-// so this filter cannot retract a summary row that an older Connector already
-// stored. The Server only hides rows whose archived_at is set, which requires a
-// one-time operator cleanup for pre-existing DSH subagent rows.
+// parsed for the local cache but never reported. Ordinary blank drafts are
+// reported with dshBlankSourceState so the Server can hide both a new draft and
+// a draft imported by an older Connector, without changing its identity.
 type DSHScanner struct {
 	cfg    Config
 	state  State
@@ -105,6 +103,8 @@ func NewDSHScanner(cfg Config, state State, index *Index, probeFn dshProbeFunc, 
 		}
 		if session.SourceState == dshSubagentSourceState {
 			scanner.hidden[session.SessionID] = struct{}{}
+		}
+		if session.SourceState == dshSubagentSourceState || session.SourceState == dshBlankSourceState {
 			scanner.classified[session.SessionID] = struct{}{}
 		}
 	}
@@ -247,6 +247,10 @@ func (s *DSHScanner) Scan(ctx context.Context) (ScanResult, error) {
 				// Keep the subagent marker instead of exposing a "missing" row.
 				continue
 			}
+			if session.SourceState == dshBlankSourceState {
+				// A deleted draft must not reappear as a missing conversation.
+				continue
+			}
 			if _, ok := observed[id]; ok {
 				continue
 			}
@@ -365,6 +369,7 @@ func (s *DSHScanner) scanFile(ctx context.Context, path string) (*ParsedSession,
 		return nil, false, err
 	}
 	subagent := dshHeaderIsSubagent(parsed.header)
+	blank := parsed.isBlank()
 	root := dshSessionRoot(s.cfg.DSHHome)
 	lastSeq := int64(-1)
 	if hasRecord {
@@ -379,6 +384,7 @@ func (s *DSHScanner) scanFile(ctx context.Context, path string) (*ParsedSession,
 		}
 		state.malformed = parsed.malformed
 		state.subagent = subagent
+		state.blank = blank
 		updated, buildErr := state.build()
 		if buildErr != nil {
 			return nil, false, buildErr
@@ -413,6 +419,7 @@ func (s *DSHScanner) scanFile(ctx context.Context, path string) (*ParsedSession,
 	// The header in the file is authoritative even if an older cached item was
 	// produced before delegated sessions were classified.
 	state.subagent = subagent
+	state.blank = blank
 	updated, err := state.build()
 	if err != nil {
 		return nil, false, err

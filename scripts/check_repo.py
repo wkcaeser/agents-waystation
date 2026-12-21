@@ -55,6 +55,7 @@ REQUIRED = [
     "docs/desktop.md",
     "docs/android.md",
     "docs/releases/v0.1.1.md",
+    "version.json",
     "src/README.md",
     "scripts/check_repo.py",
     ".github/workflows/ci.yml",
@@ -105,7 +106,18 @@ def warn(message: str) -> None:
 
 
 def check_required() -> None:
-    for rel in REQUIRED:
+    required = REQUIRED.copy()
+    try:
+        version = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            err("version.json: expected a version in X.Y.Z form")
+        else:
+            notes = f"docs/releases/v{version}.md"
+            if notes not in required:
+                required.append(notes)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        err(f"could not read version.json: {error}")
+    for rel in required:
         path = ROOT / rel
         if not path.is_file():
             err(f"missing required file: {rel}")

@@ -108,6 +108,12 @@ function fakeBrowser(initialUrl: string) {
       apply(entries[index]!)
       window.dispatch('popstate')
     },
+    forward() {
+      if (index + 1 >= entries.length) return
+      index += 1
+      apply(entries[index]!)
+      window.dispatch('popstate')
+    },
   }
 }
 
@@ -351,6 +357,73 @@ describe('startRouteSync: stock selection ↔ URL', () => {
     expect(workspace.openSession).not.toHaveBeenCalled()
     expect(browser.location.pathname).toBe('/s/other')
     expect(getActiveSession()).toBe('other')
+    handle.dispose()
+  })
+
+  it('cancels a slow history open when navigating back to the still-selected session', async () => {
+    const selection = fakeSelection('current')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+    }
+    const browser = fakeBrowser('/s/legacy')
+    browser.history.pushState(null, '', '/s/current')
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical!: (id: string) => void
+    const canonical = new Promise<string>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const fetchCanonical = vi.fn(() => canonical)
+    const handle = startRouteSync({ getWorkspace: () => workspace, publish: publishActive(), fetchCanonical })
+
+    browser.back()
+    await flush()
+    expect(fetchCanonical).toHaveBeenCalledWith('legacy')
+    // Forward returns to the same session that is still selected; it does not
+    // need a new fetch, but must invalidate the outstanding alias lookup.
+    browser.forward()
+    resolveCanonical('canonical')
+    await flush()
+
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(browser.location.pathname).toBe('/s/current')
+    expect(getActiveSession()).toBe('current')
+    expect(selection.getSnapshot().sessionId).toBe('current')
+    handle.dispose()
+  })
+
+  it('cancels the pending history open when returning to a draft without clearing it', async () => {
+    const selection = fakeSelection('draft:input')
+    const workspace = {
+      selection,
+      openSession: vi.fn((id: string) => selection.set(id)),
+      clearMain: vi.fn(),
+    }
+    const browser = fakeBrowser('/')
+    browser.history.pushState(null, '', '/s/legacy')
+    browser.back()
+    vi.stubGlobal('window', browser.window)
+    vi.stubGlobal('location', browser.location)
+    let resolveCanonical!: (id: string) => void
+    const canonical = new Promise<string>((resolve) => {
+      resolveCanonical = resolve
+    })
+    const fetchCanonical = vi.fn(() => canonical)
+    const handle = startRouteSync({ getWorkspace: () => workspace, publish: publishActive(), fetchCanonical })
+
+    browser.forward()
+    await flush()
+    expect(fetchCanonical).toHaveBeenCalledWith('legacy')
+    browser.back()
+    resolveCanonical('canonical')
+    await flush()
+
+    expect(workspace.clearMain).not.toHaveBeenCalled()
+    expect(workspace.openSession).not.toHaveBeenCalled()
+    expect(browser.location.pathname).toBe('/')
+    expect(getActiveSession()).toBeNull()
+    expect(selection.getSnapshot().sessionId).toBe('draft:input')
     handle.dispose()
   })
 

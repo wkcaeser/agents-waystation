@@ -69,4 +69,3 @@ export function planSessionRoute(
   if (current !== null) return { pathname: '/', method: 'push' }
   return { pathname: currentPathname, method: 'none' }
 }
-

@@ -6,10 +6,51 @@ This is the repository's chronological record of feature changes and their
 reasons. Add a dated entry under **Unreleased**, newest first, then group entries
 under the released AW version when shipped. In the same change, update the
 [current project feature architecture](architecture.md#current-feature-map)
-or its relevant feature detail. Use the [release notes](releases/v0.1.1.md)
+or its relevant feature detail. Use the [release notes](releases/v0.1.2.md)
 for version-specific downloads and installation instructions.
 
 ## Unreleased
+
+No unreleased entries yet.
+
+## 0.1.2 preview — 2026-12-21
+
+[Downloads, upgrade instructions and known limitations](releases/v0.1.2.md)
+
+### 2026-12-21 — Keep newer conversation state during navigation and reconnect
+
+- **Connector recovery.** Restarting between history replay chunks no longer
+  turns a partial replay into a completed repair. A durable generation separates
+  repair chunks from ordinary window requests; only a fully accepted current
+  generation clears the repair marker.
+- **Realtime subscriptions.** A buffered snapshot from an older event head can
+  no longer replace the newer initial window. Same-head snapshots still reach
+  the client when, for example, an empty materialization finishes.
+- **Older history.** Replaying native turns that were already evicted no longer
+  hides “Load earlier”. Continuation chunks keep a proven native start unless
+  the retained window actually loses it.
+- **Session pagination.** An unchanged Connector catalog scan no longer moves
+  sessions past an existing page cursor when native timestamps are tied.
+- **Browser history.** Back/Forward cancels any older alias lookup, even when
+  landing on the already-selected session or returning to a draft at `/`.
+  A late response can no longer reopen the abandoned conversation.
+- **Codex text.** Strip `## My request:` only as part of a Codex attachment
+  wrapper, so normal Markdown no longer loses the text before the heading.
+- **Codex turns.** A steer recorded in an active native turn remains a second
+  input in that turn; the native stop/error outcome stays with its own turn.
+- **Refresh sessions.** A zero refresh grace period now disables reuse grace
+  explicitly, independently of database timestamp ties.
+
+### 2026-12-21 — Keep unstarted DSH drafts out of conversation history
+
+- DSH can write a session log before any prompt. The Connector now distinguishes
+  these initialization-only drafts from actual conversations. An upgraded Server
+  hides them from the session list and metadata search without deleting or
+  archiving them. Existing drafts are corrected on the next upgraded Connector
+  scan; queued work, retained history, and direct addresses are preserved, and
+  a draft enters history under the same ID once it has activity.
+- DSH fallback titles no longer reduce every Web-created ID to `session-`.
+  The first real text prompt can replace an old automatic fallback title.
 
 ### 2026-12-21 — Draft URL cleanup and picker history guard
 

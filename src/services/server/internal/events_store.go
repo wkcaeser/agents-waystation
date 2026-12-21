@@ -314,14 +314,18 @@ func (s *Store) IngestSessionEvents(ctx context.Context, hostID, sessionID strin
 	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, false)
 }
 
-// IngestSessionEventsWithStart is the windowed-materialization entry point: an
-// authoritative batch makes at_native_start decisive, so a window that starts
-// mid-history clears a previously (wrongly) recorded "known to start".
-func (s *Store) IngestSessionEventsWithStart(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, authoritativeStart bool) (IngestResult, error) {
-	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, authoritativeStart)
+// IngestSessionEventsWithStart is the windowed-materialization entry point.
+// Materialization can prove an empty native window with an empty start marker.
+// A non-empty batch must prove the native start is retained, and a continuation
+// chunk lacking the marker says nothing about an already-retained start.
+func (s *Store) IngestSessionEventsWithStart(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, materialization bool) (IngestResult, error) {
+	return s.ingestSessionEvents(ctx, hostID, sessionID, events, latestSourceOrdinal, atNativeStart, materialization)
 }
 
-func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, authoritativeStart bool) (IngestResult, error) {
+// Exclude session state that can be appended without any native transcript.
+const nativeHistoryEventPredicate = `type NOT IN ('queue_state','session_meta','runtime_state','notice_created','notice_resolved')`
+
+func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID string, events []*waystationv2.ConversationEvent, latestSourceOrdinal string, atNativeStart, materialization bool) (IngestResult, error) {
 	result := IngestResult{}
 	if strings.TrimSpace(sessionID) == "" {
 		return result, eventInvalid("", "session_id is required")
@@ -330,6 +334,22 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 		for _, event := range events {
 			if err := validateConversationEvent(event); err != nil {
 				return result, err
+			}
+		}
+	}
+	// Capture input provenance before filtering mutates the batch. Prefer the
+	// first turn boundary over bookkeeping that can precede it. A large native
+	// prelude can occupy the whole first chunk, so retain its own anchor then.
+	var nativeStartAnchor *waystationv2.ConversationEvent
+	emptyStartMarker := atNativeStart && materialization && len(events) == 0
+	if atNativeStart {
+		for _, event := range events {
+			if event.GetType() == eventTurnStart {
+				nativeStartAnchor = event
+				break
+			}
+			if nativeStartAnchor == nil && eventHasNativeIdentity(event.GetType()) {
+				nativeStartAnchor = event
 			}
 		}
 	}
@@ -369,10 +389,17 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 	// turn/start). An empty window is the materialization case and accepts the
 	// batch's native order.
 	hadRetainedEvents := false
+	// An empty marker proves only that empty window; the first durable native
+	// events must prove the start again. A retained native prelude is not empty.
+	hadEmptyStart := false
 	turnIDsByIndex := map[int64]map[string]struct{}{}
 	if len(events) > 0 {
 		var hasEvents bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=$1)`, sessionID).Scan(&hasEvents); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=$1),
+			CASE WHEN history_floor_turn_id='' AND (history_known_to_start OR backfill_complete)
+			     THEN NOT EXISTS (SELECT 1 FROM session_events WHERE session_id=$1 AND `+nativeHistoryEventPredicate+`)
+			     ELSE false END
+			FROM session_event_coverage WHERE session_id=$1`, sessionID).Scan(&hasEvents, &hadEmptyStart); err != nil {
 			return result, err
 		}
 		if hasEvents {
@@ -1005,6 +1032,7 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 	firstOrdinal := ""
 	firstTurnID := ""
 	sawTurnEnd := false
+	sawNativeHistory := false
 	for _, item := range pending {
 		stored := item.event
 		if firstWrittenSeq == 0 {
@@ -1018,6 +1046,9 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 		}
 		if stored.GetType() == eventTurnEnd {
 			sawTurnEnd = true
+		}
+		if eventHasNativeIdentity(stored.GetType()) {
+			sawNativeHistory = true
 		}
 		result.Written = append(result.Written, stored)
 		if err := applySessionEventIndexTx(ctx, tx, sessionID, stored); err != nil {
@@ -1049,22 +1080,12 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 			    history_floor_turn_id=CASE WHEN history_floor_turn_id='' THEN $7 ELSE history_floor_turn_id END,
 			    native_first_ordinal=CASE WHEN native_first_ordinal='' AND $4<>'' THEN $4 ELSE native_first_ordinal END,
 			    native_last_ordinal=CASE WHEN $5<>'' THEN $5 ELSE native_last_ordinal END,
-			    backfill_complete=CASE WHEN $8 THEN $6 ELSE (backfill_complete OR $6) END,
-			    history_known_to_start=CASE WHEN $8 THEN $6 ELSE (history_known_to_start OR $6) END,
-			    backfill_requested_at=CASE WHEN $6 THEN NULL ELSE backfill_requested_at END,
+			    backfill_complete=backfill_complete AND NOT $6,
+			    history_known_to_start=history_known_to_start AND NOT $6,
 			    updated_at=now()
-			WHERE session_id=$1`, sessionID, firstWrittenSeq, latestSeq, firstOrdinal, ordinalLast, atNativeStart, firstTurnID, authoritativeStart); err != nil {
+			WHERE session_id=$1`, sessionID, firstWrittenSeq, latestSeq, firstOrdinal, ordinalLast, hadEmptyStart && sawNativeHistory, firstTurnID); err != nil {
 			return result, err
 		}
-	} else if atNativeStart {
-		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
-			SET backfill_complete=true, history_known_to_start=true, backfill_requested_at=NULL, updated_at=now()
-			WHERE session_id=$1`, sessionID); err != nil {
-			return result, err
-		}
-	}
-	if atNativeStart {
-		result.BackfillComplete = true
 	}
 	// Turn retention is enforced in the same transaction as the turn/end that
 	// made an older turn eligible (gate A).
@@ -1074,6 +1095,40 @@ func (s *Store) ingestSessionEvents(ctx context.Context, hostID, sessionID strin
 			return result, err
 		}
 		result.EvictedEvents = evicted
+	}
+	// A Connector can reach the native beginning without the Server retaining
+	// it: resync batches replay discarded turns, and retention may evict the
+	// beginning even on this very ingest. Verify the anchor after both steps;
+	// an exact duplicate still counts if it is actually there at the floor.
+	if nativeStartAnchor != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1 FROM session_events e WHERE e.session_id=$1 AND e.event_id=$2
+			AND NOT EXISTS (SELECT 1 FROM session_turn_index t
+			                WHERE t.session_id=e.session_id AND t.start_seq>0 AND t.start_seq<e.seq)
+		)`, sessionID, nativeStartAnchor.GetEventId()).Scan(&result.BackfillComplete); err != nil {
+			return result, err
+		}
+	} else if emptyStartMarker {
+		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
+			SELECT 1 FROM session_events WHERE session_id=$1 AND `+nativeHistoryEventPredicate+`
+		)`, sessionID).Scan(&result.BackfillComplete); err != nil {
+			return result, err
+		}
+	}
+	if result.BackfillComplete {
+		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+			SET backfill_complete=true, history_known_to_start=true, backfill_requested_at=NULL, updated_at=now()
+			WHERE session_id=$1`, sessionID); err != nil {
+			return result, err
+		}
+	} else if nativeStartAnchor.GetType() == eventTurnStart {
+		// An explicit earlier native turn that is absent from the floor also
+		// restores paging for windows incorrectly marked complete by old resyncs.
+		if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
+			SET backfill_complete=false, history_known_to_start=false, updated_at=now()
+			WHERE session_id=$1 AND (backfill_complete OR history_known_to_start)`, sessionID); err != nil {
+			return result, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return result, err

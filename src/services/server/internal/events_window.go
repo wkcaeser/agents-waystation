@@ -46,13 +46,17 @@ func (s *Store) evictRetainedTurnsTx(ctx context.Context, tx pgx.Tx, sessionID s
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM session_turn_index WHERE session_id=$1 AND start_seq < $2`, sessionID, keepFrom); err != nil {
+	turns, err := tx.Exec(ctx, `DELETE FROM session_turn_index WHERE session_id=$1 AND start_seq < $2`, sessionID, keepFrom)
+	if err != nil {
 		return 0, err
 	}
+	// Exactly filling the window can trim a bookkeeping prelude without
+	// removing a native turn. The first turn still proves the native start.
 	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
 		SET hot_from_seq=$2, earliest_seq=$2, history_floor_turn_id=$3,
-		    history_known_to_start=false, backfill_complete=false, updated_at=now()
-		WHERE session_id=$1`, sessionID, keepFrom, keepTurnID); err != nil {
+		    history_known_to_start=history_known_to_start AND NOT $4,
+		    backfill_complete=backfill_complete AND NOT $4, updated_at=now()
+		WHERE session_id=$1`, sessionID, keepFrom, keepTurnID, turns.RowsAffected() > 0); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_sessions SET earliest_seq=$2 WHERE id=$1`, sessionID, keepFrom); err != nil {
@@ -146,7 +150,8 @@ func (s *Store) DropSessionDetails(ctx context.Context, sessionID string, cutoff
 	}
 	if _, err := tx.Exec(ctx, `UPDATE session_event_coverage
 		SET hot_from_seq=latest_seq+1, earliest_seq=latest_seq+1,
-		    history_floor_turn_id='', backfill_requested_at=NULL, needs_repair=false, updated_at=now()
+		    history_floor_turn_id='', history_known_to_start=false, backfill_complete=false,
+		    backfill_requested_at=NULL, needs_repair=false, updated_at=now()
 		WHERE session_id=$1`, sessionID); err != nil {
 		return false, err
 	}

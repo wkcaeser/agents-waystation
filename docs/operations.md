@@ -4,6 +4,21 @@ This guide covers running Agents Waystation for real: deployment, backups,
 upgrades, disk hygiene, a reverse proxy and common failure modes. For the list of
 settings see [Configuration](configuration.md).
 
+## Contents
+
+- [Single instance](#single-instance)
+- [Deployment options](#deployment-options)
+- [Docker quick start stack](#docker-quick-start-stack)
+- [Production Docker Compose](#production-docker-compose)
+- [Backup and restore](#backup-and-restore)
+- [Upgrades](#upgrades)
+- [Session window repair](#session-window-repair)
+- [Disk hygiene](#disk-hygiene)
+- [Reverse proxy](#reverse-proxy)
+- [Native systemd](#native-systemd)
+- [Health, logs and metrics](#health-logs-and-metrics)
+- [Troubleshooting](#troubleshooting)
+
 ## Single instance
 
 Run **exactly one server process per PostgreSQL database**.
@@ -29,12 +44,17 @@ Operational implications:
 
 | Option | Use it for |
 | --- | --- |
-| `deploy/quickstart.sh` + `deploy/compose.yml` | Evaluation and small single-host instances; PostgreSQL, Redis and the server in one Compose project |
-| `deploy/compose.production.yml` | Long-lived single-host production; its own PostgreSQL/Redis, optional in-stack Connector, host binding configurable |
-| Native binaries + systemd | Existing service-management setups; see [Native systemd](#native-systemd) |
+| [`deploy/quickstart.sh`](../deploy/quickstart.sh) + [`deploy/compose.yml`](../deploy/compose.yml) | Evaluation and small single-host instances; PostgreSQL, Redis and the server in one Compose project |
+| [`deploy/compose.production.yml`](../deploy/compose.production.yml) | Long-lived single-host production; its own PostgreSQL/Redis, optional in-stack Connector, host binding configurable |
+| Native binaries + systemd | Existing service-management setups with the Go `waystation-server` binary plus a web client build from the same tag; see [Native systemd](#native-systemd) |
 
 All options serve the API and the web client from the same origin. Put TLS in
 front of anything that is not loopback.
+
+The Server, the web client it serves, and the Connector are built from the same
+release commit. The Server and web client are one deployment unit; keep any
+separately installed Connector and the desktop package's bundled sidecar on the
+release's compatible version. See [Upgrades](#upgrades).
 
 ## Docker quick start stack
 
@@ -84,6 +104,11 @@ sudo install -m 600 -o root -g root connector.env /etc/waystation/connector.env
 `connector.env` is just the Connector's environment (harness credentials, log
 level, `WAYSTATION_CONNECTOR_SELF_UNINSTALL=0` if you do not want remote removal);
 it can be an empty file.
+
+`/etc/waystation/docker.env` is the Compose interpolation file passed with
+`--env-file`; it is not the application env file. The production template sets
+`WAYSTATION_ENV_FILE=/etc/waystation/waystation.env` and
+`WAYSTATION_CONNECTOR_ENV_FILE=/etc/waystation/connector.env`.
 
 Compose reads two **application env files** whose defaults are relative to the
 `deploy/` directory:
@@ -139,11 +164,16 @@ Details:
 
 ### Migrating from a native deployment
 
-1. Back up the old database (`pg_dump -Fc`) and attachment directory.
+1. Back up the old database (`pg_dump -Fc`), attachment directory and env files.
+   Carry over `WAYSTATION_SECRET` (and the public URL), or existing access
+   tokens and signed attachment URLs stop working.
 2. Start the production PostgreSQL/Redis, restore the dump and copy attachments
    into the `waystation-prod-assets` volume.
 3. Stop the native server and start the Docker server against the restored data.
-4. Verify `/readyz` and `/api/v1/meta`, then switch the reverse proxy upstream.
+   Its embedded migrations run at startup; never point two servers at the same
+   database.
+4. Verify `/readyz` and `/api/v1/meta`, confirm Connectors reconnect and open a
+   session, then switch the reverse proxy upstream.
 5. Keep the old dump and env files until the new stack has served real traffic.
 
 ## Backup and restore
@@ -182,18 +212,23 @@ docker compose -f deploy/compose.yml --env-file .env exec -T postgres \
 
 docker run --rm -v waystation_waystation-assets:/data -v "$PWD":/backup alpine \
   tar czf "/backup/waystation-assets-$(date +%F).tgz" -C /data .
+
+cp -p .env "waystation-env-$(date +%F)"
 ```
 
 The dump and the attachment archive contain password/token hashes, prompt text,
 uploaded files and the append-only `audit_events` table (audit metadata, client
 IPs and user agents). Store them encrypted and access-controlled, and keep
-several generations — an upgrade that fails needs the pre-upgrade dump.
+several generations — an upgrade that fails, or applies a destructive migration
+below, needs the pre-upgrade dump.
 
 ### Restore
 
 Restore into empty PostgreSQL and attachment volumes (a new stack, or volumes you
 have emptied), then start the server so embedded migrations run and the schema
-version is recorded:
+version is recorded. The dump includes `schema_migrations`, so restore it with a
+Server image whose migration history is compatible; starting a newer Server on
+an older dump applies the newer embedded migrations:
 
 ```bash
 sudo docker compose -f deploy/compose.production.yml \
@@ -214,68 +249,135 @@ sudo docker compose -f deploy/compose.production.yml \
 
 Then check `curl -fsS https://your-server.example/readyz` and
 `/api/v1/meta`. Restore drills are worth scheduling: a backup is only proven when
-it has been restored once.
+it has been restored once. `make drill-rollback` runs that drill against the
+isolated integration stack (a scratch database and temporary server, never a
+production deployment).
 
 ## Upgrades
 
-1. Back up PostgreSQL, attachments and the env files (see above).
-2. Build or pull the new images.
-3. Recreate the services:
+Release artifacts are built together from one commit. The Server and the web
+client it serves are one deployment unit; keep separately installed Connectors
+and the desktop package's bundled Connector sidecar on the release's compatible
+version. The published asset set and checksum rules are in
+[Development](development.md#release-procedure).
 
-   ```bash
-   sudo docker compose -f deploy/compose.production.yml --profile connector \
-     --env-file /etc/waystation/docker.env up -d --build
-   ```
+### Upgrade checklist
 
-4. Watch the server log; migrations are embedded in the binary and run
+1. Back up PostgreSQL, the attachment volume and the env files (see
+   [Backup and restore](#backup-and-restore)). For a destructive migration this
+   dump is the only rollback path.
+2. Read the [0.1.2 release notes](releases/v0.1.2.md) and the
+   [migration notes](#migration-notes) below.
+3. Keep the previous Server image or binary. For a locally built Compose image,
+   tag it before rebuilding — for example
+   `docker tag waystation:production waystation:rollback-YYYYMMDD`. The
+   production image name is configurable through `WAYSTATION_IMAGE`.
+4. Deploy the new Server from the release tag.
+   - Production Compose (omit `--profile connector` when the in-stack Connector
+     is not used):
+
+     ```bash
+     sudo docker compose -f deploy/compose.production.yml --profile connector \
+       --env-file /etc/waystation/docker.env up -d --build
+     ```
+
+   - Quick start stack:
+
+     ```bash
+     ./deploy/quickstart.sh
+     ```
+
+   - Native systemd: install the `waystation-server` binary **and a web client
+     build** from the release tag, point `WAYSTATION_WEB_DIR` at the client
+     directory, and restart the unit. The Go release binary does not bundle web
+     assets: build `src/apps/client/dist` from the tag with
+     `pnpm install --frozen-lockfile && pnpm --filter @waystation/client build`,
+     or copy it from the Compose image.
+5. Watch the Server log. Migrations are embedded in the binary and run
    automatically at startup. Startup takes a PostgreSQL advisory lock, verifies
    the SHA-256 checksum of every already-applied migration, and refuses to start
    if an applied migration's embedded file changed; never edit a shipped
    migration, add a new one instead. Legacy rows without checksums are
    backfilled from the embedded files.
-5. Reload clients (a hard refresh) after the server is healthy. Server and web
-   client are released as a compatible pair; do not mix a new server with a
-   cached old bundle for long. The server serves the web client (current
-   preview: vendored DeepSeek Harness Web 0.3.0-rc.3), so a server/web-only
-   upgrade needs no client reinstall: refresh or restart the browser, Android
-   app or desktop app. The Windows/macOS desktop package bundles a Connector
-   sidecar; install a new desktop package when that sidecar or the native shell
-   changes. Android loads the server's web client into its content WebView and
-   has no Connector sidecar, so it needs a new APK only when the native shell
-   changes.
+6. Verify `/readyz` and `/api/v1/meta`. Confirm Connectors reconnect (they redial
+   automatically) and open a session with older history.
+7. Update paired Connectors from the same release tag, preserving each state
+   directory so the existing pairing and token remain valid. Standalone hosts
+   can use the matching `waystation-connector` release asset; Windows users
+   install the new desktop package, which updates its bundled Connector and
+   shell. The upgraded Connector re-scans native sessions when it reconnects.
+8. Reload clients with a hard refresh after the Server is healthy. The Server
+   serves the web client (current preview: vendored DeepSeek Harness Web
+   `0.3.0-rc.3`), so a Server/web-only upgrade needs no client reinstall: refresh
+   or restart the browser, Android app or desktop app. The Windows/macOS desktop
+   package bundles a Connector sidecar; install a new desktop package when that
+   sidecar or the native shell changes. Android loads the Server's web client
+   into its content WebView and has no Connector sidecar, so it needs a new APK
+   only when the native shell changes.
 
-> **Destructive migrations — back up before upgrading from an older database.**
-> Migration `018_drop_v1_timeline.sql` drops the retired timeline tables, and
-> migration `021_windowed_session_log.sql` **deletes all stored session events**
-> and resets session cursors. They are intentional and irreversible. Rolling the
-> server binary back does not restore the dropped rows; restoring the backup is
-> the only rollback. After 021 the host's native agent sessions are the system of
-> record: sessions are re-materialized from the Connector on open, but history
-> whose native files are gone cannot be recovered.
+Android APKs use a preview (debug) signing key. If the signing key changes
+between releases, Android refuses an in-place update and the old APK must be
+uninstalled first; uninstalling clears app-local server settings and sign-in but
+not server-side data. The 0.1.2 APK uses a different key from 0.1.1.
 
-> **Canonical Harness migration:** migration `024_session_aliases.sql` is
-> additive. On the first canonical Native Store snapshot the Server migrates
-> legacy ACP Claude rows onto their canonical Claude session, archives the old
-> rows, records old session ids in `session_aliases`, and disables the obsolete
-> ACP Claude Harness. Legacy transcript windows are re-materialized from the
-> native session files under canonical event ids; queue, attachments and file
-> metadata are carried forward. Back up the database first as usual; old
-> bookmarks and queue/API references continue to resolve through the alias.
+### Migration notes
 
-> **Additive recovery/runtime migrations:** `026_session_window_repair.sql`
-> adds the `session_event_coverage.needs_repair` recovery flag,
-> `027_session_event_identity_indexes.sql` adds `session_events` identity
-> indexes, `029_session_event_source_ordinal_index.sql` adds the
-> `(session_id, type, source_ordinal)` index, and
-> `028_session_runtime_source.sql` adds `session_runtime.source` (default
-> `connector`; legacy `connector_disconnected` interrupted rows are marked
-> `server`). They do not delete session events; `doctor`/`status` can inspect a
-> local Connector index from before the outbox quarantine column without
-> migrating it.
+Migration files are append-only: never edit a shipped migration, add a new one
+instead. There are no down migrations. Startup refuses to run when an applied
+migration's checksum no longer matches its embedded file.
 
-There are no down migrations. Keep the previous image tagged (for example
-`docker tag waystation:production waystation:rollback-YYYYMMDD`) before an
-upgrade; the prune script never removes tagged images.
+- `018_drop_v1_timeline.sql` drops the retired v1 `timeline_items` and
+  `timeline_changes` tables. Rolling the Server binary back does not restore
+  them; restore the pre-upgrade database backup.
+- `021_windowed_session_log.sql` **deletes all stored session events** (and the
+  turn index and runtime rows) and resets session cursors. It is intentional and
+  irreversible. After 021 the Host's native agent sessions are the system of
+  record: sessions are re-materialized from the Connector on open, but history
+  whose native files are gone cannot be recovered. Restoring the pre-upgrade
+  dump is the only way to recover the deleted rows.
+- `024_session_aliases.sql` is additive. On the first canonical Native Store
+  snapshot, the Server migrates legacy ACP Claude rows onto their canonical
+  Claude session, archives the old rows, records old session ids in
+  `session_aliases`, and disables the obsolete ACP Claude Harness. Legacy
+  transcript windows are re-materialized from the native session files under
+  canonical event ids; queue, attachments and file metadata are carried forward.
+  Old bookmarks and queue/API references continue to resolve through the alias.
+  Back up first as usual.
+- `026_session_window_repair.sql` adds the
+  `session_event_coverage.needs_repair` recovery flag;
+  `027_session_event_identity_indexes.sql` adds `session_events` identity
+  indexes; `028_session_runtime_source.sql` adds `session_runtime.source`
+  (default `connector`; legacy `connector_disconnected` interrupted rows are
+  marked `server`); and `029_session_event_source_ordinal_index.sql` adds the
+  `(session_id, type, source_ordinal)` index. These are additive and do not
+  delete session events. `doctor`/`status` can still inspect a local Connector
+  index from before the outbox quarantine column without migrating it.
+
+### Rollback and recovery
+
+A binary rollback does not undo migrations. If the new release applied a
+destructive migration, or the previous binary cannot serve the newer schema,
+restore the pre-upgrade database, attachments and env files instead.
+
+- **Server not ready after the upgrade:** inspect the Server log
+  (`docker compose ... logs waystation` or `journalctl -u waystation`). If the
+  cause is configuration or connectivity, fix it and restart. If data or schema
+  is suspect, stop the new Server and restore the pre-upgrade backup into empty
+  database and attachment volumes before starting the previous release.
+- **Docker Compose:** start the saved previous image without rebuilding. The
+  production template accepts `WAYSTATION_IMAGE` in `docker.env`; point it at
+  the rollback tag (or retag the saved image to the normal name), restore the
+  previous env files, and run `up -d --no-build` with the same Compose file. For
+  the quick start stack, use its saved image tag or the restore path above.
+- **Native systemd:** stop the unit, install the previous `waystation-server`,
+  restore env and data if needed, start it and check `/readyz`.
+- Do not edit `schema_migrations` or alter an applied migration file to force a
+  downgrade. The startup checksum and schema checks are intentional.
+- After a restore, start the Server so migrations verify or apply, then check
+  `/readyz`, `/api/v1/meta`, sign-in and a session with older history.
+- If the native session files were deleted on the Host, neither a Server backup
+  nor re-materialization can rebuild that history; see
+  [Session window repair](#session-window-repair).
 
 ## Session window repair
 
@@ -396,7 +498,11 @@ WantedBy=multi-user.target
 
 Run it as a dedicated user that can read the web client directory and write
 `WAYSTATION_ASSET_DIR` (set that variable in the env file to the
-`ReadWritePaths` directory). Migrations run on every start and are idempotent.
+`ReadWritePaths` directory). Migrations are embedded and applied or verified on
+every start. For upgrades, follow the [upgrade checklist](#upgrade-checklist)
+and keep the previous binary for a compatible rollback. The release's
+`waystation-server` binary does not include the web client; build
+`src/apps/client/dist` from the same tag and point `WAYSTATION_WEB_DIR` at it.
 
 Connector: `waystation-connector service install --now` writes a systemd user
 unit; add `--system` as root for a system unit. The unit embeds the resolved
@@ -410,6 +516,7 @@ the bearer token in a `0600` `state.json`).
 | --- | --- |
 | `GET /healthz` | Process is alive; does not touch the database |
 | `GET /readyz` | Pings PostgreSQL (503 `db_unavailable` on failure); Redis status is reported but does not fail readiness |
+| `GET /api/v1/meta` | Unauthenticated API/protocol versions and capabilities; confirms a deployment is serving protocol v2 |
 | `GET /metrics` | Prometheus text; requires `Authorization: Bearer $WAYSTATION_METRICS_TOKEN` when a token is configured, and is 404 outside development without one |
 
 ```bash
@@ -450,3 +557,4 @@ Prompt text and attachment contents are not logged.
 | External links do nothing in the desktop or Android app | The installed shell lacks the remote opener capability or opener plugin | Install a current desktop or Android package containing the remote capability (`opener:allow-open-url`, scope `http://`/`https://`) and the Tauri opener plugin; the web client comes from the Server, but that capability and plugin belong to the native shell |
 | Push subscriptions stop working after a restart | VAPID keys were generated ephemerally | Pin `WAYSTATION_VAPID_PUBLIC_KEY`/`PRIVATE_KEY` |
 | Session history disappears after an upgrade | The pre-windowed database migration 021 clears stored events by design | Reopen the session so it is re-materialized from the host; restore the backup if native files are gone |
+| Client fixes or styles do not appear after a server upgrade | Browser or proxy cache, or a native deployment's `WAYSTATION_WEB_DIR` still points at an old bundle | Hard-refresh/reload the client and confirm `WAYSTATION_WEB_DIR` and the Server binary are deployed from the same release |

@@ -362,9 +362,9 @@ func TestCoverageBackfillState(t *testing.T) {
 	if err != nil || !coverage.BackfillPending {
 		t.Fatalf("backfill pending = %v (%v), want true", coverage.BackfillPending, err)
 	}
-	// A batch that proves the native start completes the backfill and clears the
-	// pending marker.
-	result := ev2Ingest(t, store, hostID, sessionID, []*waystationv2.ConversationEvent{ev2RuntimeState("ev-after", "turn-1", stateIdle, 1_700_000_002_000)}, true)
+	// The connector replays the first native turn. Even though all events are
+	// duplicates, that turn still proves the retained window starts there.
+	result := ev2Ingest(t, store, hostID, sessionID, ev2TurnEvents(1, 1_700_000_000_000, true), true)
 	if !result.BackfillComplete {
 		t.Fatal("ingest result should report backfill complete")
 	}
@@ -636,34 +636,100 @@ func TestAlignTrimmedWindowToTurnStart(t *testing.T) {
 	}
 }
 
-// TestAuthoritativeMaterializationClearsKnownStart covers a window materialized
-// from a host whose log was previously (wrongly) recorded as reaching the
-// native start: the trimmed window must make older history pageable again.
-func TestAuthoritativeMaterializationClearsKnownStart(t *testing.T) {
-	store, user, hostID, sessionID := ev2TestFixture(t)
+func TestMaterializationContinuationKeepsKnownStart(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	store.SetEventRetainTurns(2)
 	ctx := context.Background()
-	_ = user
-	if _, err := store.IngestSessionEvents(ctx, hostID, sessionID, ev2TurnEvents(1, 1_700_000_000_000, true), "", true); err != nil {
+	prelude := ev2UnknownNative("native-prelude", 1_700_000_000_000, true)
+	first := append([]*waystationv2.ConversationEvent{prelude}, ev2TurnEvents(1, 1_700_000_000_000, true)...)
+	if _, err := store.IngestSessionEventsWithStart(ctx, hostID, sessionID, first, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	// Only the first chunk carries AtNativeStart. The next exactly fills the
+	// two-turn window. The ignorable prelude is evicted, but not turn 1.
+	if _, err := store.IngestSessionEventsWithStart(ctx, hostID, sessionID, ev2TurnEvents(2, 1_700_000_000_000, true), "", false, true); err != nil {
 		t.Fatal(err)
 	}
 	coverage, err := store.SessionCoverageFor(ctx, sessionID)
-	if err != nil {
+	if err != nil || !coverage.HistoryKnownToStart || !coverage.BackfillComplete || coverage.HistoryFloorTurnID != "turn-1" {
+		t.Fatalf("materialized coverage = %+v, err=%v; must still include native turn 1", coverage, err)
+	}
+
+	// A reset really removes the first turn. Rebuilding a tail that starts at
+	// turn 2 must not inherit the previous window's proof.
+	if err := store.ResetSessionWindow(ctx, sessionID); err != nil {
 		t.Fatal(err)
 	}
-	if !coverage.HistoryKnownToStart {
-		t.Fatal("known_to_start was not set by the first batch")
+	if _, err = store.IngestSessionEventsWithStart(ctx, hostID, sessionID, ev2TurnEvents(2, 1_700_000_000_000, true), "", false, true); err != nil {
+		t.Fatal(err)
 	}
+	coverage, err = store.SessionCoverageFor(ctx, sessionID)
+	if err != nil || coverage.HistoryKnownToStart || coverage.BackfillComplete || coverage.HistoryFloorTurnID != "turn-2" {
+		t.Fatalf("rebuilt coverage = %+v, err=%v; must allow older native history", coverage, err)
+	}
+}
+
+func TestNativeStartReplayCannotHideEvictedHistory(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	store.SetEventRetainTurns(2)
+	ctx := context.Background()
+	var native []*waystationv2.ConversationEvent
+	for turn := 1; turn <= 3; turn++ {
+		events := ev2TurnEvents(turn, 1_700_000_000_000, true)
+		for index, event := range events {
+			event.SourceOrdinal = fmt.Sprintf("%020d:%03d", turn*100, 10+index*10)
+		}
+		native = append(native, events...)
+		ev2Ingest(t, store, hostID, sessionID, events, turn == 1)
+	}
+	// A full outbox recovery reaches native turn 1, but ingest filters that
+	// turn (and deduplicates the retained tail). There was no window rebuild.
+	result, err := store.IngestSessionEventsWithStart(ctx, hostID, sessionID, native, "", true, true)
+	if err != nil || len(result.Written) != 0 || result.HistoryFiltered == 0 || result.BackfillComplete {
+		t.Fatalf("native-start resync = %+v, err=%v; turn 1 should stay evicted", result, err)
+	}
+	coverage, err := store.SessionCoverageFor(ctx, sessionID)
+	if err != nil || coverage.HistoryKnownToStart || coverage.BackfillComplete || coverage.HistoryFloorTurnID != "turn-2" {
+		t.Fatalf("coverage after resync = %+v, err=%v; must allow older history before turn 2", coverage, err)
+	}
+
+	// An empty Final can clear pending on an empty window, but it cannot
+	// override known retained history (e.g. a native scan temporarily failed).
+	result, err = store.IngestSessionEventsWithStart(ctx, hostID, sessionID, nil, "", true, true)
+	if err != nil || result.BackfillComplete {
+		t.Fatalf("empty Final for retained history = %+v, err=%v; must not prove native start", result, err)
+	}
+	coverage, err = store.SessionCoverageFor(ctx, sessionID)
+	if err != nil || coverage.HistoryKnownToStart || coverage.BackfillComplete {
+		t.Fatalf("coverage after empty Final = %+v, err=%v; must allow older history", coverage, err)
+	}
+}
+
+func TestEmptyMaterializationProvesNativeStartWithStateOnlyWindow(t *testing.T) {
+	store, _, hostID, sessionID := ev2TestFixture(t)
+	ctx := context.Background()
+	if _, _, err := store.AppendServerSessionEvent(ctx, sessionID, sessionMetaEvent(sessionID, "selection", "model", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkBackfillRequested(ctx, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.IngestSessionEventsWithStart(ctx, hostID, sessionID, nil, "", true, true)
+	if err != nil || !result.BackfillComplete || len(result.Written) != 0 {
+		t.Fatalf("empty materialization = %+v, err=%v; must prove native start without appending events", result, err)
+	}
+	coverage, err := store.SessionCoverageFor(ctx, sessionID)
+	if err != nil || !coverage.HistoryKnownToStart || !coverage.BackfillComplete || coverage.BackfillPending || coverage.HistoryFloorTurnID != "" {
+		t.Fatalf("empty native coverage = %+v, err=%v; must be complete without a history floor", coverage, err)
+	}
+
+	// New native activity can start while the server is disconnected. An
+	// empty-session proof must not make the later trimmed window complete.
 	if _, err := store.IngestSessionEventsWithStart(ctx, hostID, sessionID, ev2TurnEvents(2, 1_700_000_000_000, true), "", false, true); err != nil {
 		t.Fatal(err)
 	}
 	coverage, err = store.SessionCoverageFor(ctx, sessionID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if coverage.HistoryKnownToStart {
-		t.Fatal("authoritative trimmed materialization must clear known_to_start")
-	}
-	if coverage.BackfillComplete {
-		t.Fatal("authoritative trimmed materialization must clear backfill_complete")
+	if err != nil || coverage.HistoryKnownToStart || coverage.BackfillComplete || coverage.HistoryFloorTurnID != "turn-2" {
+		t.Fatalf("coverage after native turns arrive = %+v, err=%v; must allow paging before turn 2", coverage, err)
 	}
 }

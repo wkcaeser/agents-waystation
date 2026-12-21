@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
 )
 
 const (
@@ -204,6 +206,10 @@ func OpenIndex(stateDir string) (*Index, error) {
 		return nil, err
 	}
 	if _, err := db.Exec(`ALTER TABLE outbox ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateOutboxResync(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -621,6 +627,9 @@ type OutboxRecord struct {
 	SessionID   string
 	Payload     []byte
 	CreatedAtMS int64
+	// ResyncFinalID identifies the replay generation by its terminal batch id.
+	// Ordinary window materializations never carry this value.
+	ResyncFinalID string
 }
 
 // LoadSessionSelections returns the durable model/effort/permission overrides
@@ -758,14 +767,34 @@ func (i *Index) EnqueueOutbox(record OutboxRecord) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO outbox(id,kind,session_id,payload,created_at_ms)
-		VALUES(?,?,?,?,?)
+	if record.ResyncFinalID != "" {
+		var finalID string
+		if err := tx.QueryRow(`SELECT final_batch_id FROM outbox_resync WHERE session_id=?`, record.SessionID).Scan(&finalID); err != nil {
+			return err
+		}
+		if finalID != record.ResyncFinalID {
+			return errors.New("outbox resync replay is no longer current")
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO outbox(id,kind,session_id,payload,created_at_ms,resync_final_id)
+		VALUES(?,?,?,?,?,?)
 		ON CONFLICT(id) DO NOTHING`,
-		record.ID, record.Kind, record.SessionID, record.Payload, record.CreatedAtMS); err != nil {
+		record.ID, record.Kind, record.SessionID, record.Payload, record.CreatedAtMS, record.ResyncFinalID); err != nil {
 		return err
 	}
 	if err := i.trimOutbox(tx); err != nil {
 		return err
+	}
+	if record.ResyncFinalID != "" {
+		var finalID string
+		if err := tx.QueryRow(`SELECT final_batch_id FROM outbox_resync WHERE session_id=?`, record.SessionID).Scan(&finalID); err != nil {
+			return err
+		}
+		if finalID != record.ResyncFinalID {
+			// This generation cannot fit in the durable queue; roll back the
+			// append rather than sending a chunk whose row was just trimmed.
+			return errors.New("outbox resync replay exceeds outbox limits")
+		}
 	}
 	return tx.Commit()
 }
@@ -807,10 +836,10 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 	}
 	for rows > i.outboxMaxRows || bytes > i.outboxMaxBytes {
 		var seq int64
-		var sessionID string
+		var sessionID, finalID string
 		var size int64
-		err := tx.QueryRow(`SELECT seq,session_id,length(payload) FROM outbox
-			WHERE quarantined=0 AND kind IN ('timeline','event_batch') ORDER BY seq ASC LIMIT 1`).Scan(&seq, &sessionID, &size)
+		err := tx.QueryRow(`SELECT seq,session_id,resync_final_id,length(payload) FROM outbox
+			WHERE quarantined=0 AND kind IN ('timeline','event_batch') ORDER BY seq ASC LIMIT 1`).Scan(&seq, &sessionID, &finalID, &size)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -820,7 +849,7 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM outbox WHERE seq=?`, seq); err != nil {
 			return err
 		}
-		if err := recordOutboxResync(tx, sessionID); err != nil {
+		if err := recordOutboxResync(tx, sessionID, finalID, seq); err != nil {
 			return err
 		}
 		rows--
@@ -833,9 +862,9 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 	// frame still records its session for resync.
 	for rows > i.outboxMaxRows || bytes > i.outboxMaxBytes {
 		var seq int64
-		var kind, sessionID string
+		var kind, sessionID, finalID string
 		var size int64
-		err := tx.QueryRow(`SELECT seq,kind,session_id,length(payload) FROM outbox WHERE quarantined=0 ORDER BY seq ASC LIMIT 1`).Scan(&seq, &kind, &sessionID, &size)
+		err := tx.QueryRow(`SELECT seq,kind,session_id,resync_final_id,length(payload) FROM outbox WHERE quarantined=0 ORDER BY seq ASC LIMIT 1`).Scan(&seq, &kind, &sessionID, &finalID, &size)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -846,7 +875,7 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 			return err
 		}
 		if kind == "timeline" || kind == "event_batch" {
-			if err := recordOutboxResync(tx, sessionID); err != nil {
+			if err := recordOutboxResync(tx, sessionID, finalID, seq); err != nil {
 				return err
 			}
 		}
@@ -858,12 +887,14 @@ func (i *Index) trimOutbox(tx *sql.Tx) error {
 
 // recordOutboxResync durably marks one session as needing a fresh
 // snapshot/backfill because a queued conversation frame was evicted.
-func recordOutboxResync(tx *sql.Tx, sessionID string) error {
+func recordOutboxResync(tx *sql.Tx, sessionID, lostFinalID string, lostSeq int64) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
 	_, err := tx.Exec(`INSERT INTO outbox_resync(session_id,created_at_ms) VALUES(?,?)
-		ON CONFLICT(session_id) DO UPDATE SET created_at_ms=excluded.created_at_ms`, sessionID, nowMS())
+		ON CONFLICT(session_id) DO UPDATE SET created_at_ms=excluded.created_at_ms,
+		final_batch_id=CASE WHEN final_batch_id=? OR (?='' AND ?>start_seq) THEN '' ELSE final_batch_id END`,
+		sessionID, nowMS(), lostFinalID, lostFinalID, lostSeq)
 	return err
 }
 
@@ -900,11 +931,186 @@ func (i *Index) ClearResyncSessions(ids []string) error {
 	return nil
 }
 
+// migrateOutboxResync upgrades the two tables atomically. Older builds gave
+// repair chunks and requested window chunks the same shape on disk. For a
+// marked session neither is enough to prove repair; drop those ambiguous rows
+// and rebuild from native history, without touching its queued live frames.
+func migrateOutboxResync(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE outbox ADD COLUMN resync_final_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return nil // Both columns and legacy cleanup were committed together.
+		}
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE outbox_resync ADD COLUMN final_batch_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE outbox_resync ADD COLUMN start_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT o.id,o.payload FROM outbox o JOIN outbox_resync r ON r.session_id=o.session_id
+		WHERE o.quarantined=0 AND o.kind='event_batch'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ambiguous []string
+	for rows.Next() {
+		var id string
+		var payload []byte
+		if err := rows.Scan(&id, &payload); err != nil {
+			return err
+		}
+		var frame waystationv2.ConnectorFrame
+		if proto.Unmarshal(payload, &frame) == nil && frame.GetEvents().GetMaterialization() {
+			ambiguous = append(ambiguous, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ambiguous {
+		if _, err := tx.Exec(`DELETE FROM outbox WHERE id=?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// BeginOutboxResync starts a new generation of an existing durable repair.
+// Its sequence watermark precedes the native snapshot: a live row enqueued
+// afterward may contain work the generation did not capture. Losing such a
+// row invalidates the generation, while trimming old backlog does not.
+func (i *Index) BeginOutboxResync(sessionID, finalID string) error {
+	tx, err := i.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE outbox_resync SET final_batch_id=?, start_seq=(SELECT COALESCE(MAX(seq),0) FROM outbox)
+		WHERE session_id=?`, finalID, sessionID)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.Exec(`DELETE FROM outbox WHERE session_id=? AND quarantined=0 AND resync_final_id<>''`, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RecoverOutboxResync discards incomplete or invalidated generations before
+// the first flush. An existing final row proves the producer reached the end;
+// earlier rows may already have been accepted, but none can have been evicted
+// without invalidating the generation in the same SQLite transaction.
+func (i *Index) RecoverOutboxResync() (pending map[string]bool, batches map[string]string, err error) {
+	tx, err := i.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE outbox_resync AS r SET final_batch_id='' WHERE final_batch_id<>'' AND NOT EXISTS (
+		SELECT 1 FROM outbox o WHERE o.id=r.final_batch_id AND o.session_id=r.session_id
+		AND o.resync_final_id=r.final_batch_id AND o.quarantined=0)`); err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM outbox AS o WHERE quarantined=0 AND resync_final_id<>'' AND NOT EXISTS (
+		SELECT 1 FROM outbox_resync r WHERE r.session_id=o.session_id AND r.final_batch_id=o.resync_final_id)`); err != nil {
+		return nil, nil, err
+	}
+	rows, err := tx.Query(`SELECT r.session_id,COALESCE(o.id,'') FROM outbox_resync r
+		LEFT JOIN outbox o ON o.session_id=r.session_id AND o.resync_final_id=r.final_batch_id
+		AND o.resync_final_id<>'' AND o.quarantined=0`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	pending, batches = map[string]bool{}, map[string]string{}
+	for rows.Next() {
+		var sessionID, id string
+		if err := rows.Scan(&sessionID, &id); err != nil {
+			return nil, nil, err
+		}
+		pending[sessionID] = true
+		if id != "" {
+			batches[id] = sessionID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	return pending, batches, tx.Commit()
+}
+
+func (i *Index) OutboxResyncChunkCurrent(id string) (bool, error) {
+	var current bool
+	err := i.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM outbox o JOIN outbox_resync r
+		ON r.session_id=o.session_id AND r.final_batch_id=o.resync_final_id
+		WHERE o.id=? AND o.resync_final_id<>'' AND o.quarantined=0)`, id).Scan(&current)
+	return current, err
+}
+
+// AcceptOutbox atomically removes the accepted row and (only for an accepted
+// final chunk of the current, fully acknowledged generation) its repair marker.
+func (i *Index) AcceptOutbox(id string) (completedSession string, err error) {
+	tx, err := i.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var sessionID, finalID string
+	err = tx.QueryRow(`SELECT session_id,resync_final_id FROM outbox WHERE id=? AND quarantined=0`, id).Scan(&sessionID, &finalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM outbox WHERE id=?`, id); err != nil {
+		return "", err
+	}
+	if finalID != "" && id == finalID {
+		result, err := tx.Exec(`DELETE FROM outbox_resync WHERE session_id=? AND final_batch_id=? AND NOT EXISTS (
+			SELECT 1 FROM outbox WHERE session_id=? AND resync_final_id=? AND quarantined=0)`, sessionID, finalID, sessionID, finalID)
+		if err != nil {
+			return "", err
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if deleted != 0 {
+			completedSession = sessionID
+		}
+	}
+	return completedSession, tx.Commit()
+}
+
 func (i *Index) PendingOutbox(limit int) ([]OutboxRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 1000
 	}
-	rows, err := i.db.Query(`SELECT id,kind,session_id,payload,created_at_ms FROM outbox WHERE quarantined=0 ORDER BY seq ASC LIMIT ?`, limit)
+	// A repair must not sit beyond the read limit behind the live rows it holds.
+	rows, err := i.db.Query(`SELECT o.id,o.kind,o.session_id,o.payload,o.created_at_ms,o.resync_final_id FROM outbox o
+		LEFT JOIN outbox_resync r ON r.session_id=o.session_id AND r.final_batch_id=o.resync_final_id AND o.resync_final_id<>''
+		WHERE o.quarantined=0 ORDER BY (r.session_id IS NULL),o.seq LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -912,7 +1118,7 @@ func (i *Index) PendingOutbox(limit int) ([]OutboxRecord, error) {
 	out := []OutboxRecord{}
 	for rows.Next() {
 		var record OutboxRecord
-		if err := rows.Scan(&record.ID, &record.Kind, &record.SessionID, &record.Payload, &record.CreatedAtMS); err != nil {
+		if err := rows.Scan(&record.ID, &record.Kind, &record.SessionID, &record.Payload, &record.CreatedAtMS, &record.ResyncFinalID); err != nil {
 			return nil, err
 		}
 		out = append(out, record)
@@ -924,8 +1130,19 @@ func (i *Index) DeleteOutbox(outboxID string) error {
 	if outboxID == "" {
 		return nil
 	}
-	_, err := i.db.Exec(`DELETE FROM outbox WHERE id=?`, outboxID)
-	return err
+	tx, err := i.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE outbox_resync SET final_batch_id='' WHERE final_batch_id=(
+		SELECT resync_final_id FROM outbox WHERE id=? AND session_id=outbox_resync.session_id AND resync_final_id<>'')`, outboxID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM outbox WHERE id=?`, outboxID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CountOutboxForSession returns how many durable frames exist for one session.
@@ -945,7 +1162,7 @@ func (i *Index) OutboxRecordInfo(outboxID string) (sessionID, kind string, exist
 	if strings.TrimSpace(outboxID) == "" {
 		return "", "", false, nil
 	}
-	err = i.db.QueryRow(`SELECT session_id,kind FROM outbox WHERE id=?`, outboxID).Scan(&sessionID, &kind)
+	err = i.db.QueryRow(`SELECT session_id,kind FROM outbox WHERE id=? AND quarantined=0`, outboxID).Scan(&sessionID, &kind)
 	if err == sql.ErrNoRows {
 		return "", "", false, nil
 	}
@@ -973,14 +1190,35 @@ func (i *Index) QuarantineOutbox(outboxID string) error {
 	if strings.TrimSpace(outboxID) == "" {
 		return nil
 	}
-	if _, err := i.db.Exec(`UPDATE outbox SET quarantined=1 WHERE id=?`, outboxID); err != nil {
+	tx, err := i.db.Begin()
+	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	var sessionID, kind, finalID string
+	var seq int64
+	err = tx.QueryRow(`SELECT session_id,kind,resync_final_id,seq FROM outbox WHERE id=? AND quarantined=0`, outboxID).Scan(&sessionID, &kind, &finalID, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE outbox SET quarantined=1 WHERE id=?`, outboxID); err != nil {
+		return err
+	}
+	if kind == "event_batch" || kind == "timeline" {
+		if err := recordOutboxResync(tx, sessionID, finalID, seq); err != nil {
+			return err
+		}
 	}
 	// Quarantined rows are excluded from the active queue and its trim budget,
 	// but keep a bounded diagnostic history so they cannot grow without limit.
-	_, err := i.db.Exec(`DELETE FROM outbox WHERE quarantined=1 AND seq NOT IN (
-		SELECT seq FROM outbox WHERE quarantined=1 ORDER BY seq DESC LIMIT 1000)`)
-	return err
+	if _, err := tx.Exec(`DELETE FROM outbox WHERE quarantined=1 AND seq NOT IN (
+		SELECT seq FROM outbox WHERE quarantined=1 ORDER BY seq DESC LIMIT 1000)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // OutboxCounts returns active and quarantined row counts plus the oldest active

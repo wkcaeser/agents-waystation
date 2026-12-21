@@ -10,6 +10,19 @@ the devices you use to review and steer them.
 This page describes the components, the event model and the storage boundaries.
 For request-by-request details see the [API and realtime protocol](api.md).
 
+## Contents
+
+- [Current feature map](#current-feature-map)
+- [Components](#components)
+- [Harness model: Native Stores and drivers](#harness-model-native-stores-and-drivers)
+- [Realtime protocol (WTP v2)](#realtime-protocol-wtp-v2)
+- [Conversation event model](#conversation-event-model)
+- [Persistence](#persistence)
+- [Single-instance deployment](#single-instance-deployment)
+- [Security boundaries](#security-boundaries)
+- [Not in scope](#not-in-scope)
+- [Related documentation](#related-documentation)
+
 ## Current feature map
 
 This map describes the implementation in the current tree. Update the affected
@@ -37,9 +50,9 @@ flowchart TD
 
 | Feature | Current design and limits |
 | --- | --- |
-| Account and access | Sign-in and verification, account-owned Host pairing, owner-scoped session, command and file access, and a best-effort user-scoped audit trail. See [security](security.md) and the [API](api.md). |
+| Account and access | Sign-in and verification, account-owned Host pairing, owner-scoped session, command and file access, and a best-effort user-scoped audit trail. A zero refresh reuse grace period means no grace. See [security](security.md) and the [API](api.md). |
 | Hosts and Harnesses | Native stores and bound execution drivers report merged capabilities and per-Host model catalogs. Host details expose resource telemetry where the Connector can collect it. See [Harness model](#harness-model-native-stores-and-drivers) and [monitoring](monitoring.md). |
-| Sessions and transcript | Connectors discover native sessions; the Server owns the shared ordered event window and read state, lists them with keyset pagination, and searches metadata only; clients synchronize over WTP v2. See the components below and the [API](api.md). |
+| Sessions and transcript | Connectors discover native sessions; the Server owns the shared ordered event window and read state, lists them with keyset pagination, and searches metadata only. Confirmed blank DSH drafts without retained conversation or queued work stay out of the catalog without losing their identity. Clients synchronize over WTP v2. See the components below and the [API](api.md). |
 | Agent commands and collaboration | The host runs admitted prompts, handles approvals/questions, and supports steering where advertised. The Server holds the durable queue and dispatches to the owning Connector with truthful failure reporting. See [queue behavior](queue.md). |
 | Assets and host files | Attachments are stored by the Server; host file requests are relayed to the Connector within authorized paths, with symlink-safe root containment. The client previews and downloads supported resources. See [files](files.md). |
 | Web and native clients | The hosted Web build adapts DSH rendering to AW services; desktop and Android load the hosted client through guarded shells. Browser push, session search, `/s/<id>` URL sync and the AW-owned settings live in the client. See the [client feature inventory](DSH_WEB_FEATURES.md) and [DSH Web upgrade checklist](DSH_WEB_UPGRADE_CHECKLIST.md). |
@@ -105,10 +118,15 @@ viewer/controller only.
   events, fans them out to subscribers without blocking ingest, materializes an
   empty window on open, and detects and re-materializes damaged windows from the
   native session. A subscription buffers live broadcasts while its initial
-  snapshot/replay is in flight and closes on overflow so the client resyncs;
-  session-log writes for one session are ordered by a per-session lock held
-  across commit and broadcast. Tail materialization is gated by per-subscriber
-  claims. Connectors advertise `events.materialization.final`: those complete
+  snapshot/replay is in flight and closes on overflow so the client resyncs.
+  Buffered snapshots older than the delivered event head are discarded;
+  same-head snapshots can still complete materialization or repair. A native
+  start is complete only if its boundary is retained (or the native window is
+  empty). Continuation chunks do not erase a retained start, and replaying an
+  evicted first turn does not close off access to older history. Session-log
+  writes for one session are ordered by a per-session lock held across commit
+  and broadcast. Tail materialization is gated by per-subscriber claims.
+  Connectors advertise `events.materialization.final`: those complete
   priming only on `EventBatch.Final` (a 10-second initial/escape timeout
   extended on chunks, with an in-flight watchdog). If the watchdog expires
   while a chunk is still in flight, the Server removes the priming gate
@@ -142,6 +160,8 @@ viewer/controller only.
 - Serves `GET /api/v1/sessions` with keyset pagination (`limit` default 100,
   maximum 200, opaque `cursor`) and metadata-only search (`query`, alias `q`),
   and `GET /api/v1/audit` with a user-scoped, action-filterable audit timeline.
+  An unchanged Connector rescan does not refresh the session update timestamp
+  used to break ties, so it cannot push rows past an outstanding page cursor.
 - Applies embedded migrations under a PostgreSQL advisory lock, verifying a
   SHA-256 checksum for every already-applied migration and refusing to start on
   a mismatch.
@@ -200,18 +220,18 @@ viewer/controller only.
   older snapshot is in flight or awaiting retry. A permanent event-batch
   rejection triggers an immediate coalesced full-window materialization resync
   and holds later session event frames until the resync is accepted. The
-  durable `outbox_resync` marker clears only when a complete replay pass has
-  every replay materialization batch (using Materialization and Final)
-  acknowledged; a fast permanent rejection or trim during a pass aborts it,
-  discards partial replay rows and keeps/re-marks the durable marker, so
-  rejected, partial or trimmed replay chunks cannot be mistaken for acceptance.
-  Per-connection in-memory resync state is rebuilt from durable markers and
-  rows, trimmed replay rows are replayed again, and resync replay stays ahead
-  of later event rows across restart. A stale frame from an
-  old peer marks the session backlog so later frames do not overtake it; a
-  completion from a closed prior connection is not marked in flight on the new
-  connection. Read-only `status`/`doctor` inspect an index.db schema from before
-  the quarantine column was added without requiring a write.
+  durable `outbox_resync` marker tracks a replay generation using the final batch
+  ID. Reconnect resumes a generation only if its final batch was persisted;
+  incomplete or invalidated generations are rebuilt from native history. Ordinary
+  window requests neither complete nor overtake a replay. Permanent rejection
+  or eviction of a replay chunk or newly queued events can invalidate the
+  generation. Acceptance of all chunks, including the final one, clears the
+  current generation's marker atomically with deletion of its acknowledged
+  final row. A stale frame from an old peer marks the session backlog so later
+  frames do not overtake it; a completion from a closed prior connection is not
+  marked in flight on the new connection. Read-only `status`/`doctor` inspect
+  an index.db schema from before the quarantine column was added without
+  requiring a write.
 - Samples host resources and serves on-demand file chunks over the same
   authenticated WebSocket; no inbound port is opened on the controlled machine.
 - File access goes through `os.OpenRoot` containment: workspace roots and a
@@ -264,12 +284,12 @@ viewer/controller only.
   (unsupported, denied, server-disabled, enabled, disabled and error states).
   Session search calls `GET /api/v1/sessions` with abort handling and a short
   page cache; the active session synchronizes with `/s/<id>` through
-  `pushState`/`replaceState`/`popstate` and canonicalizes legacy aliases. A
-  pending deep-link open is superseded only by a real user gesture on a
-  session/workspace control inside the sidebar container within a 2-second
-  intent window, and a
-  user-started draft cancels the open route and clears `/s/<id>`; a cleared
-  selection is handled without writing a session URL.
+  `pushState`/`replaceState`/`popstate` and canonicalizes legacy aliases. Real
+  history navigation supersedes an older lookup, even if the destination is
+  already selected. A selection change supersedes a pending deep link only
+  after a user gesture on a sidebar session/workspace control within a 2-second
+  intent window. A user-started draft cancels the open route and clears
+  `/s/<id>`; a cleared selection is handled without writing a session URL.
   Dialogs trap focus, close on Escape and restore focus; file paths and host
   rows are keyboard operable.
 - Route sync replaces a stale `/s/<previous-session>` URL with `/` whenever an
@@ -512,9 +532,10 @@ per-item `turn_id` are authoritative; the SQLite history fallback reads
 `thread_turns` and `thread_items.turn_id`. The converter emits explicit
 `turn/start`/`turn/end` per native turn, maps interrupted/aborted outcomes to
 `aborted` and failed outcomes to `error`, keeps an in-progress running turn
-open, and falls back to the legacy positional fold only when turn metadata is
-absent. Interrupted user turns therefore stay separate from later automation
-or heartbeat runs instead of merging into one long turn.
+open, and emits steer input recorded within that turn as additional user input
+without opening a new turn. It falls back to the legacy positional fold only
+when turn metadata is absent. Interrupted user turns stay separate from later
+automation or heartbeat runs instead of merging into one long turn.
 
 Top-level rollout `response_item` user messages beginning with
 `<external_automation_run` or `<heartbeat` are captured as `automation_input`
@@ -534,10 +555,11 @@ when none remains); literal or unclosed `<heartbeat` text is left untouched.
 Balanced `::inbox-item{...}` remark directives are stripped afterward with
 quoted-string awareness, and synthetic user prompts (`<external_automation_run>`, `<heartbeat>`,
 `<turn_aborted>`, and environment/skills/permissions blocks) in both rollout
-and SQLite paths. User messages with an attachment preamble containing a
-`## My request:` marker are reduced to the trimmed request text (LF or CRLF),
-while text without the marker is left untouched. Automation threads remain visible as conversations with clean
-titles, the labeled automation input and cleaned message text rather than merging into user chat. Scan summaries,
+and SQLite paths. A leading Codex attachment preamble and a standalone
+`## My request:` line are required before trimming to the request text (LF or CRLF);
+ordinary Markdown containing that heading is preserved. Automation threads
+remain visible as conversations with clean titles, the labeled automation
+input and cleaned message text rather than merging into user chat. Scan summaries,
 SQLite discovery and SQLite history use `state_5.sqlite` `threads.name` (or a
 non-synthetic `first_user_message`) when the raw title is empty, a
 heartbeat/automation prompt or a generic `Codex session …` fallback, while
@@ -553,6 +575,18 @@ into the previous turn. For Codex the cache also persists session
 `native-turns-titles-automation-v2` normalization clears cached Codex
 offsets/items so existing sessions (including automation inputs) are
 re-parsed and refreshed or rematerialized as needed.
+
+DSH can persist an ordinary session before its first prompt. The Connector
+reports `dsh_blank` when a supported, readable native log contains only known
+initialization or selection records. An inbox entry, command, turn, explicit
+title, or unknown record keeps the session visible; a missing or unreadable log
+is not evidence that a session was blank. The Server omits classified drafts
+from list and metadata search before pagination unless AW retains conversation
+events or active/retryable queued work. It neither deletes nor archives the row;
+its direct address is unchanged. On the first scan by an upgraded Connector,
+existing native drafts are reclassified; the same row becomes visible after
+the next scan that finds real activity. Untitled DSH conversations use the
+first prompt where available, otherwise a short ID without the `session-` prefix.
 
 DSH Web is the optional loopback driver for the DSH Native Store. It exchanges
 the DSH Web launch token from `web.log` for an API cookie, reads the model
@@ -954,10 +988,15 @@ is no separate audit retention or export job.
 
 ## Related documentation
 
+- [Documentation index](README.md)
+- [Getting started](getting-started.md)
 - [API and realtime protocol](api.md)
+- [Development](development.md)
+- [Contributing](../CONTRIBUTING.md)
 - [Durable send queue](queue.md)
 - [Host monitoring](monitoring.md)
 - [Host files](files.md)
 - [Configuration](configuration.md)
 - [Operations](operations.md)
 - [Security](security.md)
+- [Change Log](CHANGELOG.md)

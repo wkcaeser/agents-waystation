@@ -719,7 +719,9 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawToken string, ttl, gr
 	}
 
 	if revokedAt != nil {
-		if !inGrace || !hasActiveSibling {
+		// Zero disables grace, even when two transactions use the same database
+		// timestamp or this transaction began before the family lock was released.
+		if grace <= 0 || !inGrace || !hasActiveSibling {
 			// Replay (or a family already revoked by logout/replay). The old
 			// token is expired or outside its one-time grace window.
 			if err := revokeRefreshFamilyTx(ctx, tx, familyID); err != nil {
@@ -1035,13 +1037,21 @@ func (s *Store) UpsertSessions(ctx context.Context, userID, hostID string, harne
 			continue
 		}
 		updated := time.UnixMilli(item.GetUpdatedAtUnixMs()).UTC()
+		// Keep the keyset tiebreaker stable on identical full scans, including
+		// scans that omit selection fields and leave the stored selection intact.
 		_, err := s.pool.Exec(ctx, `INSERT INTO agent_sessions(id,user_id,host_id,harness_id,native_session_id,origin,title,cwd,native_updated_at,latest_native_msg_id,source_state,model,reasoning_effort,permission_mode,seq_base)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 			ON CONFLICT(host_id,harness_id,native_session_id) DO UPDATE SET title=EXCLUDED.title,cwd=EXCLUDED.cwd,native_updated_at=EXCLUDED.native_updated_at,latest_native_msg_id=EXCLUDED.latest_native_msg_id,source_state=EXCLUDED.source_state,
 				model=COALESCE(NULLIF(EXCLUDED.model,''),agent_sessions.model),
 				reasoning_effort=COALESCE(NULLIF(EXCLUDED.reasoning_effort,''),agent_sessions.reasoning_effort),
 				permission_mode=COALESCE(NULLIF(EXCLUDED.permission_mode,''),agent_sessions.permission_mode),
-				updated_at=now()`,
+				updated_at=now()
+			WHERE (agent_sessions.title,agent_sessions.cwd,agent_sessions.native_updated_at,agent_sessions.latest_native_msg_id,agent_sessions.source_state,
+				agent_sessions.model,agent_sessions.reasoning_effort,agent_sessions.permission_mode)
+			IS DISTINCT FROM (EXCLUDED.title,EXCLUDED.cwd,EXCLUDED.native_updated_at,EXCLUDED.latest_native_msg_id,EXCLUDED.source_state,
+				COALESCE(NULLIF(EXCLUDED.model,''),agent_sessions.model),
+				COALESCE(NULLIF(EXCLUDED.reasoning_effort,''),agent_sessions.reasoning_effort),
+				COALESCE(NULLIF(EXCLUDED.permission_mode,''),agent_sessions.permission_mode))`,
 			item.GetSessionId(), userID, hostID, harnessID, item.GetNativeSessionId(), item.GetOrigin(), item.GetTitle(), item.GetCwd(), updated, item.GetLatestNativeMsgId(), item.GetSourceState(),
 			item.GetModel(), item.GetReasoningEffort(), item.GetPermissionMode(), s.seqBase)
 		if err != nil {
@@ -1174,8 +1184,8 @@ func (s *Store) ListHosts(ctx context.Context, userID string) ([]HostView, error
 // query is a case-insensitive substring match over session metadata only
 // (title, cwd, native session id, harness kind/display name and host
 // name/hostname); transcript content is deliberately never searched. hostID
-// narrows to one host. Archived sessions and disabled harnesses are excluded
-// exactly like the historical list. Ordering is
+// narrows to one host. Archived sessions, disabled harnesses, and native DSH
+// drafts without AW history or pending work are excluded. Ordering is
 // native_updated_at DESC NULLS LAST, updated_at DESC, id DESC; the id
 // tiebreaker makes the keyset cursor deterministic for equal timestamps.
 func (s *Store) ListSessions(ctx context.Context, userID, hostID, query string, limit int, cursor string) ([]SessionView, string, error) {
@@ -1196,6 +1206,14 @@ func (s *Store) ListSessions(ctx context.Context, userID, hostID, query string, 
 		fmt.Fprintf(&where, " AND s.host_id=$%d", len(args))
 	}
 	where.WriteString(" AND s.archived_at IS NULL AND h.enabled=true")
+	// A Connector can authoritatively identify a blank native DSH log, but
+	// that says nothing about AW's retained history after a local reset or
+	// a submission already in AW's queue. State-only events aren't history.
+	const draftQueueGuard = ` OR EXISTS (SELECT 1 FROM session_queue q WHERE q.session_id=s.id
+			AND q.state IN ('queued','dispatching','dispatched','failed'))`
+	where.WriteString(` AND (h.kind <> 'dsh' OR s.source_state <> 'dsh_blank'
+		OR EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=s.id
+			AND e.type IN ('turn/start','turn/end','user/message','assistant/message','assistant/attempt','tool/call','tool/result'))` + draftQueueGuard + `)`)
 	if search := strings.TrimSpace(query); search != "" {
 		args = append(args, "%"+escapeLikePattern(search)+"%")
 		placeholder := fmt.Sprintf("$%d", len(args))
@@ -1226,6 +1244,12 @@ func (s *Store) ListSessions(ctx context.Context, userID, hostID, query string, 
 		WHERE ` + where.String() + `
 		ORDER BY s.native_updated_at DESC NULLS LAST, s.updated_at DESC, s.id DESC LIMIT $` + strconv.Itoa(len(args))
 	rows, err := s.pool.Query(ctx, querySQL, args...)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table
+		// A queue-schema rollback must leave the catalog readable. Retry
+		// without the only optional relation; required relations still fail.
+		rows, err = s.pool.Query(ctx, strings.Replace(querySQL, draftQueueGuard, "", 1), args...)
+	}
 	if err != nil {
 		return nil, "", err
 	}

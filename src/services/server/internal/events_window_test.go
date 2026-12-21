@@ -385,6 +385,9 @@ func TestDropSessionDetailsResetsWindowButKeepsSeq(t *testing.T) {
 	if coverage.LatestSeq != latest || coverage.EarliestSeq != latest+1 {
 		t.Fatalf("coverage after drop = %+v, want latest=%d earliest=%d", coverage, latest, latest+1)
 	}
+	if coverage.HistoryKnownToStart || coverage.BackfillComplete || coverage.HistoryFloorTurnID != "" {
+		t.Fatalf("coverage after drop still claims the discarded native start: %+v", coverage)
+	}
 	// The catalog row survives.
 	var catalogRows int
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM agent_sessions WHERE id=$1`, sessionID).Scan(&catalogRows); err != nil {

@@ -272,6 +272,10 @@ func appendCodexTurnSynth(synth *[]SynthItem, index int, group codexTurnGroup, l
 			lastTS = ts
 		}
 		if converted != nil {
+			if converted.Kind == SynthUser {
+				// A steer is a second user input to this same native turn.
+				converted.TurnKey = turnID
+			}
 			*synth = append(*synth, *converted)
 		}
 	}
