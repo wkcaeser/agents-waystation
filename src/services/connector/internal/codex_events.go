@@ -43,6 +43,12 @@ type codexEventMessagePayload struct {
 	CreatedAt string                   `json:"createdAt"`
 }
 
+type codexEventAutomationInputPayload struct {
+	AutomationName string `json:"automationName"`
+	AutomationID   string `json:"automationId"`
+	CreatedAt      string `json:"createdAt"`
+}
+
 type codexEventReasoningPayload struct {
 	Text      string `json:"text"`
 	Summary   bool   `json:"summary"`
@@ -93,11 +99,20 @@ func codexSessionEvents(session *ParsedSession, ctx converterContext) ([]*EventD
 	lastTS := ctx.FallbackTS
 	if groups, ok := codexTurnGroups(session, items); ok {
 		for index, group := range groups {
-			lastTS = appendCodexTurnSynth(&synth, index, group, lastTS)
+			lastTS = appendCodexTurnSynth(&synth, index, group, lastTS, session.Title)
 		}
 	} else {
+		realUserTurns := map[string]bool{}
 		for _, item := range items {
-			converted, ts := codexSynthItem(item, lastTS)
+			if item.TurnID != "" && codexItemIsRealUser(item) {
+				realUserTurns[item.TurnID] = true
+			}
+		}
+		for _, item := range items {
+			if codexItemIsAutomationInput(item) && item.TurnID != "" && realUserTurns[item.TurnID] {
+				continue
+			}
+			converted, ts := codexSynthItemWithSessionTitle(item, lastTS, session.Title)
 			if ts > 0 {
 				lastTS = ts
 			}
@@ -217,8 +232,15 @@ func codexTurnEndOutcome(status string) (reason, errorMessage string) {
 	}
 }
 
-func appendCodexTurnSynth(synth *[]SynthItem, index int, group codexTurnGroup, lastTS int64) int64 {
+func appendCodexTurnSynth(synth *[]SynthItem, index int, group codexTurnGroup, lastTS int64, sessionTitle string) int64 {
 	turn := group.turn
+	hasRealUser := false
+	for _, item := range group.items {
+		if codexItemIsRealUser(item) {
+			hasRealUser = true
+			break
+		}
+	}
 	turnID := strings.TrimSpace(turn.TurnID)
 	if turnID == "" {
 		turnID = fmt.Sprintf("codex-turn:%d", index+1)
@@ -242,7 +264,10 @@ func appendCodexTurnSynth(synth *[]SynthItem, index int, group codexTurnGroup, l
 		lastTS = startTS
 	}
 	for _, item := range group.items {
-		converted, ts := codexSynthItem(item, lastTS)
+		if hasRealUser && codexItemIsAutomationInput(item) {
+			continue
+		}
+		converted, ts := codexSynthItemWithSessionTitle(item, lastTS, sessionTitle)
 		if ts > 0 {
 			lastTS = ts
 		}
@@ -280,8 +305,23 @@ func appendCodexTurnSynth(synth *[]SynthItem, index int, group codexTurnGroup, l
 // codexSynthItem maps one parsed Codex item. The returned timestamp is the item
 // time observed for later items that carry no native timestamp of their own.
 func codexSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
+	return codexSynthItemWithSessionTitle(item, lastTS, "")
+}
+
+func codexSynthItemWithSessionTitle(item ParsedItem, lastTS int64, sessionTitle string) (*SynthItem, int64) {
 	ordinal := stableOrdinal(int64(item.Ordinal))
 	switch item.Kind {
+	case "automation_input":
+		var payload codexEventAutomationInputPayload
+		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+			payload = codexEventAutomationInputPayload{}
+		}
+		ts := codexEventTime(payload.CreatedAt, lastTS)
+		label := codexAutomationInputLabel(sessionTitle, payload)
+		return &SynthItem{
+			Kind: SynthUser, TS: ts, Ordinal: ordinal,
+			Blocks: compactBlocks(textBlock(label)), NativeIdentity: item.ItemID,
+		}, ts
 	case "message":
 		var payload codexEventMessagePayload
 		if json.Unmarshal(item.PayloadJSON, &payload) != nil {
@@ -381,6 +421,43 @@ func codexSynthItem(item ParsedItem, lastTS int64) (*SynthItem, int64) {
 		}
 		return codexUnknownSynthItem(item, nativeType, lastTS), 0
 	}
+}
+
+func codexItemIsAutomationInput(item ParsedItem) bool {
+	return item.Kind == "automation_input"
+}
+
+func codexItemIsRealUser(item ParsedItem) bool {
+	if item.Kind != "message" {
+		return false
+	}
+	var payload codexEventMessagePayload
+	if json.Unmarshal(item.PayloadJSON, &payload) != nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.Role), "user") {
+		return false
+	}
+	parts := make([]string, 0, len(payload.Blocks))
+	for _, block := range payload.Blocks {
+		if block.Type == "text" || block.Type == "markdown" {
+			parts = append(parts, block.Text)
+		}
+	}
+	return !codexSyntheticUserPrompt(strings.Join(parts, "\n"))
+}
+
+func codexAutomationInputLabel(sessionTitle string, payload codexEventAutomationInputPayload) string {
+	if title := strings.TrimSpace(sessionTitle); title != "" && !codexTitleNeedsMetadata(title) {
+		return "自动化任务：" + title
+	}
+	if name := strings.TrimSpace(payload.AutomationName); name != "" {
+		return "自动化任务：" + name
+	}
+	if id := strings.TrimSpace(payload.AutomationID); id != "" {
+		return "自动化任务：" + id
+	}
+	return "自动化任务"
 }
 
 // codexUnknownSynthItem builds an ignorable unknown_native record.

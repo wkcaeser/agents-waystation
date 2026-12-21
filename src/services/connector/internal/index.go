@@ -290,7 +290,7 @@ func OpenIndex(stateDir string) (*Index, error) {
 	}
 	// Codex native turn boundaries, item turn ids and display titles require a
 	// full rollout reparse; older cached offsets/items predate those fields.
-	const codexTurnNormalizationVersion = "native-turns-titles-v1"
+	const codexTurnNormalizationVersion = "native-turns-titles-automation-v2"
 	var codexTurnVersion string
 	err = db.QueryRow(`SELECT value FROM index_meta WHERE key='codex_turn_normalization'`).Scan(&codexTurnVersion)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

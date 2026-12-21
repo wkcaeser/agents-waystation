@@ -96,6 +96,20 @@ type codexEventPayload struct {
 	Message     string          `json:"last_agent_message"`
 }
 
+type codexResponseItemPayload struct {
+	Type    string          `json:"type"`
+	Role    string          `json:"role"`
+	ID      string          `json:"id"`
+	TurnID  string          `json:"turn_id"`
+	Content json.RawMessage `json:"content"`
+}
+
+type codexAutomationInputPayload struct {
+	AutomationName string `json:"automationName"`
+	AutomationID   string `json:"automationId"`
+	CreatedAt      string `json:"createdAt"`
+}
+
 type codexItem struct {
 	Type        string          `json:"type"`
 	ID          string          `json:"id"`
@@ -430,6 +444,8 @@ func (s *codexParseState) consumeLine(line []byte) {
 		if strings.TrimSpace(context.SandboxPolicy.Type) != "" {
 			s.permissionMode = strings.TrimSpace(context.SandboxPolicy.Type)
 		}
+	case "response_item":
+		s.consumeResponseItem(env)
 	case "event_msg":
 		var payload codexEventPayload
 		if err := json.Unmarshal(env.Payload, &payload); err != nil {
@@ -489,6 +505,157 @@ func (s *codexParseState) consumeLine(line []byte) {
 		s.items = append(s.items, item)
 		s.observeTimestamp(env.Timestamp)
 	}
+}
+
+func (s *codexParseState) consumeResponseItem(env codexEnvelope) {
+	var payload codexResponseItemPayload
+	if err := json.Unmarshal(env.Payload, &payload); err != nil {
+		s.malformed++
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.Type), "message") ||
+		!strings.EqualFold(strings.TrimSpace(payload.Role), "user") {
+		return
+	}
+	text := strings.TrimSpace(codexResponseContentText(payload.Content))
+	lower := strings.ToLower(text)
+	if !strings.HasPrefix(lower, "<external_automation_run") && !strings.HasPrefix(lower, "<heartbeat") {
+		// Real user prompts are emitted by event_msg item_completed; response_item
+		// copies must not create duplicate user bubbles.
+		return
+	}
+	turnID := strings.TrimSpace(payload.TurnID)
+	if turnID == "" {
+		turnID = s.currentTurnID
+	}
+	if turnID != "" {
+		if _, ok := s.turnIndex[turnID]; !ok {
+			status := "completed"
+			if s.turnOpen && (s.currentTurnID == "" || s.currentTurnID == turnID) {
+				status = "inProgress"
+			}
+			s.ensureTurn(turnID, env.Ordinal, status)
+		}
+	}
+	createdAt := createdAtFromRFC3339(env.Timestamp)
+	name, automationID := codexParseAutomationMetadata(text)
+	payloadFields := map[string]any{
+		"automationName": name,
+		"automationId":   automationID,
+	}
+	if createdAt != "" {
+		payloadFields["createdAt"] = createdAt
+	}
+	data, err := json.Marshal(payloadFields)
+	if err != nil {
+		return
+	}
+	itemID := fmt.Sprintf("codex_automation_%s_%d", turnID, env.Ordinal)
+	if turnID == "" {
+		itemID = fmt.Sprintf("codex_automation_%d", env.Ordinal)
+	}
+	if id := strings.TrimSpace(payload.ID); id != "" {
+		itemID = "codex_" + id
+	}
+	s.items = append(s.items, ParsedItem{
+		ItemID: itemID, Kind: "automation_input", Revision: int64(env.Ordinal) + 1,
+		ContentHash: contentHash(data), PayloadJSON: data, Ordinal: env.Ordinal, TurnID: turnID,
+	})
+	s.observeTimestamp(env.Timestamp)
+}
+
+func codexResponseContentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var content []codexContent
+	if err := json.Unmarshal(raw, &content); err != nil {
+		var single codexContent
+		if err := json.Unmarshal(raw, &single); err != nil {
+			var text string
+			if json.Unmarshal(raw, &text) == nil {
+				return text
+			}
+			return ""
+		}
+		content = []codexContent{single}
+	}
+	parts := make([]string, 0, len(content))
+	for _, block := range content {
+		switch strings.ToLower(strings.TrimSpace(block.Type)) {
+		case "text", "input_text", "output_text":
+			if block.Text != "" {
+				parts = append(parts, block.Text)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func codexParseAutomationMetadata(text string) (name, automationID string) {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		candidate := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(candidate), "<external_automation_run") {
+			if end := strings.IndexByte(candidate, '>'); end >= 0 {
+				candidate = strings.TrimSpace(candidate[end+1:])
+			}
+		}
+		lower := strings.ToLower(candidate)
+		if name == "" && strings.HasPrefix(lower, "automation:") {
+			value := strings.TrimSpace(candidate[len("Automation:"):])
+			if cut := strings.IndexByte(value, '<'); cut >= 0 {
+				value = strings.TrimSpace(value[:cut])
+			}
+			name = value
+			continue
+		}
+		if automationID == "" && strings.HasPrefix(lower, "automation id:") {
+			value := strings.TrimSpace(candidate[len("Automation ID:"):])
+			if cut := strings.IndexByte(value, '<'); cut >= 0 {
+				value = strings.TrimSpace(value[:cut])
+			}
+			automationID = value
+		}
+	}
+	if automationID == "" {
+		automationID = codexXMLTagText(normalized, "automation_id")
+	}
+	return name, automationID
+}
+
+func codexXMLTagText(text, tag string) string {
+	lower := strings.ToLower(text)
+	openPrefix := "<" + strings.ToLower(tag)
+	closeTag := "</" + strings.ToLower(tag) + ">"
+	search := 0
+	for search < len(lower) {
+		rel := strings.Index(lower[search:], openPrefix)
+		if rel < 0 {
+			return ""
+		}
+		open := search + rel
+		nameEnd := open + len(openPrefix)
+		if nameEnd < len(lower) && lower[nameEnd] != '>' && lower[nameEnd] != ' ' && lower[nameEnd] != '\t' && lower[nameEnd] != '\n' && lower[nameEnd] != '\r' {
+			search = nameEnd
+			continue
+		}
+		openEndRel := strings.IndexByte(lower[open:], '>')
+		if openEndRel < 0 {
+			return ""
+		}
+		contentStart := open + openEndRel + 1
+		closeRel := strings.Index(lower[contentStart:], closeTag)
+		if closeRel < 0 {
+			return ""
+		}
+		raw := strings.TrimSpace(text[contentStart : contentStart+closeRel])
+		if raw != "" {
+			return html.UnescapeString(raw)
+		}
+		return ""
+	}
+	return ""
 }
 
 func (s *codexParseState) observeTimestamp(value string) {

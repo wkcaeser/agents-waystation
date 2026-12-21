@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	waystationv2 "waystation.dev/protocol/gen/go/waystation/v2"
 )
 
 type codexFullThreadRow struct {
@@ -28,7 +30,7 @@ func seedCodexFullStateDB(t *testing.T, codexHome string, rows ...codexFullThrea
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE threads (
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS threads (
 		id TEXT PRIMARY KEY, title TEXT, name TEXT, thread_source TEXT, first_user_message TEXT,
 		cwd TEXT, model TEXT, reasoning_effort TEXT, created_at_ms INTEGER, updated_at_ms INTEGER,
 		archived INTEGER, rollout_path TEXT)`); err != nil {
@@ -714,5 +716,278 @@ func TestCodexUserRequestWrapperStripped(t *testing.T) {
 	if user == nil || len(user.GetBody().GetUserMessage().GetContent()) != 1 ||
 		user.GetBody().GetUserMessage().GetContent()[0].GetText().GetText() != request {
 		t.Fatalf("converter user wrapper not stripped: %+v", user)
+	}
+}
+
+func TestCodexAutomationInputFromResponseItemWorkBuddy(t *testing.T) {
+	home := t.TempDir()
+	const threadID = "01a2966d-2db7-7000-8000-000000000001"
+	seedCodexFullStateDB(t, home, codexFullThreadRow{
+		ID: threadID, Title: "", Name: "每日领取 WorkBuddy 积分（上午）", ThreadSource: "automation",
+		Cwd: "/tmp", UpdatedAtMS: 1766100005000,
+	})
+	lines := []string{
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"` + threadID + `","cwd":"/tmp"}}`,
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-wb","started_at":1766100000,"turn_attribution":{"turn_trigger":"automation_cron_scheduled"}}}`,
+		`{"timestamp":"2026-12-18T10:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_automation_run>Automation: 每日领取 WorkBuddy 积分（上午）\nAutomation ID: workbuddy\nAutomation memory: hidden\n\n每天10:30执行领取 instructions do not display"}]}}`,
+		`{"timestamp":"2026-12-18T10:00:02Z","ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-wb","item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"WorkBuddy 领取完成"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:05Z","ordinal":4,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-wb","started_at":1766100000,"completed_at":1766100005}}`,
+	}
+	path := writeRolloutFile(t, home, "rollout-workbuddy.jsonl", lines...)
+	session, err := ParseCodexSession("dev-1", home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Title != "每日领取 WorkBuddy 积分（上午）" {
+		t.Fatalf("workbuddy title = %q", session.Title)
+	}
+	var automation *ParsedItem
+	for index := range session.Items {
+		if session.Items[index].Kind == "automation_input" {
+			automation = &session.Items[index]
+		}
+	}
+	if automation == nil {
+		t.Fatalf("automation_input item missing: %+v", session.Items)
+	}
+	if automation.TurnID != "turn-wb" || automation.Ordinal != 2 {
+		t.Fatalf("automation item turn/ordinal = %q/%d", automation.TurnID, automation.Ordinal)
+	}
+	var payload codexEventAutomationInputPayload
+	if err := json.Unmarshal(automation.PayloadJSON, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.AutomationName != "每日领取 WorkBuddy 积分（上午）" || payload.AutomationID != "workbuddy" || payload.CreatedAt == "" {
+		t.Fatalf("automation payload = %+v", payload)
+	}
+	if strings.Contains(string(automation.PayloadJSON), "instructions") {
+		t.Fatalf("raw automation prompt stored in payload: %s", automation.PayloadJSON)
+	}
+	drafts, err := codexSessionEvents(session, converterContext{FallbackTS: 1766100005000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userIndex, assistantIndex := -1, -1
+	var userEvent *waystationv2.ConversationEvent
+	for index, draft := range drafts {
+		switch draft.Event.GetType() {
+		case EventUserMessage:
+			userIndex = index
+			userEvent = draft.Event
+		case EventAssistantMessage:
+			if assistantIndex < 0 {
+				assistantIndex = index
+			}
+		}
+	}
+	if userIndex < 0 || assistantIndex < 0 || userIndex > assistantIndex {
+		t.Fatalf("automation input ordering user=%d assistant=%d types=%v", userIndex, assistantIndex, eventTypes(draftEvents(drafts)))
+	}
+	userText := userEvent.GetBody().GetUserMessage().GetContent()[0].GetText().GetText()
+	if userText != "自动化任务：每日领取 WorkBuddy 积分（上午）" {
+		t.Fatalf("automation input label = %q", userText)
+	}
+	if strings.Contains(userText, "instructions") || strings.Contains(userText, "Automation ID") {
+		t.Fatalf("raw prompt leaked into user-visible message: %q", userText)
+	}
+}
+
+func TestCodexAutomationInputFromResponseItemHeartbeatAndRealUser(t *testing.T) {
+	home := t.TempDir()
+	const heartbeatID = "01a1b4fe-heartbeat-7000-8000-000000000001"
+	seedCodexFullStateDB(t, home, codexFullThreadRow{
+		ID: heartbeatID, Title: "", Name: "每日软件更新监控（AA / Clash Meta / DSH）",
+		ThreadSource: "agent_created_thread", Cwd: "/tmp", UpdatedAtMS: 1766106005000,
+	})
+	heartbeatLines := []string{
+		`{"timestamp":"2026-12-18T11:40:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"` + heartbeatID + `","cwd":"/tmp"}}`,
+		`{"timestamp":"2026-12-18T11:40:00Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-hb","started_at":1766106000,"turn_attribution":{"turn_trigger":"automation_heartbeat_scheduled"}}}`,
+		`{"timestamp":"2026-12-18T11:40:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_automation_run><heartbeat>\n  <automation_id>aa-clash-meta-dsh-2</automation_id>\n  <instructions>check cli versions and never display this</instructions>\n</heartbeat>"}]}}`,
+		`{"timestamp":"2026-12-18T11:40:03Z","ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-hb","item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"<heartbeat><message>每日软件检查完成</message></heartbeat>"}]}}}`,
+		`{"timestamp":"2026-12-18T11:40:05Z","ordinal":4,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-hb","started_at":1766106000,"completed_at":1766106005}}`,
+	}
+	heartbeatPath := writeRolloutFile(t, home, "rollout-heartbeat.jsonl", heartbeatLines...)
+	heartbeat, err := ParseCodexSession("dev-1", home, heartbeatPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var automation *ParsedItem
+	for index := range heartbeat.Items {
+		if heartbeat.Items[index].Kind == "automation_input" {
+			automation = &heartbeat.Items[index]
+		}
+	}
+	if automation == nil {
+		t.Fatal("heartbeat automation_input missing")
+	}
+	var payload codexEventAutomationInputPayload
+	if err := json.Unmarshal(automation.PayloadJSON, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.AutomationID != "aa-clash-meta-dsh-2" {
+		t.Fatalf("heartbeat automation id = %q", payload.AutomationID)
+	}
+	drafts, err := codexSessionEvents(heartbeat, converterContext{FallbackTS: 1766106005000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userEvent := convFindEvent(drafts, EventUserMessage)
+	if userEvent == nil {
+		t.Fatal("heartbeat automation input did not become a user message")
+	}
+	label := userEvent.GetBody().GetUserMessage().GetContent()[0].GetText().GetText()
+	if label != "自动化任务：每日软件更新监控（AA / Clash Meta / DSH）" {
+		t.Fatalf("heartbeat automation label = %q", label)
+	}
+	if strings.Contains(label, "instructions") || strings.Contains(label, "automation_id") {
+		t.Fatalf("raw heartbeat XML leaked into label: %q", label)
+	}
+
+	// A turn with a real user message skips the automation input label; ordinary
+	// response_item user messages are not duplicated.
+	const realID = "01a1b4fe-realuser-7000-8000-000000000001"
+	seedCodexFullStateDB(t, home, codexFullThreadRow{
+		ID: realID, Title: "分析下错误原因", ThreadSource: "user", Cwd: "/tmp", UpdatedAtMS: 1766100005000,
+	})
+	realLines := []string{
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"` + realID + `","cwd":"/tmp"}}`,
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-real","started_at":1766100000}}`,
+		`{"timestamp":"2026-12-18T10:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"真实用户问题"}]}}`,
+		`{"timestamp":"2026-12-18T10:00:01Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_automation_run>Automation: should be skipped</external_automation_run>"}]}}`,
+		`{"timestamp":"2026-12-18T10:00:02Z","ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-real","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"真实用户问题"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:03Z","ordinal":5,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-real","item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"真实回答"}]}}}`,
+		`{"timestamp":"2026-12-18T10:00:05Z","ordinal":6,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-real","started_at":1766100000,"completed_at":1766100005}}`,
+	}
+	realPath := writeRolloutFile(t, home, "rollout-real.jsonl", realLines...)
+	realSession, err := ParseCodexSession("dev-1", home, realPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drafts, err = codexSessionEvents(realSession, converterContext{FallbackTS: 1766100005000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userEvents := 0
+	for _, draft := range drafts {
+		if draft.Event.GetType() != EventUserMessage {
+			continue
+		}
+		userEvents++
+		label := draft.Event.GetBody().GetUserMessage().GetContent()[0].GetText().GetText()
+		if label != "真实用户问题" {
+			t.Fatalf("real user message = %q, want original text", label)
+		}
+	}
+	if userEvents != 1 {
+		t.Fatalf("real user turn produced %d user messages, want 1 (no automation duplicate)", userEvents)
+	}
+}
+
+func TestCodexAutomationInputLabelFallbacksAndIncrementalAppend(t *testing.T) {
+	// Fallback label from payload automationName when session title is generic.
+	session := &ParsedSession{
+		SessionID: "codex-label", HarnessKind: "codex", Title: "Codex session 01a2966d",
+		NativeTurns: []ParsedTurn{{TurnID: "t1", Status: "completed", StartedAtMS: 1000, CompletedAtMS: 2000}},
+		Items: []ParsedItem{{
+			ItemID: "codex_automation_t1_2", Kind: "automation_input", Ordinal: 2, TurnID: "t1",
+			PayloadJSON: []byte(`{"automationName":"每日领取 WorkBuddy 积分（上午）","automationId":"workbuddy"}`),
+		}},
+	}
+	drafts, err := codexSessionEvents(session, converterContext{FallbackTS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := convFindEvent(drafts, EventUserMessage)
+	if user == nil || user.GetBody().GetUserMessage().GetContent()[0].GetText().GetText() != "自动化任务：每日领取 WorkBuddy 积分（上午）" {
+		t.Fatalf("fallback automationName label = %+v", user)
+	}
+	// Fallback to automationId.
+	session.Items[0].PayloadJSON = []byte(`{"automationId":"aa-clash-meta-dsh-2"}`)
+	drafts, err = codexSessionEvents(session, converterContext{FallbackTS: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user = convFindEvent(drafts, EventUserMessage)
+	if user == nil || user.GetBody().GetUserMessage().GetContent()[0].GetText().GetText() != "自动化任务：aa-clash-meta-dsh-2" {
+		t.Fatalf("fallback automationId label = %+v", user)
+	}
+
+	// Incremental append: a response_item automation prompt added later is parsed
+	// into a new automation_input item and persisted turn state survives.
+	home := t.TempDir()
+	path := writeRolloutFile(t, home, "rollout-inc-auto.jsonl",
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"native-inc-auto","cwd":"/tmp"}}`,
+		`{"timestamp":"2026-12-18T10:00:00Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-inc","started_at":1766100000}}`,
+	)
+	partial, err := ParseCodexSession("dev-1", home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(path)
+	appendLines := `{"timestamp":"2026-12-18T10:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_automation_run>Automation: 追加自动化\nAutomation ID: inc-auto</external_automation_run>"}]}}` + "\n" +
+		`{"timestamp":"2026-12-18T10:00:05Z","ordinal":3,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-inc","started_at":1766100000,"completed_at":1766100005}}` + "\n"
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(appendLines); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+	updated, newItems, _, _, err := parseCodexSessionAppend(partial, "dev-1", home, path, info.Size(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newItems) != 1 || newItems[0].Kind != "automation_input" || newItems[0].TurnID != "turn-inc" {
+		t.Fatalf("incremental automation items = %+v", newItems)
+	}
+	if len(updated.NativeTurns) != 1 || updated.NativeTurns[0].Status != "completed" {
+		t.Fatalf("incremental automation turns = %+v", updated.NativeTurns)
+	}
+}
+
+func TestCodexCacheNormalizationBumpDropsOldOffsets(t *testing.T) {
+	stateDir := t.TempDir()
+	index, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &ParsedSession{
+		SessionID: "ses-codex-cache", NativeSessionID: "native-cache", HarnessKind: "codex",
+		Path: "/tmp/rollout-cache.jsonl", Title: "old", UpdatedAtMS: 1,
+		Items: []ParsedItem{{ItemID: "old-item", Kind: "message", Ordinal: 1, PayloadJSON: []byte(`{}`)}},
+	}
+	if err := index.SaveSessionSnapshot(session, FileOffsetRecord{
+		Path: session.Path, SessionID: session.SessionID, Offset: 42, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := index.db.Exec(`UPDATE index_meta SET value='native-turns-titles-v1' WHERE key='codex_turn_normalization'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenIndex(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, ok, err := reopened.FileOffset(session.Path); err != nil || ok {
+		t.Fatalf("codex file offset survived normalization bump: ok=%v err=%v", ok, err)
+	}
+	var itemCount int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM session_items WHERE session_id=?`, session.SessionID).Scan(&itemCount); err != nil {
+		t.Fatal(err)
+	}
+	if itemCount != 0 {
+		t.Fatalf("codex cached items survived normalization bump: %d", itemCount)
+	}
+	var version string
+	if err := reopened.db.QueryRow(`SELECT value FROM index_meta WHERE key='codex_turn_normalization'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version == "native-turns-titles-v1" || version == "" {
+		t.Fatalf("codex normalization version = %q, expected bump", version)
 	}
 }

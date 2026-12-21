@@ -428,3 +428,73 @@ func TestDSHAssistantStreamUnavailableKeepsDurablePath(t *testing.T) {
 	}
 	stream.Stop()
 }
+
+func dshStreamTurnStartItem(turn, ordinal int) ParsedItem {
+	payload, _ := json.Marshal(map[string]any{"turn": turn, "createdAt": "2026-01-02T03:04:05Z"})
+	return ParsedItem{ItemID: fmt.Sprintf("stream-turn-start-%d", turn), Kind: "turn_start", Ordinal: ordinal, PayloadJSON: payload}
+}
+
+func TestDSHStreamTargetIDsUseNativeTurnKey(t *testing.T) {
+	const sessionID = "dsh-native-turn-session"
+	nativeKey := dshNativeTurnKey(18)
+	wantTurnID := nativeTurnID("dsh", sessionID, nativeKey)
+	wantStep1 := nativeStepID("dsh", sessionID, nativeKey+".step:1")
+	wantStep2 := nativeStepID("dsh", sessionID, nativeKey+".step:2")
+	turnStart := dshStreamTurnStartItem(18, 1)
+	userItem := dshStreamUserItem("native turn prompt")
+	userItem.Ordinal = 2
+	base := &ParsedSession{
+		SessionID: sessionID, NativeSessionID: "native-dsh-18", HarnessKind: "dsh",
+		NativeTurnOpen: true, UpdatedAtMS: 1760000000000,
+		Items: []ParsedItem{turnStart, userItem},
+	}
+	turnID, stepID, ok := dshStreamTargetIDsForSession(base)
+	if !ok || turnID != wantTurnID || stepID != wantStep1 {
+		t.Fatalf("native turn target = %q/%q ok=%v, want %q/%q", turnID, stepID, ok, wantTurnID, wantStep1)
+	}
+	// Multi-step turn: after a tool call settles step 1, the next model step is
+	// predicted as native-turn:18.step:2.
+	mid := *base
+	mid.Items = append(append([]ParsedItem(nil), base.Items...),
+		dshStreamReasoningItem("plan", 3),
+		dshStreamToolCallItem("call-1", 4),
+	)
+	turnID, stepID, ok = dshStreamTargetIDsForSession(&mid)
+	if !ok || turnID != wantTurnID || stepID != wantStep2 {
+		t.Fatalf("multi-step native target = %q/%q ok=%v, want %q/%q", turnID, stepID, ok, wantTurnID, wantStep2)
+	}
+	full := *base
+	full.Items = append(append([]ParsedItem(nil), mid.Items...), dshStreamAssistantTextItem("final answer", 5))
+	drafts, err := dshSessionEvents(&full, converterContext{Running: true, FallbackTS: 1760000000000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actualStepIDs []string
+	var assistantStepID string
+	for _, draft := range drafts {
+		switch draft.Event.GetType() {
+		case EventStepStart:
+			actualStepIDs = append(actualStepIDs, draft.Event.GetStepId())
+		case EventAssistantMessage:
+			if synthEventText(draft.Event) == "final answer" || strings.Contains(draft.Event.GetBody().GetAssistantMessage().String(), "final answer") {
+				assistantStepID = draft.Event.GetStepId()
+			}
+		}
+	}
+	if len(actualStepIDs) != 2 || actualStepIDs[0] != wantStep1 || actualStepIDs[1] != wantStep2 {
+		t.Fatalf("durable step/start ids = %v, want [%q %q]", actualStepIDs, wantStep1, wantStep2)
+	}
+	if assistantStepID != wantStep2 {
+		t.Fatalf("durable final answer step id = %q, want predicted %q", assistantStepID, wantStep2)
+	}
+	// Existing no-turn_start sessions keep the positional fallback turn key.
+	positional := &ParsedSession{
+		SessionID: "dsh-positional", HarnessKind: "dsh", NativeTurnOpen: true, UpdatedAtMS: 1000,
+		Items: []ParsedItem{dshStreamUserItem("positional")},
+	}
+	turnID, stepID, ok = dshStreamTargetIDsForSession(positional)
+	if !ok || turnID != nativeTurnID("dsh", "dsh-positional", "turn:1") ||
+		stepID != nativeStepID("dsh", "dsh-positional", "turn:1.step:1") {
+		t.Fatalf("positional fallback target = %q/%q ok=%v", turnID, stepID, ok)
+	}
+}
