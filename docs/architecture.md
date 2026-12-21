@@ -902,8 +902,9 @@ de-duplication are in-process. The Server therefore assumes a single instance:
 
 Back up PostgreSQL and the asset directory together. See
 [Operations](operations.md) for backup, upgrade and reverse-proxy guidance.
-The audit log is stored in PostgreSQL, so a database backup includes it; there
-is no separate audit retention or export job.
+The audit log is stored in PostgreSQL and included in database backups.
+The Server prunes it using `WAYSTATION_AUDIT_RETENTION` (default `720h`, `0`
+disables pruning). There is no separate audit export job.
 
 ## Security boundaries
 
@@ -999,4 +1000,4 @@ is no separate audit retention or export job.
 - [Configuration](configuration.md)
 - [Operations](operations.md)
 - [Security](security.md)
-- [Change Log](CHANGELOG.md)
+- [Changelog](CHANGELOG.md)
