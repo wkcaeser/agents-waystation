@@ -143,13 +143,12 @@ client.
 
 > **Preview packaging.** Desktop installers are unsigned. The CI Android APK is
 > a preview build signed with the project preview (debug) key and is for
-> preview/testing only. The v0.1.3 APK is intended to be signed with the
-> project's retained preview (debug) key, which differs from the key that signed
-> the published v0.1.2 GitHub APK; the signing certificate will be verified
-> before release. Installing the v0.1.3 APK over v0.1.2 therefore requires
-> uninstalling v0.1.2 first; that clears local app data, including the saved
-> server address and sign-in, while server-side account and session data stay
-> put. If you only need hosted AW web updates, you can keep the existing app and
+> preview/testing only. The v0.1.3 APK uses the same project preview (debug)
+> key as the published v0.1.2 GitHub APK, so an installed v0.1.2 app can update
+> in place to v0.1.3. Only older or differently signed builds need to be
+> uninstalled first; that clears local app data, including the saved server
+> address and sign-in, while server-side account and session data stay put. If
+> you only need hosted AW web updates, you can keep the existing app and
 > refresh. Install only from a source you trust, and expect version/source
 > warnings.
 
@@ -272,7 +271,7 @@ supported path.
 | Linux / macOS Connector | Works, including the systemd unit and LaunchAgent installers. |
 | Windows Connector | Preview. Runs from a per-user startup entry; a native Windows service is not implemented. |
 | Desktop app | Windows/macOS preview with a bundled Connector sidecar. Installers are **unsigned**. |
-| Android app | Arm64 preview APK from CI is signed with the project preview (debug) key. The v0.1.3 APK is intended to use the project's retained preview key (signing certificate to be verified before release), which differs from the published v0.1.2 GitHub APK key, so installing it over v0.1.2 requires uninstalling v0.1.2 first (local app data is cleared). It is a viewer/controller with no sidecar and loads the server's web client. |
+| Android app | Arm64 preview APK from CI is signed with the project preview (debug) key. v0.1.3 uses the same signing key as the published v0.1.2 GitHub APK, so an installed v0.1.2 app can update in place; only older or differently signed builds need to be uninstalled first (local app data is cleared). It is a viewer/controller with no sidecar and loads the server's web client. |
 | Hosted instance | [aw.wkcaeser.top](https://aw.wkcaeser.top) — best-effort preview, open registration; use it to try the product, self-host for anything private. |
 | iOS | Not supported. |
 | Scaling | Single server instance; multi-replica deployment is not supported. |

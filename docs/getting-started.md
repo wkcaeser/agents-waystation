@@ -7,12 +7,12 @@ described at the end.
 
 Agents Waystation is at **0.1.3 preview** (API v1, WTP v2). Desktop installers
 are unsigned, the CI Android APK is a preview build signed with the project
-preview (debug) key (the v0.1.3 APK is intended to use the project's retained
-preview key, signing certificate to be verified before release, which differs
-from the published v0.1.2 GitHub APK key, so installing it over v0.1.2 requires
-uninstalling v0.1.2 first), and the web client is Chinese-first (English
-strings are included). See the [0.1.3 downloads](releases/v0.1.3.md#downloads)
-for the Windows x64 installer, Android arm64 APK, and Server/Connector binaries.
+preview (debug) key (v0.1.3 uses the same signing key as the published v0.1.2
+GitHub APK, so an installed v0.1.2 app can update in place; only older or
+differently signed builds need to uninstall first), and the web client is
+Chinese-first (English strings are included). See the
+[0.1.3 downloads](releases/v0.1.3.md#downloads) for the Windows x64 installer,
+Android arm64 APK, and Server/Connector binaries.
 
 ## Before you start
 

@@ -18,9 +18,9 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
 - **客户端与分发。** Server 从同源根路径提供 Web 客户端。Windows/macOS 桌面外壳随包提供
   Connector 伴随进程；Android 外壳不带 Connector，直接加载 Server 的 Web 客户端。官方安装包默认连接
   托管实例 <https://aw.wkcaeser.top>；也可在连接页面改用其他实例。桌面安装包未签名；Android APK
-  是使用项目预览（debug）密钥签名的预览构建；v0.1.3 APK 计划使用项目保留的预览
-  （debug）密钥（签名证书将在发布前核实），与已发布的 v0.1.2 GitHub APK 密钥不同，
-  从 v0.1.2 升级到本 APK 需先卸载旧版（会清除本地应用数据）；仅使用托管 AW 网页
+  是使用项目预览（debug）密钥签名的预览构建；v0.1.3 APK 与已发布的 v0.1.2
+  GitHub APK 使用同一签名密钥，已安装的 v0.1.2 可直接覆盖升级；只有更早或使用
+  不同密钥签名的安装包才需先卸载旧版（会清除本地应用数据）。仅使用托管 AW 网页
   更新的用户可保留现有应用，刷新即可。参见[桌面应用](desktop.md)和
   [Android 应用](android.md)。
 - **Server、Connector 与会话。** 原生 Agent 会话存储仍是事实源；Connector 发现这些会话，并按需
@@ -86,9 +86,9 @@ DeepSeek Harness（DSH）或 ACP 智能体；Web 客户端由 Server 从同源�
 - Web 客户端优先支持简体中文（zh-CN），也提供英文界面。项目架构、客户端功能清单、
   升级检查清单和变更日志均维护中英文版本。
 - 桌面安装包未签名。CI 生成的 Android APK 是使用项目预览（debug）密钥签名的预览构建；仅供预览和测试，
-  不是用生产密钥签名的发布包。v0.1.3 APK 计划使用项目保留的预览（debug）密钥
-  （签名证书将在发布前核实），与已发布的 v0.1.2 GitHub APK 密钥不同，从 v0.1.2
-  升级到本 APK 需先卸载旧版（会清除本地应用数据）。没有 iOS 构建。
+  不是用生产密钥签名的发布包。v0.1.3 与已发布的 v0.1.2 GitHub APK 使用同一 Android
+  签名密钥，已安装的 v0.1.2 可直接覆盖升级；只有更早或使用不同密钥签名的安装包
+  才需先卸载旧版（会清除本地应用数据）。没有 iOS 构建。
 - Server 从自身源站提供 Web 客户端，因此更新 Server 或 Web 不必重装客户端。桌面包附带 Connector 伴随进程，
   仅在该进程或原生外壳变更时才需要重新安装；Android 外壳不带伴随进程，直接加载 Server 的 Web 客户端。
 - 浏览器客户端使用随项目维护的 DSH Web `0.3.0-rc.3` 源码树，不读取本机安装的 DSH。

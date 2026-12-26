@@ -12,12 +12,11 @@ APK
 [`waystation-0.1.3-arm64-android.apk`](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-arm64-android.apk)
 from the [v0.1.3 release](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3).
 It is a preview build for preview/testing only, signed with the project preview
-(debug) key. The v0.1.3 APK is intended to use the project's retained preview
-(debug) key, with the signing certificate to be verified before release; that
-key differs from the key that signed the published v0.1.2 GitHub APK, so
-installing v0.1.3 over v0.1.2 requires uninstalling v0.1.2 first (local app
-data is cleared). If you only need hosted AW web updates, you can keep the
-existing app and refresh.
+(debug) key. The v0.1.3 APK uses the same signing key as the published v0.1.2
+GitHub APK, so an installed v0.1.2 app can update in place to v0.1.3. Only older
+or differently signed builds need to be uninstalled first (local app data is
+cleared). If you only need hosted AW web updates, you can keep the existing app
+and refresh.
 Official builds default to the hosted instance
 (`https://aw.wkcaeser.top`); the Server serves the web client same-origin at its
 root, and the Android shell loads that page.
@@ -251,11 +250,10 @@ adb install -r path/to/app-release-signed.apk
 
 Sideloading from a file manager also works if the device allows installing
 unknown apps. If the signing key changed, uninstall the old app first; its local
-server URL and WebView data will be lost. The v0.1.3 APK is intended to use the
-project's retained preview (debug) key, which differs from the published v0.1.2
-GitHub APK key, so installing v0.1.3 over v0.1.2 requires uninstalling v0.1.2
-first. If you only need hosted AW web updates, keep the existing app and
-refresh.
+server URL and WebView data will be lost. The v0.1.3 APK uses the same signing
+key as the published v0.1.2 GitHub APK, so v0.1.2 can update in place; only older
+or differently signed builds need to be uninstalled first. If you only need
+hosted AW web updates, keep the existing app and refresh.
 
 ## CI preview
 
@@ -268,9 +266,8 @@ both build every platform job). The Android job:
   (`major * 1e6 + minor * 1e3 + patch`, so `1003` for `0.1.3`);
 - restores a shared debug keystore from the
   `ANDROID_DEBUG_KEYSTORE_BASE64` repository secret, or generates an ephemeral
-  debug key when the secret is unset; the published v0.1.3 APK is intended to
-  use the project's retained preview key, with the signing certificate to be
-  verified before release;
+  debug key when the secret is unset; the published v0.1.3 APK uses the same
+  project preview key as the published v0.1.2 GitHub APK;
 - builds the arm64 APK, signs it, and uploads the
   `waystation-android-preview` artifact. The published v0.1.3 asset is
   `waystation-0.1.3-arm64-android.apk`.

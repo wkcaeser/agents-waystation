@@ -25,11 +25,10 @@ task you are trying to finish.
   shell has no sidecar and loads the server's web client. Official packages
   default to the hosted instance at <https://aw.wkcaeser.top> and can be
   repointed on the Connect screen. Desktop installers are unsigned; the Android
-  APK is a preview build signed with the project preview (debug) key. The v0.1.3
-  APK is intended to be signed with the project's retained preview (debug) key
-  (signing certificate to be verified before release), which differs from the
-  published v0.1.2 GitHub APK key, so installing it over v0.1.2 requires
-  uninstalling v0.1.2 first (local app data is cleared). If you only need hosted
+  APK is a preview build signed with the project preview (debug) key. v0.1.3
+  uses the same signing key as the published v0.1.2 GitHub APK, so an installed
+  v0.1.2 app can update in place; only older or differently signed builds need
+  to be uninstalled first (local app data is cleared). If you only need hosted
   AW web updates, you can keep the existing app and refresh. See
   [Desktop](desktop.md) and [Android](android.md).
 - **Server, Connector, and sessions.** Native agent session stores stay
@@ -108,11 +107,10 @@ is no cluster mode: see [Operations](operations.md#single-instance).
   Change Log are maintained in both languages.
 - Desktop installers are unsigned. The Android APK produced by CI is a preview
   build signed with the project preview (debug) key; it is for preview/testing
-  only, not a production-signed release. The v0.1.3 APK is intended to use the
-  project's retained preview key (signing certificate to be verified before
-  release), which differs from the published v0.1.2 GitHub APK key, so
-  installing it over v0.1.2 requires uninstalling v0.1.2 first; local app data
-  is cleared. There is no iOS build.
+  only, not a production-signed release. v0.1.3 uses the same Android signing
+  key as the published v0.1.2 GitHub APK, so an installed v0.1.2 app can update
+  in place; only older or differently signed builds need to be uninstalled
+  first (local app data is cleared). There is no iOS build.
 - The server serves the web client at its origin, so server/web updates need no
   client reinstall. The desktop package bundles a Connector sidecar and needs
   reinstalling only when that sidecar or the native shell changes; the Android

@@ -318,11 +318,10 @@ version. The published asset set and checksum rules are in
 Android APKs use a preview (debug) signing key. If the signing key changes
 between releases, Android refuses an in-place update and the old APK must be
 uninstalled first; uninstalling clears app-local server settings and sign-in but
-not server-side data. The v0.1.3 APK is intended to use the project's retained
-preview (debug) key (signing certificate to be verified before release), which
-differs from the published v0.1.2 GitHub APK key, so installing v0.1.3 over
-v0.1.2 requires uninstalling v0.1.2 first. If you only need hosted AW web
-updates, keep the existing app and refresh.
+not server-side data. The v0.1.3 APK uses the same signing key as the published
+v0.1.2 GitHub APK, so an installed v0.1.2 app can update in place; only older or
+differently signed builds need to be uninstalled first. If you only need hosted
+AW web updates, keep the existing app and refresh.
 
 ### Migration notes
 
