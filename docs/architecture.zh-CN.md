@@ -52,9 +52,9 @@ flowchart TD
 | 账号与访问 | 登录和验证、与所属账号绑定的主机配对、按所有者隔离的会话/命令/文件访问，以及尽力维护、按用户限定的审计记录。刷新宽限期为 0 时不保留宽限。参见[安全](security.md)和 [API](api.md)。 |
 | 主机与 Harness | 原生存储和绑定的执行驱动共同提供合并后的能力与各主机的模型目录。主机详情展示 Connector 能采集的资源监控数据。参见 [Harness 模型](#harness-model-native-stores-and-drivers)和[监控](monitoring.md)。 |
 | 会话与对话记录 | Connector 发现原生会话；Server 管理共享的有序事件窗口和已读状态，以 keyset 分页列出会话并只搜索元数据。确认没有对话记录和待处理队列的 DSH 空草稿不进入列表，但保留会话身份。客户端通过 WTP v2 同步。参见下文各组件及 [API](api.md)。 |
-| 智能体命令与协作 | 主机执行已获准的提示词，处理审批和提问，并在声明支持时提供引导功能。Server 管理持久化队列，向所属 Connector 派发命令并如实报告失败。参见[队列行为](queue.md)。 |
+| 智能体命令与协作 | 主机执行已获准的提示词，处理审批和提问，并在声明支持时提供引导功能。Server 管理持久化队列，向所属 Connector 派发命令并如实报告失败。现有内置 Codex、Claude Code、DSH 和 ACP 会话共用会话占用检查。输入框处于运行状态且确认任务归 Connector 管理时，只使用常规停止按钮；底部单独报告外部占用、归属未确认等访问状态。若输入框未显示运行，底部仅在令牌绑定了具体活动任务且驱动能安全停止时提供停止操作。无法核实外部占用的驱动会显示可能存在的原生未结束回合或未知状态，而不会报告为可用；DSH Web 管理会话时使用其原生只读等待/状态 API 判断可用或占用，并且只能远程停止其跟踪中的任务。不存在通用的跨客户端解锁：外部接管仅限此前经核实的 Linux 专用 Codex 写入进程，共享或无法核实的占用者必须由原客户端释放。失败消息留在队列中供手动重试。参见[队列行为](queue.md)。 |
 | 资源与主机文件 | 附件由 Server 存储；主机文件请求转发给 Connector，由后者在授权路径内处理，并通过符号链接安全的根目录约束进行限制。客户端可预览和下载受支持的资源。参见[文件](files.md)。 |
-| Web 与原生客户端 | 托管的 Web 构建将 DSH 渲染适配到 AW 服务；桌面和 Android 端通过带导航守卫的外壳加载托管客户端。浏览器推送、会话搜索、`/s/<id>` URL 同步和 AW 自有设置位于客户端。参见[客户端功能清单](DSH_WEB_FEATURES.zh-CN.md)和 [DSH Web 升级检查清单](DSH_WEB_UPGRADE_CHECKLIST.zh-CN.md)。 |
+| Web 与原生客户端 | 托管的 Web 构建将 DSH 渲染适配到 AW 服务；桌面和 Android 端通过带导航守卫的外壳加载托管客户端。输入框底部可省略过长的 Harness 名称和会话占用状态，保持「检查」按钮对齐；确认文案和提示在下方换行。浏览器推送、会话搜索、`/s/<id>` URL 同步和 AW 自有设置位于客户端。参见[客户端功能清单](DSH_WEB_FEATURES.zh-CN.md)和 [DSH Web 升级检查清单](DSH_WEB_UPGRADE_CHECKLIST.zh-CN.md)。 |
 | 部署与运维 | 每个部署运行一个 Server、PostgreSQL、可选的 Redis，以及任意数量的已配对 Connector。迁移带校验和，构建会校验随项目分发的 DSH 源码树。参见[配置](configuration.md)和[运维](operations.md)。 |
 
 <a name="components"></a>

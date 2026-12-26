@@ -5,13 +5,13 @@ controller for a Waystation server: it does not run an agent in the cloud and it
 does not reimplement the web UI. It opens the same web client the server serves,
 and it bundles a Go Connector so the machine it runs on can host agent sessions.
 
-The current preview is **Agents Waystation 0.1.2** (protocol v2; the release
+The current preview is **Agents Waystation 0.1.3** (protocol v2; the release
 version is in [`version.json`](../version.json)). Download the Windows x64
 installer
-[`waystation-0.1.2-x64-windows-setup.exe`](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe)
-from the [v0.1.2 release](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2).
+[`waystation-0.1.3-x64-windows-setup.exe`](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-x64-windows-setup.exe)
+from the [v0.1.3 release](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3).
 The macOS arm64 `.app`/`.dmg` is built by the manual `desktop-mobile.yml`
-workflow and is not part of the published 0.1.2 release. Installers are
+workflow and is not part of the published 0.1.3 release. Installers are
 unsigned; Windows SmartScreen and macOS Gatekeeper warn about an unknown
 publisher. Official builds default to the hosted instance
 (`https://aw.wkcaeser.top`) and can be pointed at any self-hosted server on the
@@ -22,7 +22,7 @@ Connect screen.
 ## How it starts
 
 The app product name is **Agents Waystation** and its bundle identifier is
-`com.wkcaeser.waystation`. The preview is version `0.1.2` from
+`com.wkcaeser.waystation`. The preview is version `0.1.3` from
 [`version.json`](../version.json).
 
 1. The frameless main window loads the bundled `shell.html`: title bar, window
@@ -256,7 +256,7 @@ the PKCE deep link; see [Android app](android.md#native-google-sign-in).
 ## Limitations
 
 - Desktop installers are unsigned and not notarized.
-- The current v0.1.2 release contains only the Windows x64 desktop package; the
+- The current v0.1.3 release contains only the Windows x64 desktop package; the
   macOS arm64 build comes from the manual `desktop-mobile.yml` workflow, which
   uploads its `.app`/`.dmg` as workflow artifacts rather than attaching them to
   the release.

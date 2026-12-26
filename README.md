@@ -3,14 +3,14 @@
 **让编码 Agent 运行在拥有你代码的机器上，并可从任意设备查看、审批和转向。**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
+[![Release: v0.1.3](https://img.shields.io/badge/release-v0.1.3-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
-**版本：** `0.1.2` preview（协议 v2） · **下载：** [Windows 安装包](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
-[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
-[Server / Connector 与校验和](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)。客户端安装包默认连接托管实例。
+**版本：** `0.1.3` preview（协议 v2） · **下载：** [Windows 安装包](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-x64-windows-setup.exe) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-arm64-android.apk) ·
+[Server / Connector 与校验和](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3)。客户端安装包默认连接托管实例。
 
 ![Agents Waystation 会话界面](docs/images/web-session.png)
 
@@ -111,9 +111,12 @@ Web 客户端始终由你自己的 Server 同源提供，因此所有 URL 天然
 > 插件的当前壳安装包。
 
 > **预览版打包说明。** 桌面安装包未签名；CI 产出的 Android APK 是使用项目预览
-> （debug）密钥签名的预览构建，仅用于预览/测试。v0.1.2 的 Android 签名密钥与
-> v0.1.1 不同，从已安装的 v0.1.1 APK 升级时需先卸载旧版再安装（会清除本地服务器
-> 地址与 WebView 数据）。只安装来自可信来源的包，并预期系统给出版本/来源警告。
+> （debug）密钥签名的预览构建，仅用于预览/测试。v0.1.3 APK 计划使用项目保留的
+> 预览（debug）密钥签名（签名证书将在发布前核实），该密钥与已发布的 v0.1.2
+> GitHub APK 不同，因此从 v0.1.2 升级到 v0.1.3 APK 需先卸载旧版再安装（会清除
+> 本地服务器地址、登录状态等应用数据；服务端账号和会话数据保留）。仅使用托管 AW
+> 网页更新的用户可保留现有 Android 应用，刷新即可。只安装来自可信来源的包，并
+> 预期系统给出版本/来源警告。
 
 平台细节见[桌面端](docs/desktop.md)与 [Android](docs/android.md)。
 
@@ -217,7 +220,7 @@ make dev-connector     # 终端 2
 
 ## 环境要求与状态
 
-**Agents Waystation 0.1.2 是预览版，使用协议 v2。** 接口与数据结构可能变化。
+**Agents Waystation 0.1.3 是预览版，使用协议 v2。** 接口与数据结构可能变化。
 Server、Web 客户端以及 Linux/macOS Connector 是受支持的路径。
 
 | 范围 | 状态 |
@@ -226,7 +229,7 @@ Server、Web 客户端以及 Linux/macOS Connector 是受支持的路径。
 | Linux / macOS Connector | 可用，含 systemd 用户级 unit 与 LaunchAgent 安装器。 |
 | Windows Connector | 预览。通过当前用户登录启动项运行；尚未实现原生 Windows 服务。 |
 | 桌面应用 | Windows/macOS 预览，内含 Connector sidecar。安装包**未签名**。 |
-| Android 应用 | CI 产出的 arm64 预览 APK 使用项目预览（debug）密钥签名；v0.1.2 的签名密钥与 v0.1.1 不同，从 v0.1.1 升级需先卸载旧版。仅作查看器/控制器，无 sidecar，加载服务端 Web 客户端。 |
+| Android 应用 | CI 产出的 arm64 预览 APK 使用项目预览（debug）密钥签名；v0.1.3 计划使用项目保留的预览密钥（签名证书将在发布前核实），与已发布的 v0.1.2 GitHub APK 密钥不同，从 v0.1.2 升级到本 APK 需先卸载旧版（会清除本地应用数据）。仅作查看器/控制器，无 sidecar，加载服务端 Web 客户端。 |
 | 托管实例 | [aw.wkcaeser.top](https://aw.wkcaeser.top) ——尽力而为的预览服务，开放注册；用于试用，私有场景请自托管。 |
 | iOS | 不支持。 |
 | 横向扩展 | 单 Server 实例；不支持多副本部署。 |
@@ -239,7 +242,7 @@ Server、Web 客户端以及 Linux/macOS Connector 是受支持的路径。
 **开始使用**
 
 - [快速开始](docs/getting-started.md) — Docker、首个用户、Connector 与客户端。
-- [0.1.2 发布说明](docs/releases/v0.1.2.md) — 当前版本的完整行为与升级说明。
+- [0.1.3 发布说明](docs/releases/v0.1.3.md) — 当前版本的完整行为与升级说明。
 
 **部署与运维**
 

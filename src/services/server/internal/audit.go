@@ -37,6 +37,7 @@ const (
 	auditActionCommandCreate     = "command.create_session"
 	auditActionCommandSend       = "command.send_message"
 	auditActionCommandInterrupt  = "command.interrupt_session"
+	auditActionCommandTakeover   = "command.take_over_session"
 	auditActionCommandNotice     = "command.respond_notice"
 	auditActionCommandSelection  = "command.update_selection"
 )
@@ -188,6 +189,8 @@ func auditActionForCommand(kind string) string {
 		return auditActionCommandSend
 	case "session.interrupt":
 		return auditActionCommandInterrupt
+	case "session.takeover":
+		return auditActionCommandTakeover
 	case "notice.respond":
 		return auditActionCommandNotice
 	case "selection.update":

@@ -28,7 +28,7 @@ import {
   type AwV2SessionsOptions,
 } from "./aw-v2-sessions";
 import { setActiveSession } from "../session-selection";
-import { getAwLocale, setAwLocale } from "../i18n";
+import { getAwLocale, setAwLocale, t } from "../i18n";
 import {
   MutableEventWindow,
   type AwSessionsService,
@@ -1903,6 +1903,53 @@ describe("v2 state events", () => {
     const message = items[0]!.lastError?.message ?? "";
     expect(message).not.toContain("the prompt was not re-sent");
     expect(message.length).toBeLessThanOrEqual(30);
+  });
+
+  it("maps an external Codex writer conflict, including historical raw text, to a short queue failure", async () => {
+    const context = setup();
+    await context.sessions.refresh();
+    const reference = await openWith(context, closedTurnEvents());
+    const transportCommands = context.transport.commands.length;
+
+    const event = fx.queueStateEvent(7, 2, { itemIds: ["q-code", "q-raw", "q-busy"] });
+    const body = event.body as { event: { value: { items: Array<{ state: string; lastErrorJson: string }> } } };
+    body.event.value.items[0]!.state = "failed";
+    body.event.value.items[0]!.lastErrorJson = JSON.stringify({
+      code: "codex_writer_conflict",
+      message: "resume failed: already has an active writer",
+    });
+    body.event.value.items[1]!.state = "failed";
+    // Historical queue rows carried the raw Codex error under a generic code.
+    body.event.value.items[1]!.lastErrorJson = JSON.stringify({
+      code: "dispatch_failed",
+      message: "Thread 0199 already has an active writer in another process",
+    });
+    body.event.value.items[2]!.state = "failed";
+    body.event.value.items[2]!.lastErrorJson = JSON.stringify({
+      code: "session_busy",
+      message: "this session already has an active run",
+    });
+    context.transport.deliver(fx.eventsFrame(SESSION_ID, [event]));
+
+    const inboxOf = faceOf(reference).projections.faceOf("inbox");
+    await waitFor(() => ((inboxOf.getSnapshot() as { "next-turn"?: unknown[] })["next-turn"]?.length ?? 0) === 3);
+    const items = (inboxOf.getSnapshot() as {
+      "next-turn": Array<{ id: string; state: string; lastError?: { code?: string; message?: string } }>;
+    })["next-turn"];
+    const expected = t("发送失败：Codex 被占用", "Failed: Codex is occupied");
+    for (const item of items.slice(0, 2)) {
+      expect(item.state).toBe("failed");
+      expect(item.lastError?.code).toBe("codex_writer_conflict");
+      expect(item.lastError?.message).toBe(expected);
+      expect(item.lastError?.message).not.toContain("already has an active writer");
+      expect(item.lastError?.message?.length ?? 0).toBeLessThanOrEqual(30);
+    }
+    const busy = items[2]!;
+    expect(busy.state).toBe("failed");
+    expect(busy.lastError?.code).toBe("session_busy");
+    expect(busy.lastError?.message).toBe(t("发送失败：会话正忙", "Failed: session is busy"));
+    // Projecting the failure must never replay the queued prompt.
+    expect(context.transport.commands).toHaveLength(transportCommands);
   });
 });
 

@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file waystation/v2/sync.proto.
  */
 export const file_waystation_v2_sync: GenFile = /*@__PURE__*/
-  fileDesc("Chh3YXlzdGF0aW9uL3YyL3N5bmMucHJvdG8SDXdheXN0YXRpb24udjIi8wIKC0NsaWVudEZyYW1lEhIKCnJlcXVlc3RfaWQYASABKAkSKAoEYXV0aBgKIAEoCzIYLndheXN0YXRpb24udjIuQXV0aEZyYW1lSAASMgoJc3Vic2NyaWJlGAsgASgLMh0ud2F5c3RhdGlvbi52Mi5TdWJzY3JpYmVGcmFtZUgAEjYKC3Vuc3Vic2NyaWJlGAwgASgLMh8ud2F5c3RhdGlvbi52Mi5VbnN1YnNjcmliZUZyYW1lSAASLAoDYWNrGA0gASgLMh0ud2F5c3RhdGlvbi52Mi5DbGllbnRBY2tGcmFtZUgAEioKBWZldGNoGA4gASgLMhkud2F5c3RhdGlvbi52Mi5GZXRjaEZyYW1lSAASLgoHY29tbWFuZBgPIAEoCzIbLndheXN0YXRpb24udjIuQ29tbWFuZEZyYW1lSAASKAoEcGluZxgQIAEoCzIYLndheXN0YXRpb24udjIuUGluZ0ZyYW1lSABCBgoEYm9keSJZCglBdXRoRnJhbWUSDgoGdGlja2V0GAEgASgJEhEKCWRldmljZV9pZBgCIAEoCRIYChBwcm90b2NvbF92ZXJzaW9uGAMgASgJEg8KB2hvc3RfaWQYBCABKAkiNwoOU3Vic2NyaWJlRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIRCglhZnRlcl9zZXEYAiABKAMiJgoQVW5zdWJzY3JpYmVGcmFtZRISCgpzZXNzaW9uX2lkGAEgASgJIjEKDkNsaWVudEFja0ZyYW1lEhIKCnNlc3Npb25faWQYASABKAkSCwoDc2VxGAIgASgDIlMKCkZldGNoRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpiZWZvcmVfc2VxGAIgASgDEg0KBWxpbWl0GAMgASgFEg4KBmN1cnNvchgEIAEoCSKfAwoMQ29tbWFuZEZyYW1lEhIKCmNvbW1hbmRfaWQYASABKAkSEgoKc2Vzc2lvbl9pZBgCIAEoCRIPCgdob3N0X2lkGAMgASgJEhIKCmhhcm5lc3NfaWQYBCABKAkSGQoRY2xpZW50X21lc3NhZ2VfaWQYBSABKAkSNgoOY3JlYXRlX3Nlc3Npb24YFCABKAsyHC53YXlzdGF0aW9uLnYyLkNyZWF0ZVNlc3Npb25IABIyCgxzZW5kX21lc3NhZ2UYFSABKAsyGi53YXlzdGF0aW9uLnYyLlNlbmRNZXNzYWdlSAASPAoRaW50ZXJydXB0X3Nlc3Npb24YFiABKAsyHy53YXlzdGF0aW9uLnYyLkludGVycnVwdFNlc3Npb25IABI2Cg5yZXNwb25kX25vdGljZRgXIAEoCzIcLndheXN0YXRpb24udjIuUmVzcG9uZE5vdGljZUgAEjoKEHVwZGF0ZV9zZWxlY3Rpb24YGCABKAsyHi53YXlzdGF0aW9uLnYyLlVwZGF0ZVNlbGVjdGlvbkgAQgkKB2NvbW1hbmQijAEKDUNyZWF0ZVNlc3Npb24SCwoDY3dkGAEgASgJEhQKDGluaXRpYWxfdGV4dBgCIAEoCRINCgVtb2RlbBgDIAEoCRIYChByZWFzb25pbmdfZWZmb3J0GAQgASgJEhcKD3Blcm1pc3Npb25fbW9kZRgFIAEoCRIWCg5hdHRhY2htZW50X2lkcxgGIAMoCSJBCgtTZW5kTWVzc2FnZRIMCgR0ZXh0GAEgASgJEhYKDmF0dGFjaG1lbnRfaWRzGAIgAygJEgwKBG1vZGUYAyABKAkiEgoQSW50ZXJydXB0U2Vzc2lvbiJlCg1SZXNwb25kTm90aWNlEhEKCW5vdGljZV9pZBgBIAEoCRIXCg9ub3RpY2VfcmV2aXNpb24YAiABKAMSEQoJb3B0aW9uX2lkGAMgASgJEhUKDXJlc3BvbnNlX2pzb24YBCABKAkiQwoPVXBkYXRlU2VsZWN0aW9uEhgKEGNhdGFsb2dfcmV2aXNpb24YASABKAkSFgoOc2VsZWN0aW9uX2pzb24YAiABKAki2AQKC1NlcnZlckZyYW1lEhIKCnJlcXVlc3RfaWQYASABKAkSKgoFaGVsbG8YCiABKAsyGS53YXlzdGF0aW9uLnYyLkhlbGxvRnJhbWVIABIwCghzbmFwc2hvdBgLIAEoCzIcLndheXN0YXRpb24udjIuU25hcHNob3RGcmFtZUgAEiwKBmV2ZW50cxgMIAEoCzIaLndheXN0YXRpb24udjIuRXZlbnRzRnJhbWVIABI3CgxmZXRjaF9yZXN1bHQYDSABKAsyHy53YXlzdGF0aW9uLnYyLkZldGNoUmVzdWx0RnJhbWVIABI7Cg5jb21tYW5kX3Jlc3VsdBgOIAEoCzIhLndheXN0YXRpb24udjIuQ29tbWFuZFJlc3VsdEZyYW1lSAASNAoHcnVudGltZRgPIAEoCzIhLndheXN0YXRpb24udjIuUnVudGltZVN0YXR1c0ZyYW1lSAASMgoFcXVldWUYECABKAsyIS53YXlzdGF0aW9uLnYyLlF1ZXVlU25hcHNob3RGcmFtZUgAEiwKBnJlc3luYxgRIAEoCzIaLndheXN0YXRpb24udjIuUmVzeW5jRnJhbWVIABIqCgVlcnJvchgSIAEoCzIZLndheXN0YXRpb24udjIuRXJyb3JGcmFtZUgAEigKBHBvbmcYEyABKAsyGC53YXlzdGF0aW9uLnYyLlBvbmdGcmFtZUgAEj0KD3RyYW5zaWVudF9kZWx0YRgUIAEoCzIiLndheXN0YXRpb24udjIuVHJhbnNpZW50RGVsdGFGcmFtZUgAQgYKBGJvZHkiWwoTVHJhbnNpZW50RGVsdGFGcmFtZRISCgpzZXNzaW9uX2lkGAEgASgJEjAKBmV2ZW50cxgCIAMoCzIgLndheXN0YXRpb24udjIuQ29udmVyc2F0aW9uRXZlbnQimwEKCkhlbGxvRnJhbWUSGAoQcHJvdG9jb2xfdmVyc2lvbhgBIAEoCRIcChRldmVudF9zY2hlbWFfdmVyc2lvbhgCIAEoCRITCgtzZXJ2ZXJfdGltZRgDIAEoCRIUCgxjYXBhYmlsaXRpZXMYBCADKAkSFwoPbWF4X2ZyYW1lX2J5dGVzGAUgASgFEhEKCWRldmljZV9pZBgGIAEoCSKkAQoIQ292ZXJhZ2USFAoMZWFybGllc3Rfc2VxGAEgASgDEhIKCmxhdGVzdF9zZXEYAiABKAMSGQoRYmFja2ZpbGxfY29tcGxldGUYAyABKAgSFAoMaG90X2Zyb21fc2VxGAQgASgDEh4KFmhpc3Rvcnlfa25vd25fdG9fc3RhcnQYBSABKAgSHQoVaGlzdG9yeV9mbG9vcl90dXJuX2lkGAYgASgJIu8CCg1TbmFwc2hvdEZyYW1lEhIKCnNlc3Npb25faWQYASABKAkSEAoIZnJvbV9zZXEYAiABKAMSDgoGdG9fc2VxGAMgASgDEjAKBmV2ZW50cxgEIAMoCzIgLndheXN0YXRpb24udjIuQ29udmVyc2F0aW9uRXZlbnQSEQoJaGFzX29sZGVyGAUgASgIEikKCGNvdmVyYWdlGAYgASgLMhcud2F5c3RhdGlvbi52Mi5Db3ZlcmFnZRIyCgdydW50aW1lGAcgASgLMiEud2F5c3RhdGlvbi52Mi5SdW50aW1lU3RhdHVzRnJhbWUSKwoFcXVldWUYCCABKAsyHC53YXlzdGF0aW9uLnYyLlF1ZXVlU25hcHNob3QSFgoOaGlzdG9yeV9jdXJzb3IYCSABKAkSGQoRaGlzdG9yeV9hdmFpbGFibGUYCiABKAgSEwoLaG9zdF9vbmxpbmUYCyABKAgSDwoHcGVuZGluZxgMIAEoCCJTCgtFdmVudHNGcmFtZRISCgpzZXNzaW9uX2lkGAEgASgJEjAKBmV2ZW50cxgCIAMoCzIgLndheXN0YXRpb24udjIuQ29udmVyc2F0aW9uRXZlbnQingEKEEZldGNoUmVzdWx0RnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIwCgZldmVudHMYAiADKAsyIC53YXlzdGF0aW9uLnYyLkNvbnZlcnNhdGlvbkV2ZW50EhAKCGhhc19tb3JlGAMgASgIEhMKC25leHRfY3Vyc29yGAQgASgJEg8KB3BhZ2VfaWQYBSABKAkSDAoEZG9uZRgGIAEoCCJQChJRdWV1ZVNuYXBzaG90RnJhbWUSKwoFcXVldWUYASABKAsyHC53YXlzdGF0aW9uLnYyLlF1ZXVlU25hcHNob3QSDQoFY2F1c2UYAiABKAkiTAoLUmVzeW5jRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIOCgZyZWFzb24YAiABKAkSGQoRcmVxdWlyZWRfZnJvbV9zZXEYAyABKANCO1o5d2F5c3RhdGlvbi5kZXYvcHJvdG9jb2wvZ2VuL2dvL3dheXN0YXRpb24vdjI7d2F5c3RhdGlvbnYyYgZwcm90bzM", [file_waystation_v2_common, file_waystation_v2_conversation]);
+  fileDesc("Chh3YXlzdGF0aW9uL3YyL3N5bmMucHJvdG8SDXdheXN0YXRpb24udjIi8wIKC0NsaWVudEZyYW1lEhIKCnJlcXVlc3RfaWQYASABKAkSKAoEYXV0aBgKIAEoCzIYLndheXN0YXRpb24udjIuQXV0aEZyYW1lSAASMgoJc3Vic2NyaWJlGAsgASgLMh0ud2F5c3RhdGlvbi52Mi5TdWJzY3JpYmVGcmFtZUgAEjYKC3Vuc3Vic2NyaWJlGAwgASgLMh8ud2F5c3RhdGlvbi52Mi5VbnN1YnNjcmliZUZyYW1lSAASLAoDYWNrGA0gASgLMh0ud2F5c3RhdGlvbi52Mi5DbGllbnRBY2tGcmFtZUgAEioKBWZldGNoGA4gASgLMhkud2F5c3RhdGlvbi52Mi5GZXRjaEZyYW1lSAASLgoHY29tbWFuZBgPIAEoCzIbLndheXN0YXRpb24udjIuQ29tbWFuZEZyYW1lSAASKAoEcGluZxgQIAEoCzIYLndheXN0YXRpb24udjIuUGluZ0ZyYW1lSABCBgoEYm9keSJZCglBdXRoRnJhbWUSDgoGdGlja2V0GAEgASgJEhEKCWRldmljZV9pZBgCIAEoCRIYChBwcm90b2NvbF92ZXJzaW9uGAMgASgJEg8KB2hvc3RfaWQYBCABKAkiNwoOU3Vic2NyaWJlRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIRCglhZnRlcl9zZXEYAiABKAMiJgoQVW5zdWJzY3JpYmVGcmFtZRISCgpzZXNzaW9uX2lkGAEgASgJIjEKDkNsaWVudEFja0ZyYW1lEhIKCnNlc3Npb25faWQYASABKAkSCwoDc2VxGAIgASgDIlMKCkZldGNoRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRISCgpiZWZvcmVfc2VxGAIgASgDEg0KBWxpbWl0GAMgASgFEg4KBmN1cnNvchgEIAEoCSLXAwoMQ29tbWFuZEZyYW1lEhIKCmNvbW1hbmRfaWQYASABKAkSEgoKc2Vzc2lvbl9pZBgCIAEoCRIPCgdob3N0X2lkGAMgASgJEhIKCmhhcm5lc3NfaWQYBCABKAkSGQoRY2xpZW50X21lc3NhZ2VfaWQYBSABKAkSNgoOY3JlYXRlX3Nlc3Npb24YFCABKAsyHC53YXlzdGF0aW9uLnYyLkNyZWF0ZVNlc3Npb25IABIyCgxzZW5kX21lc3NhZ2UYFSABKAsyGi53YXlzdGF0aW9uLnYyLlNlbmRNZXNzYWdlSAASPAoRaW50ZXJydXB0X3Nlc3Npb24YFiABKAsyHy53YXlzdGF0aW9uLnYyLkludGVycnVwdFNlc3Npb25IABI2Cg5yZXNwb25kX25vdGljZRgXIAEoCzIcLndheXN0YXRpb24udjIuUmVzcG9uZE5vdGljZUgAEjoKEHVwZGF0ZV9zZWxlY3Rpb24YGCABKAsyHi53YXlzdGF0aW9uLnYyLlVwZGF0ZVNlbGVjdGlvbkgAEjYKDnNlc3Npb25fYWNjZXNzGBkgASgLMhwud2F5c3RhdGlvbi52Mi5TZXNzaW9uQWNjZXNzSABCCQoHY29tbWFuZCKMAQoNQ3JlYXRlU2Vzc2lvbhILCgNjd2QYASABKAkSFAoMaW5pdGlhbF90ZXh0GAIgASgJEg0KBW1vZGVsGAMgASgJEhgKEHJlYXNvbmluZ19lZmZvcnQYBCABKAkSFwoPcGVybWlzc2lvbl9tb2RlGAUgASgJEhYKDmF0dGFjaG1lbnRfaWRzGAYgAygJIkEKC1NlbmRNZXNzYWdlEgwKBHRleHQYASABKAkSFgoOYXR0YWNobWVudF9pZHMYAiADKAkSDAoEbW9kZRgDIAEoCSISChBJbnRlcnJ1cHRTZXNzaW9uIicKDVNlc3Npb25BY2Nlc3MSFgoOdGFrZW92ZXJfdG9rZW4YASABKAkiZQoNUmVzcG9uZE5vdGljZRIRCglub3RpY2VfaWQYASABKAkSFwoPbm90aWNlX3JldmlzaW9uGAIgASgDEhEKCW9wdGlvbl9pZBgDIAEoCRIVCg1yZXNwb25zZV9qc29uGAQgASgJIkMKD1VwZGF0ZVNlbGVjdGlvbhIYChBjYXRhbG9nX3JldmlzaW9uGAEgASgJEhYKDnNlbGVjdGlvbl9qc29uGAIgASgJItgECgtTZXJ2ZXJGcmFtZRISCgpyZXF1ZXN0X2lkGAEgASgJEioKBWhlbGxvGAogASgLMhkud2F5c3RhdGlvbi52Mi5IZWxsb0ZyYW1lSAASMAoIc25hcHNob3QYCyABKAsyHC53YXlzdGF0aW9uLnYyLlNuYXBzaG90RnJhbWVIABIsCgZldmVudHMYDCABKAsyGi53YXlzdGF0aW9uLnYyLkV2ZW50c0ZyYW1lSAASNwoMZmV0Y2hfcmVzdWx0GA0gASgLMh8ud2F5c3RhdGlvbi52Mi5GZXRjaFJlc3VsdEZyYW1lSAASOwoOY29tbWFuZF9yZXN1bHQYDiABKAsyIS53YXlzdGF0aW9uLnYyLkNvbW1hbmRSZXN1bHRGcmFtZUgAEjQKB3J1bnRpbWUYDyABKAsyIS53YXlzdGF0aW9uLnYyLlJ1bnRpbWVTdGF0dXNGcmFtZUgAEjIKBXF1ZXVlGBAgASgLMiEud2F5c3RhdGlvbi52Mi5RdWV1ZVNuYXBzaG90RnJhbWVIABIsCgZyZXN5bmMYESABKAsyGi53YXlzdGF0aW9uLnYyLlJlc3luY0ZyYW1lSAASKgoFZXJyb3IYEiABKAsyGS53YXlzdGF0aW9uLnYyLkVycm9yRnJhbWVIABIoCgRwb25nGBMgASgLMhgud2F5c3RhdGlvbi52Mi5Qb25nRnJhbWVIABI9Cg90cmFuc2llbnRfZGVsdGEYFCABKAsyIi53YXlzdGF0aW9uLnYyLlRyYW5zaWVudERlbHRhRnJhbWVIAEIGCgRib2R5IlsKE1RyYW5zaWVudERlbHRhRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIwCgZldmVudHMYAiADKAsyIC53YXlzdGF0aW9uLnYyLkNvbnZlcnNhdGlvbkV2ZW50IpsBCgpIZWxsb0ZyYW1lEhgKEHByb3RvY29sX3ZlcnNpb24YASABKAkSHAoUZXZlbnRfc2NoZW1hX3ZlcnNpb24YAiABKAkSEwoLc2VydmVyX3RpbWUYAyABKAkSFAoMY2FwYWJpbGl0aWVzGAQgAygJEhcKD21heF9mcmFtZV9ieXRlcxgFIAEoBRIRCglkZXZpY2VfaWQYBiABKAkipAEKCENvdmVyYWdlEhQKDGVhcmxpZXN0X3NlcRgBIAEoAxISCgpsYXRlc3Rfc2VxGAIgASgDEhkKEWJhY2tmaWxsX2NvbXBsZXRlGAMgASgIEhQKDGhvdF9mcm9tX3NlcRgEIAEoAxIeChZoaXN0b3J5X2tub3duX3RvX3N0YXJ0GAUgASgIEh0KFWhpc3RvcnlfZmxvb3JfdHVybl9pZBgGIAEoCSLvAgoNU25hcHNob3RGcmFtZRISCgpzZXNzaW9uX2lkGAEgASgJEhAKCGZyb21fc2VxGAIgASgDEg4KBnRvX3NlcRgDIAEoAxIwCgZldmVudHMYBCADKAsyIC53YXlzdGF0aW9uLnYyLkNvbnZlcnNhdGlvbkV2ZW50EhEKCWhhc19vbGRlchgFIAEoCBIpCghjb3ZlcmFnZRgGIAEoCzIXLndheXN0YXRpb24udjIuQ292ZXJhZ2USMgoHcnVudGltZRgHIAEoCzIhLndheXN0YXRpb24udjIuUnVudGltZVN0YXR1c0ZyYW1lEisKBXF1ZXVlGAggASgLMhwud2F5c3RhdGlvbi52Mi5RdWV1ZVNuYXBzaG90EhYKDmhpc3RvcnlfY3Vyc29yGAkgASgJEhkKEWhpc3RvcnlfYXZhaWxhYmxlGAogASgIEhMKC2hvc3Rfb25saW5lGAsgASgIEg8KB3BlbmRpbmcYDCABKAgiUwoLRXZlbnRzRnJhbWUSEgoKc2Vzc2lvbl9pZBgBIAEoCRIwCgZldmVudHMYAiADKAsyIC53YXlzdGF0aW9uLnYyLkNvbnZlcnNhdGlvbkV2ZW50Ip4BChBGZXRjaFJlc3VsdEZyYW1lEhIKCnNlc3Npb25faWQYASABKAkSMAoGZXZlbnRzGAIgAygLMiAud2F5c3RhdGlvbi52Mi5Db252ZXJzYXRpb25FdmVudBIQCghoYXNfbW9yZRgDIAEoCBITCgtuZXh0X2N1cnNvchgEIAEoCRIPCgdwYWdlX2lkGAUgASgJEgwKBGRvbmUYBiABKAgiUAoSUXVldWVTbmFwc2hvdEZyYW1lEisKBXF1ZXVlGAEgASgLMhwud2F5c3RhdGlvbi52Mi5RdWV1ZVNuYXBzaG90Eg0KBWNhdXNlGAIgASgJIkwKC1Jlc3luY0ZyYW1lEhIKCnNlc3Npb25faWQYASABKAkSDgoGcmVhc29uGAIgASgJEhkKEXJlcXVpcmVkX2Zyb21fc2VxGAMgASgDQjtaOXdheXN0YXRpb24uZGV2L3Byb3RvY29sL2dlbi9nby93YXlzdGF0aW9uL3YyO3dheXN0YXRpb252MmIGcHJvdG8z", [file_waystation_v2_common, file_waystation_v2_conversation]);
 
 /**
  * Browser <-> Server sync frames.
@@ -287,6 +287,12 @@ export type CommandFrame = Message<"waystation.v2.CommandFrame"> & {
      */
     value: UpdateSelection;
     case: "updateSelection";
+  } | {
+    /**
+     * @generated from field: waystation.v2.SessionAccess session_access = 25;
+     */
+    value: SessionAccess;
+    case: "sessionAccess";
   } | { case: undefined; value?: undefined };
 };
 
@@ -382,6 +388,25 @@ export const InterruptSessionSchema: GenMessage<InterruptSession> = /*@__PURE__*
   messageDesc(file_waystation_v2_sync, 9);
 
 /**
+ * Read session access, or ask to release the exact previously verified owner.
+ *
+ * @generated from message waystation.v2.SessionAccess
+ */
+export type SessionAccess = Message<"waystation.v2.SessionAccess"> & {
+  /**
+   * @generated from field: string takeover_token = 1;
+   */
+  takeoverToken: string;
+};
+
+/**
+ * Describes the message waystation.v2.SessionAccess.
+ * Use `create(SessionAccessSchema)` to create a new message.
+ */
+export const SessionAccessSchema: GenMessage<SessionAccess> = /*@__PURE__*/
+  messageDesc(file_waystation_v2_sync, 10);
+
+/**
  * @generated from message waystation.v2.RespondNotice
  */
 export type RespondNotice = Message<"waystation.v2.RespondNotice"> & {
@@ -411,7 +436,7 @@ export type RespondNotice = Message<"waystation.v2.RespondNotice"> & {
  * Use `create(RespondNoticeSchema)` to create a new message.
  */
 export const RespondNoticeSchema: GenMessage<RespondNotice> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 10);
+  messageDesc(file_waystation_v2_sync, 11);
 
 /**
  * @generated from message waystation.v2.UpdateSelection
@@ -433,7 +458,7 @@ export type UpdateSelection = Message<"waystation.v2.UpdateSelection"> & {
  * Use `create(UpdateSelectionSchema)` to create a new message.
  */
 export const UpdateSelectionSchema: GenMessage<UpdateSelection> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 11);
+  messageDesc(file_waystation_v2_sync, 12);
 
 /**
  * @generated from message waystation.v2.ServerFrame
@@ -521,7 +546,7 @@ export type ServerFrame = Message<"waystation.v2.ServerFrame"> & {
  * Use `create(ServerFrameSchema)` to create a new message.
  */
 export const ServerFrameSchema: GenMessage<ServerFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 12);
+  messageDesc(file_waystation_v2_sync, 13);
 
 /**
  * TransientDeltaFrame carries live assistant deltas that are never persisted and
@@ -547,7 +572,7 @@ export type TransientDeltaFrame = Message<"waystation.v2.TransientDeltaFrame"> &
  * Use `create(TransientDeltaFrameSchema)` to create a new message.
  */
 export const TransientDeltaFrameSchema: GenMessage<TransientDeltaFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 13);
+  messageDesc(file_waystation_v2_sync, 14);
 
 /**
  * @generated from message waystation.v2.HelloFrame
@@ -593,7 +618,7 @@ export type HelloFrame = Message<"waystation.v2.HelloFrame"> & {
  * Use `create(HelloFrameSchema)` to create a new message.
  */
 export const HelloFrameSchema: GenMessage<HelloFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 14);
+  messageDesc(file_waystation_v2_sync, 15);
 
 /**
  * Coverage describes how much of a session log the server currently holds.
@@ -641,7 +666,7 @@ export type Coverage = Message<"waystation.v2.Coverage"> & {
  * Use `create(CoverageSchema)` to create a new message.
  */
 export const CoverageSchema: GenMessage<Coverage> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 15);
+  messageDesc(file_waystation_v2_sync, 16);
 
 /**
  * @generated from message waystation.v2.SnapshotFrame
@@ -724,7 +749,7 @@ export type SnapshotFrame = Message<"waystation.v2.SnapshotFrame"> & {
  * Use `create(SnapshotFrameSchema)` to create a new message.
  */
 export const SnapshotFrameSchema: GenMessage<SnapshotFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 16);
+  messageDesc(file_waystation_v2_sync, 17);
 
 /**
  * @generated from message waystation.v2.EventsFrame
@@ -746,7 +771,7 @@ export type EventsFrame = Message<"waystation.v2.EventsFrame"> & {
  * Use `create(EventsFrameSchema)` to create a new message.
  */
 export const EventsFrameSchema: GenMessage<EventsFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 17);
+  messageDesc(file_waystation_v2_sync, 18);
 
 /**
  * @generated from message waystation.v2.FetchResultFrame
@@ -795,7 +820,7 @@ export type FetchResultFrame = Message<"waystation.v2.FetchResultFrame"> & {
  * Use `create(FetchResultFrameSchema)` to create a new message.
  */
 export const FetchResultFrameSchema: GenMessage<FetchResultFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 18);
+  messageDesc(file_waystation_v2_sync, 19);
 
 /**
  * @generated from message waystation.v2.QueueSnapshotFrame
@@ -817,7 +842,7 @@ export type QueueSnapshotFrame = Message<"waystation.v2.QueueSnapshotFrame"> & {
  * Use `create(QueueSnapshotFrameSchema)` to create a new message.
  */
 export const QueueSnapshotFrameSchema: GenMessage<QueueSnapshotFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 19);
+  messageDesc(file_waystation_v2_sync, 20);
 
 /**
  * @generated from message waystation.v2.ResyncFrame
@@ -844,5 +869,5 @@ export type ResyncFrame = Message<"waystation.v2.ResyncFrame"> & {
  * Use `create(ResyncFrameSchema)` to create a new message.
  */
 export const ResyncFrameSchema: GenMessage<ResyncFrame> = /*@__PURE__*/
-  messageDesc(file_waystation_v2_sync, 20);
+  messageDesc(file_waystation_v2_sync, 21);
 

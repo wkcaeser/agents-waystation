@@ -38,6 +38,26 @@ func (r *Runtime) dshWebSendAvailable(ctx context.Context) bool {
 	return r.dshWeb != nil && r.dshWebAvailable(ctx)
 }
 
+func (r *Runtime) probeDSHWebSessionAccess(ctx context.Context, session *ParsedSession) sessionAccessResult {
+	unknown := sessionAccessResult{Status: "unknown"}
+	if r.dshWeb == nil || session.NativeSessionID == "" || !r.dshWebOwns(session.SessionID) {
+		return unknown
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	result, err := r.dshWeb.wait(probeCtx, session.NativeSessionID, 200*time.Millisecond)
+	if err != nil {
+		return unknown
+	}
+	if result.State.Running || len(result.State.PendingInput) != 0 || result.Reason == "input-required" || result.Reason == "timeout" {
+		return sessionAccessResult{Status: "occupied"}
+	}
+	if result.Reason == "idle" {
+		return sessionAccessResult{Status: "available"}
+	}
+	return unknown
+}
+
 func (r *Runtime) cancelDSHWebSession(nativeID string) {
 	if r.dshWeb == nil || strings.TrimSpace(nativeID) == "" {
 		return
@@ -121,7 +141,7 @@ func (r *Runtime) runDSHWebResume(ctx context.Context, commandID, requestID stri
 	// No wall-clock cap on an agent turn: explicit Stop still cancels runCtx.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	run := &activeRun{cancel: cancel}
+	run := &activeRun{cancel: cancel, accessNeedsInterrupt: true}
 	r.mu.Lock()
 	if existing := r.running[session.SessionID]; existing != nil {
 		r.mu.Unlock()
@@ -224,7 +244,7 @@ func (r *Runtime) runDSHWebCreate(ctx context.Context, commandID, requestID, cwd
 	// No wall-clock cap on an agent turn: explicit Stop still cancels runCtx.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	run := &activeRun{cancel: cancel}
+	run := &activeRun{cancel: cancel, accessNeedsInterrupt: true}
 	r.mu.Lock()
 	if existing := r.running[sessionID]; existing != nil {
 		r.mu.Unlock()
@@ -407,6 +427,7 @@ func (r *Runtime) runDSHWebTurn(ctx context.Context, sessionID, nativeID, prompt
 		// Expose native DSH steering while this turn is active.
 		r.mu.Lock()
 		if run := r.running[sessionID]; run != nil {
+			run.accessInterrupt = func(stopCtx context.Context) error { return r.dshWeb.cancel(stopCtx, nativeID) }
 			run.steer = func(steerCtx context.Context, text, clientMessageID, commandID string, descriptors []attachmentDescriptor) error {
 				images, cleanup, err := r.dshWebImages(steerCtx, commandID, descriptors)
 				if err != nil {
@@ -441,7 +462,13 @@ func (r *Runtime) runDSHWebTurn(ctx context.Context, sessionID, nativeID, prompt
 		return result, fmt.Errorf("DSH Web returned wait reason %q", wait.Reason)
 	}
 	result.LastMessage = wait.lastAssistantText()
-	if status == "created" {
+	r.mu.Lock()
+	run := r.running[sessionID]
+	interrupted := run != nil && run.interrupted
+	r.mu.Unlock()
+	if interrupted {
+		result.Status = "interrupted"
+	} else if status == "created" {
 		result.Status = "created"
 	} else {
 		result.Status = "completed"

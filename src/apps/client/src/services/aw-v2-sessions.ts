@@ -180,6 +180,22 @@ function queueFailureForToast(failure: RemoteFailure): RemoteFailure {
         ...failure,
         message: t("队列消息内容无效，请调整后再发送。", "The queued message content is invalid. Adjust it and try again."),
       };
+    case "codex_writer_conflict":
+      return {
+        ...failure,
+        message: t(
+          "会话当前被占用。请先在会话底部检查占用状态，解锁后再到队列手动重试失败消息。",
+          "The session is currently occupied. Check its lock state below, unlock it, then retry the failed queued message manually.",
+        ),
+      };
+    case "session_busy":
+      return {
+        ...failure,
+        message: t(
+          "会话仍在处理上一条消息，请稍后再试。",
+          "The session is still processing the previous message. Try again shortly.",
+        ),
+      };
     default:
       return failure;
   }
@@ -3165,15 +3181,27 @@ const QUEUE_FAILURE_LABELS: Record<string, [string, string]> = {
   command_expired: ["发送失败：命令已过期", "Failed: command expired"],
   dispatch_failed: ["发送失败：未被接受", "Failed: not accepted"],
   command_failed: ["发送失败：连接器拒绝", "Failed: connector rejected"],
+  codex_writer_conflict: ["发送失败：Codex 被占用", "Failed: Codex is occupied"],
+  session_busy: ["发送失败：会话正忙", "Failed: session is busy"],
 };
 const QUEUE_FAILURE_REASON_MAX = 24;
 
 function queueInboxLastError(lastErrorJson: string): Record<string, unknown> {
   const parsed = parseLastError(lastErrorJson);
   const code = typeof parsed.code === "string" ? parsed.code : "";
-  const label = QUEUE_FAILURE_LABELS[code];
-  if (label !== undefined) return { ...parsed, message: t(label[0], label[1]) };
   const rawMessage = typeof parsed.message === "string" ? parsed.message.trim() : "";
+  // Historical Codex lock errors predate the structured code; the canonical
+  // raw text still means the same writer conflict.
+  const writerConflict =
+    code === "codex_writer_conflict" || /already has an active writer/i.test(rawMessage);
+  const label = writerConflict ? QUEUE_FAILURE_LABELS.codex_writer_conflict : QUEUE_FAILURE_LABELS[code];
+  if (label !== undefined) {
+    return {
+      ...parsed,
+      ...(writerConflict ? { code: "codex_writer_conflict" } : {}),
+      message: t(label[0], label[1]),
+    };
+  }
   return {
     ...parsed,
     message:

@@ -8,11 +8,11 @@ process on each machine you own runs Codex CLI, Claude Code, DeepSeek Harness
 (DSH) or ACP agents; the web client is served by the server at its origin root,
 with optional desktop and Android shells.
 
-**Status: 0.1.2 preview, protocol v2.** Interfaces and deployment details can
+**Status: 0.1.3 preview, protocol v2.** Interfaces and deployment details can
 still change, and the source tree is the authoritative reference when a document
 drifts.
 
-The [0.1.2 release notes](releases/v0.1.2.md) describe the current release; the
+The [0.1.3 release notes](releases/v0.1.3.md) describe the current release; the
 [changelog](CHANGELOG.md) records released and unreleased changes. The root
 [README](../README.md) and [README.en.md](../README.en.md) are concise quick
 starts. This directory is the long-form reference set, grouped below by the
@@ -25,9 +25,13 @@ task you are trying to finish.
   shell has no sidecar and loads the server's web client. Official packages
   default to the hosted instance at <https://aw.wkcaeser.top> and can be
   repointed on the Connect screen. Desktop installers are unsigned; the Android
-  APK is a preview build signed with the project preview (debug) key, and v0.1.2
-  uses a different key from v0.1.1, so uninstall the old APK before upgrading.
-  See [Desktop](desktop.md) and [Android](android.md).
+  APK is a preview build signed with the project preview (debug) key. The v0.1.3
+  APK is intended to be signed with the project's retained preview (debug) key
+  (signing certificate to be verified before release), which differs from the
+  published v0.1.2 GitHub APK key, so installing it over v0.1.2 requires
+  uninstalling v0.1.2 first (local app data is cleared). If you only need hosted
+  AW web updates, you can keep the existing app and refresh. See
+  [Desktop](desktop.md) and [Android](android.md).
 - **Server, Connector, and sessions.** Native agent session stores stay
   authoritative; the Connector discovers them and relays commands and older
   history on demand. PostgreSQL is required, Redis is optional, attachments use
@@ -58,7 +62,7 @@ task you are trying to finish.
 | Pair a machine and run an agent on it | [Getting started](getting-started.md) |
 | Build or use the desktop app | [Desktop app](desktop.md) |
 | Build or use the Android app | [Android app](android.md) |
-| Find downloads and upgrade instructions | [0.1.2 release notes](releases/v0.1.2.md) |
+| Find downloads and upgrade instructions | [0.1.3 release notes](releases/v0.1.3.md) |
 
 ## Run and operate
 
@@ -104,9 +108,11 @@ is no cluster mode: see [Operations](operations.md#single-instance).
   Change Log are maintained in both languages.
 - Desktop installers are unsigned. The Android APK produced by CI is a preview
   build signed with the project preview (debug) key; it is for preview/testing
-  only, not a production-signed release. v0.1.2 uses a different Android signing
-  key from v0.1.1, so uninstall the v0.1.1 APK before installing this one. There
-  is no iOS build.
+  only, not a production-signed release. The v0.1.3 APK is intended to use the
+  project's retained preview key (signing certificate to be verified before
+  release), which differs from the published v0.1.2 GitHub APK key, so
+  installing it over v0.1.2 requires uninstalling v0.1.2 first; local app data
+  is cleared. There is no iOS build.
 - The server serves the web client at its origin, so server/web updates need no
   client reinstall. The desktop package bundles a Connector sidecar and needs
   reinstalling only when that sidecar or the native shell changes; the Android

@@ -118,8 +118,8 @@ func (s *Server) handleClientCommand(ctx context.Context, c *clientConnV2, cmd *
 		return
 	}
 	if sessionID != "" {
-		sessionOwner, _, err := s.store.SessionOwner(ctx, sessionID)
-		if err != nil || sessionOwner != c.userID {
+		sessionOwner, sessionHost, err := s.store.SessionOwner(ctx, sessionID)
+		if err != nil || sessionOwner != c.userID || sessionHost != hostID {
 			c.enqueueError(requestID, "session_not_found", "session does not exist", false)
 			return
 		}
@@ -136,6 +136,16 @@ func (s *Server) handleClientCommand(ctx context.Context, c *clientConnV2, cmd *
 	if err != nil {
 		c.enqueueError(requestID, "invalid_command", err.Error(), false)
 		return
+	}
+	if kind == "session.access" || kind == "session.takeover" {
+		if sessionID == "" {
+			c.enqueueError(requestID, "invalid_command", "sessionId is required", false)
+			return
+		}
+		if !s.hostOnline(hostID) {
+			c.enqueueError(requestID, "host_offline", "the session host is offline; try again when it reconnects", true)
+			return
+		}
 	}
 	if err := s.validateCommandAttachmentsForRequest(ctx, c.userID, hostID, sessionID, kind, payload, cmd.GetCommandId(), cmd.GetClientMessageId()); err != nil {
 		var attachmentErr *attachmentCommandError
@@ -289,6 +299,16 @@ func commandToConnector(cmd *waystationv2.CommandFrame) (string, []byte, error) 
 		return "session.send", payload, nil
 	case *waystationv2.CommandFrame_InterruptSession:
 		return "session.interrupt", []byte(`{}`), nil
+	case *waystationv2.CommandFrame_SessionAccess:
+		token := value.SessionAccess.GetTakeoverToken()
+		if token == "" {
+			return "session.access", []byte(`{}`), nil
+		}
+		if len(token) != 36 {
+			return "", nil, errors.New("invalid session access token")
+		}
+		payload, _ := json.Marshal(map[string]string{"takeoverToken": token})
+		return "session.takeover", payload, nil
 	case *waystationv2.CommandFrame_RespondNotice:
 		payload, _ := json.Marshal(map[string]any{"noticeId": value.RespondNotice.GetNoticeId(), "noticeRevision": value.RespondNotice.GetNoticeRevision(), "optionId": value.RespondNotice.GetOptionId(), "responseJson": value.RespondNotice.GetResponseJson()})
 		return "notice.respond", payload, nil
@@ -304,7 +324,7 @@ func commandToConnector(cmd *waystationv2.CommandFrame) (string, []byte, error) 
 // uses the account-scoped v2 presence signal: if any browser is online the
 // realtime command result is enough.
 func (s *Server) pushCommandResult(ctx context.Context, userID string, command Command) {
-	if s.push == nil || s.hubV2.UserOnline(userID) {
+	if s.push == nil || command.Kind == "session.access" || s.hubV2.UserOnline(userID) {
 		return
 	}
 	if command.State == commandSucceeded && command.Kind != "interruptSession" {

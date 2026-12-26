@@ -150,6 +150,11 @@ type activeRun struct {
 	// interrupt performs a graceful harness-specific stop (for example
 	// turn/interrupt on an app-server turn). When nil, cancel is used.
 	interrupt func(context.Context) error
+	// accessInterrupt stops a remote turn while its local waiter stays attached.
+	// Unlike cancel, it requires native settlement before release is reported.
+	accessInterrupt func(context.Context) error
+	// Remote transports can require an accepted prompt before offering Stop.
+	accessNeedsInterrupt bool
 	// steer injects content into the active turn when the harness supports it.
 	// The client message id lets adapters stamp the steer's native user message
 	// so the durable event correlates with the queue row. Attachments are
@@ -266,6 +271,8 @@ type Runtime struct {
 	codexHistory      map[string]codexHistoryEntry
 	materialized      map[string]bool
 	running           map[string]*activeRun
+	sessionTakeovers  map[string]sessionTakeoverOffer // Guarded by mu.
+	sessionReleasing  map[string]bool                 // Guarded by mu.
 	inflight          map[string]bool
 	lastRuntime       map[string]string
 	approvalAvailable bool
@@ -1490,7 +1497,10 @@ func (r *Runtime) handleCommandSeq(ctx context.Context, peer *wsPeer, cmd *Comma
 		return
 	}
 	r.sendCommandResult(peer, cmd, &CommandResult{CommandId: commandID, State: "running"})
-	r.reportRuntimeForSession(peer, cmd.GetSessionId(), "running", "command_running")
+	accessOnly := cmd.GetKind() == sessionAccessCommand || cmd.GetKind() == sessionTakeoverCommand
+	if !accessOnly {
+		r.reportRuntimeForSession(peer, cmd.GetSessionId(), "running", "command_running")
+	}
 
 	execCtx := ctx
 	if cmd.GetKind() == "session.create" || cmd.GetKind() == "session.send" {
@@ -1563,7 +1573,7 @@ func (r *Runtime) handleCommandSeq(ctx context.Context, peer *wsPeer, cmd *Comma
 	if state == "succeeded" && len(result) > 0 {
 		resultJSON = string(result)
 	}
-	if state != "succeeded" {
+	if state != "succeeded" && !accessOnly {
 		r.mu.Lock()
 		// A failed Stop must not arm the turn to settle as completed: the
 		// pending reply stays until the run actually ends.
@@ -1580,6 +1590,9 @@ func (r *Runtime) handleCommandSeq(ctx context.Context, peer *wsPeer, cmd *Comma
 	r.sendCommandResult(peer, cmd, &CommandResult{
 		CommandId: commandID, State: state, ErrorCode: errorCode, ErrorMessage: errorMessage, ResultJson: resultJSON,
 	})
+	if accessOnly {
+		return // Writer checks do not start or settle a conversation turn.
+	}
 	// A native Claude run can fail after a tool_use/model row without writing
 	// a closing row to the transcript. Close that turn now instead of letting
 	// the stale open marker pin the session in Running until the age fallback.
@@ -1728,6 +1741,8 @@ func (r *Runtime) sendCommandResult(peer *wsPeer, cmd *Command, result *CommandR
 
 func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []byte, error) {
 	switch cmd.GetKind() {
+	case sessionAccessCommand, sessionTakeoverCommand:
+		return r.sessionAccess(ctx, cmd)
 	case "session.send":
 		var payload sessionSendPayload
 		if err := json.Unmarshal([]byte(cmd.GetPayloadJson()), &payload); err != nil {
@@ -1735,7 +1750,11 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		r.mu.Lock()
 		session := r.scan.ByID[cmd.GetSessionId()]
+		releasing := r.sessionReleasing[cmd.GetSessionId()]
 		r.mu.Unlock()
+		if releasing {
+			return "failed", nil, &commandError{Code: "session_busy", Err: errors.New("the session is being released; try again shortly")}
+		}
 		if session == nil {
 			// A restart or a scan that raced the command can leave r.scan
 			// stale while the Server still routes an existing session. Re-scan
@@ -1842,7 +1861,11 @@ func (r *Runtime) executeCommand(ctx context.Context, cmd *Command) (string, []b
 		}
 		r.mu.Lock()
 		session := r.scan.ByID[cmd.GetSessionId()]
+		releasing := r.sessionReleasing[cmd.GetSessionId()]
 		r.mu.Unlock()
+		if releasing {
+			return "failed", nil, &commandError{Code: "session_busy", Err: errors.New("the session is already being released")}
+		}
 		if session != nil {
 			if adapter := adapterForKind(session.HarnessKind); adapter != nil && adapter.Interrupt != nil {
 				handled, state, result, err := adapter.Interrupt(ctx, r, cmd, session)
@@ -1983,7 +2006,10 @@ func (r *Runtime) runACPSendOnAdapter(ctx context.Context, cmd *Command, adapter
 	// those with Running=false closed the trailing turn after its first assistant
 	// message; every later tool call/answer then landed after turn/end.
 	promptCtx, cancelPrompt := r.detachedContext(ctx)
-	run := &activeRun{cancel: cancelPrompt}
+	run := &activeRun{cancel: cancelPrompt, accessInterrupt: func(stopCtx context.Context) error {
+		_, err := adapter.Cancel(stopCtx, session.NativeSessionID)
+		return err
+	}}
 	defer cancelPrompt()
 	r.mu.Lock()
 	if existing := r.running[session.SessionID]; existing != nil {
@@ -2033,6 +2059,13 @@ func (r *Runtime) runACPSendOnAdapter(ctx context.Context, cmd *Command, adapter
 	}
 	if err != nil {
 		return "failed", nil, err
+	}
+	if result.Status == "cancelled" {
+		r.mu.Lock()
+		if run.interrupted {
+			r.interrupted[session.SessionID] = true
+		}
+		r.mu.Unlock()
 	}
 	data, _ := json.Marshal(result)
 	return "succeeded", data, nil
@@ -2097,7 +2130,10 @@ func (r *Runtime) runACPCreateOnAdapter(ctx context.Context, cmd *Command, adapt
 		}
 		promptCtx, cancelPrompt := r.detachedContext(ctx)
 		defer cancelPrompt()
-		run := &activeRun{cancel: cancelPrompt}
+		run := &activeRun{cancel: cancelPrompt, accessInterrupt: func(stopCtx context.Context) error {
+			_, err := adapter.Cancel(stopCtx, session.NativeSessionID)
+			return err
+		}}
 		runningSessionID := session.SessionID
 		if r.acpDriverIsBound(adapter) {
 			if canonical := r.canonicalSessionIDForKind(acpFamilyKind(adapter.Name()), session.NativeSessionID); canonical != "" {
@@ -2117,6 +2153,15 @@ func (r *Runtime) runACPCreateOnAdapter(ctx context.Context, cmd *Command, adapt
 			return "failed", nil, sendErr
 		}
 		result = sent
+		if sent.Status == "cancelled" {
+			// A create command has no incoming session ID; preserve the
+			// interrupted marker on the session returned by the agent.
+			r.mu.Lock()
+			if run.interrupted {
+				r.interrupted[runningSessionID] = true
+			}
+			r.mu.Unlock()
+		}
 	}
 	data, _ := json.Marshal(result)
 	return "succeeded", data, nil
@@ -2167,8 +2212,14 @@ func (r *Runtime) runCodexResume(ctx context.Context, commandID string, session 
 		r.mu.Unlock()
 	}()
 
-	materialized, cleanup, err := r.attachments.Materialize(ctx, commandID, descriptors)
+	materialized, cleanup, err := r.attachments.Materialize(runCtx, commandID, descriptors)
 	if err != nil {
+		r.mu.Lock()
+		interrupted := run.interrupted
+		r.mu.Unlock()
+		if interrupted && runCtx.Err() != nil {
+			return codexRunResult{Status: "interrupted", SessionID: session.SessionID, NativeSessionID: session.NativeSessionID}, nil
+		}
 		return codexRunResult{}, err
 	}
 	defer cleanup()
@@ -2187,14 +2238,14 @@ func (r *Runtime) runCodexResume(ctx context.Context, commandID string, session 
 			}
 			return result, nil
 		}
-		if started {
-			r.mu.Lock()
-			interrupted := run.interrupted
-			r.mu.Unlock()
-			if interrupted && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-				result.Status = "interrupted"
-				return result, nil
-			}
+		r.mu.Lock()
+		interrupted := run.interrupted
+		r.mu.Unlock()
+		if interrupted && (runCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			result.Status = "interrupted"
+			return result, nil
+		}
+		if started || commandFailureCode(err) == codexWriterConflict {
 			return result, err
 		}
 		// No turn and no approval was started, so the exec fallback cannot
@@ -2255,6 +2306,11 @@ func (r *Runtime) runCodexExecResume(runCtx context.Context, run *activeRun, ses
 	if err != nil {
 		if runCtx.Err() != nil {
 			return result, fmt.Errorf("codex exec interrupted: %w", runCtx.Err())
+		}
+		if !bytes.Contains(stdout.Bytes(), []byte(`"thread.started"`)) {
+			if conflict := codexWriterConflictError(session.NativeSessionID, stderr.String()); conflict != nil {
+				return result, conflict
+			}
 		}
 		return result, fmt.Errorf("codex exec failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}

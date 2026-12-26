@@ -8,6 +8,7 @@ import * as fx from "../../../../packages/client-core/src/v2/testFixtures";
 import { AwAuthError, AwRequestError, type AwClient, type AwHost, type AwSessionRow } from "./aw-client";
 import {
   createAwV2Client,
+  parseSessionAccessResult,
   SharedV2Transport,
   V2_AUTH_RECOVERY_VERIFY_TIMEOUT_MS,
   type AwV2Client,
@@ -684,5 +685,115 @@ describe("SharedV2Transport connection lifecycle", () => {
     for (let i = 0; i < 10; i += 1) await Promise.resolve();
     expect(shared.isOpen()).toBe(true);
     shared.disconnect();
+  });
+});
+
+describe("AwV2Client session access", () => {
+  it("connects on demand and sends an empty token for a status read without opening the session", async () => {
+    const rig = setup();
+    expect(rig.transport.open).toBe(false);
+    const promise = rig.v2.sessionAccess("sess-codex");
+    await waitFor(() => rig.transport.commands.length === 1);
+    expect(rig.transport.open).toBe(true);
+    expect(rig.transport.subscribers).toHaveLength(0);
+
+    const command = rig.transport.commands[0]!;
+    expect(command.sessionId).toBe("sess-codex");
+    expect(command.command.case).toBe("sessionAccess");
+    if (command.command.case !== "sessionAccess") throw new Error("unexpected command");
+    expect(command.command.value.takeoverToken).toBe("");
+
+    rig.transport.deliver(fx.commandResultFrame(command.commandId, "accepted"));
+    rig.transport.deliver(
+      fx.commandResultFrame(command.commandId, "succeeded", {
+        resultJson: JSON.stringify({ status: "occupied", owner: "local", takeoverToken: "tok-1" }),
+      }),
+    );
+    await expect(promise).resolves.toEqual({
+      status: "occupied",
+      owner: "local",
+      takeoverToken: "tok-1",
+      released: false,
+    });
+  });
+
+  it("sends a confirmed takeover token verbatim and resolves only the terminal result", async () => {
+    const rig = setup();
+    const promise = rig.v2.sessionAccess("sess-codex", { takeoverToken: "tok-old" });
+    await waitFor(() => rig.transport.commands.length === 1);
+    const command = rig.transport.commands[0]!;
+    expect(command.command.case).toBe("sessionAccess");
+    if (command.command.case !== "sessionAccess") throw new Error("unexpected command");
+    expect(command.command.value.takeoverToken).toBe("tok-old");
+
+    rig.transport.deliver(fx.commandResultFrame(command.commandId, "accepted"));
+    rig.transport.deliver(fx.commandResultFrame(command.commandId, "running"));
+    await Promise.resolve();
+    // An admitted command is not a released lock yet.
+    let settled = false;
+    void promise.then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+
+    rig.transport.deliver(
+      fx.commandResultFrame(command.commandId, "succeeded", {
+        resultJson: JSON.stringify({ status: "available" }),
+      }),
+    );
+    await expect(promise).resolves.toEqual({ status: "available", takeoverToken: "", released: false });
+  });
+
+  it("rejects with the Server error code when a stale takeover token is refused", async () => {
+    const rig = setup();
+    const promise = rig.v2.sessionAccess("sess-codex", { takeoverToken: "tok-old" });
+    await waitFor(() => rig.transport.commands.length === 1);
+    const command = rig.transport.commands[0]!;
+    rig.transport.deliver(fx.commandResultFrame(command.commandId, "accepted"));
+    rig.transport.deliver(
+      fx.commandResultFrame(command.commandId, "failed", {
+        errorCode: "session_access_stale",
+        errorMessage: "the owner changed",
+      }),
+    );
+    await expect(promise).rejects.toMatchObject({
+      code: "session_access_stale",
+      commandId: command.commandId,
+      state: "failed",
+    });
+  });
+
+  it("never reports malformed or unknown result JSON as available", () => {
+    expect(parseSessionAccessResult("")).toEqual({ status: "unknown", takeoverToken: "", released: false });
+    expect(parseSessionAccessResult("not json")).toEqual({
+      status: "unknown",
+      takeoverToken: "",
+      released: false,
+    });
+    expect(parseSessionAccessResult(JSON.stringify({ status: "gone", takeoverToken: 7 }))).toEqual({
+      status: "unknown",
+      takeoverToken: "",
+      released: false,
+    });
+    expect(parseSessionAccessResult(JSON.stringify({ status: "unsupported", takeoverToken: "tok" }))).toEqual({
+      status: "unsupported",
+      takeoverToken: "tok",
+      released: false,
+    });
+  });
+
+  it("parses verified owner and released fields while dropping invalid owner values", () => {
+    expect(
+      parseSessionAccessResult(
+        JSON.stringify({ status: "occupied", owner: "local", takeoverToken: "tok", released: "yes" }),
+      ),
+    ).toEqual({ status: "occupied", owner: "local", takeoverToken: "tok", released: false });
+    expect(
+      parseSessionAccessResult(JSON.stringify({ status: "unknown", owner: "external", released: true })),
+    ).toEqual({ status: "unknown", owner: "external", takeoverToken: "", released: true });
+    expect(
+      parseSessionAccessResult(JSON.stringify({ status: "unknown", owner: "shared", released: true })),
+    ).toEqual({ status: "unknown", takeoverToken: "", released: true });
   });
 });

@@ -206,7 +206,7 @@ needs tests.
 protocol:
 
 ```json
-{ "version": "0.1.2", "channel": "preview", "protocol": "2" }
+{ "version": "0.1.3", "channel": "preview", "protocol": "2" }
 ```
 
 `python3 scripts/version.py --check` (also part of `make check`) requires these
@@ -218,14 +218,14 @@ literals to match it:
 - `src/apps/client/src/aw-services/brand.ts` (`BRAND_VERSION`)
 
 The Android `versionCode` is derived in CI as
-`major * 1_000_000 + minor * 1_000 + patch`, which is `1002` for `0.1.2`. It
+`major * 1_000_000 + minor * 1_000 + patch`, which is `1003` for `0.1.3`. It
 must never decrease: Android rejects an upgrade whose `versionCode` is lower
 than the installed APK's.
 
 Those files are consumed by Tauri, Cargo, the Connector binary and the client;
 run `make version-check` after any bump and let it name the files that still
 drift. `make version-check` also runs the version-check unit tests. Read
-`version.json` for the current values; the examples in this guide use `0.1.2`.
+`version.json` for the current values; the examples in this guide use `0.1.3`.
 
 ## Protocol generation
 

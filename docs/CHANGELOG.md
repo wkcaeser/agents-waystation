@@ -6,12 +6,46 @@ This is the repository's chronological record of feature changes and their
 reasons. Add a dated entry under **Unreleased**, newest first, then group entries
 under the released AW version when shipped. In the same change, update the
 [current project feature architecture](architecture.md#current-feature-map)
-or its relevant feature detail. Use the [release notes](releases/v0.1.2.md)
+or its relevant feature detail. Use the [release notes](releases/v0.1.3.md)
 for version-specific downloads and installation instructions.
 
 ## Unreleased
 
 No unreleased entries yet.
+
+## 0.1.3 preview — 2026-12-26
+
+[Downloads, upgrade instructions and known limitations](releases/v0.1.3.md)
+
+### 2026-12-26 — Separate active runs from session conflicts
+
+- An active run verified as Connector-owned now uses the composer's normal
+  Stop without a second stop or lock warning in the footer. Recheck ownership
+  on run transitions, a Codex writer conflict, or reconnect. Show manual-retry
+  guidance only when the durable queue actually contains a failed item.
+
+### 2026-12-26 — Keep composer status and actions aligned on phones
+
+- Keep the Harness label, session access status and Check action aligned on
+  the first footer line when space is tight. Shorten the visible unknown label
+  and truncate long labels before moving action buttons; confirmations and
+  hints have their own space below the status.
+
+### 2026-12-25 — Check session access from the composer
+
+- Add a shared session access check to the composer dock for existing built-in
+  Codex, Claude Code, DSH and ACP sessions. A check reports Connector-managed
+  activity and offers Stop only for the exact Connector-owned active run it
+  observed, when that driver can stop it safely. Drivers that cannot verify
+  external activity report a probable native open turn or unknown instead of
+  available. DSH Web uses its native read-only wait/status API for
+  available/occupied when it owns the session and can stop remotely only a
+  tracked run.
+- There is no generic cross-client unlock. External takeover is limited to the
+  previously verified dedicated Linux Codex writer, after explicit
+  confirmation; shared or unverified writers must be released in their
+  original client. Checking or stopping never retries a failed prompt, which
+  stays queued for manual retry.
 
 ## 0.1.2 preview — 2026-12-21
 
