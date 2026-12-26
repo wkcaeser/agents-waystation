@@ -49,11 +49,11 @@ func init() {
 		os.Exit(4)
 	}
 	codexWriterTestHelperFile = file
-	fmt.Fprintln(os.Stdout, "READY")
 	// Background jobs inherit SIGINT as ignored from the shell. Install a
 	// handler so the helper exits like Codex does on its normal interrupt path.
 	interrupts := make(chan os.Signal, 1)
 	signal.Notify(interrupts, os.Interrupt)
+	fmt.Fprintln(os.Stdout, "READY")
 	go func() {
 		<-interrupts
 		os.Exit(0)
@@ -512,9 +512,18 @@ func TestCodexWriterTakeoverSignalsVerifiedDedicatedExec(t *testing.T) {
 	if data, err := os.ReadFile(coordPath); err != nil || string(data) != "coordination-sentinel" {
 		t.Fatalf("coordination file after release = %q, err %v; want untouched sentinel", data, err)
 	}
-	result, next := probeCodexWriter(home, codexWriterTestThreadA)
-	if result.Status != "available" || next != (codexExternalWriter{}) {
-		t.Fatalf("probe after helper exit = (%q, %#v), want available/zero", result.Status, next)
+	// A process can stop appearing live before the kernel drops its flock.
+	// The release path also waits for a fresh probe before claiming availability.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		result, next := probeCodexWriter(home, codexWriterTestThreadA)
+		if result.Status == "available" && next == (codexExternalWriter{}) {
+			break
+		}
+		if next != (codexExternalWriter{}) || time.Now().After(deadline) {
+			t.Fatalf("probe after helper exit = (%q, %#v), want available/zero", result.Status, next)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if err := releaseCodexWriter(writer); err == nil {
 		t.Fatal("release of an already-exited writer unexpectedly succeeded")
