@@ -828,6 +828,11 @@ func (r *Runtime) runCodexAppServerTurn(ctx context.Context, opts appServerTurnO
 	}
 	cancel()
 	if err != nil {
+		if !opts.NewSession {
+			if conflict := codexWriterConflictError(opts.NativeSessionID, err.Error()); conflict != nil {
+				return codexRunResult{}, false, conflict
+			}
+		}
 		return codexRunResult{}, false, fmt.Errorf("open Codex thread: %w", err)
 	}
 	if thread.ID == "" {
@@ -841,11 +846,12 @@ func (r *Runtime) runCodexAppServerTurn(ctx context.Context, opts appServerTurnO
 	// returns, so runCodexCreate cannot register the run beforehand. Register it
 	// here, before turn/start, so a reconcile scan cannot publish the first
 	// reasoning item as a completed turn while the turn is still running.
-	if run := opts.Run; run != nil && sessionID != "" {
+	if run := opts.Run; run != nil && sessionID != "" && opts.NewSession {
 		r.mu.Lock()
 		r.running[sessionID] = run
 		r.mu.Unlock()
 		defer func() {
+			_ = client.Close() // Release the writer before removing the active run.
 			r.mu.Lock()
 			if r.running[sessionID] == run {
 				delete(r.running, sessionID)

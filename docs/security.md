@@ -2,7 +2,7 @@
 
 Agents Waystation is a self-hosted, single-tenant control plane. This page
 describes the trust model, the controls that are implemented, their limits, and
-a hardening checklist for the 0.1.2 preview (WTP v2). It is a preview release:
+a hardening checklist for the 0.1.3 preview (WTP v2). It is a preview release:
 review the source before exposing an instance to the public internet.
 
 ## Trust model

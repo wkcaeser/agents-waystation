@@ -3,14 +3,14 @@
 **Run coding agents on the machines that own your code — and review, approve, and steer them from anywhere.**
 
 [![CI](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml/badge.svg)](https://github.com/wkcaeser/agents-waystation/actions/workflows/ci.yml)
-[![Release: v0.1.2](https://img.shields.io/badge/release-v0.1.2-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2)
+[![Release: v0.1.3](https://img.shields.io/badge/release-v0.1.3-blue.svg)](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
-**Version:** `0.1.2` preview (protocol v2) · **Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-x64-windows-setup.exe) ·
-[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk) ·
-[Server / Connector and checksums](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2). The client packages default to the hosted instance.
+**Version:** `0.1.3` preview (protocol v2) · **Download:** [Windows installer](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-x64-windows-setup.exe) ·
+[Android APK](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-arm64-android.apk) ·
+[Server / Connector and checksums](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3). The client packages default to the hosted instance.
 
 ![Agents Waystation conversation view](docs/images/web-session.png)
 
@@ -143,10 +143,14 @@ client.
 
 > **Preview packaging.** Desktop installers are unsigned. The CI Android APK is
 > a preview build signed with the project preview (debug) key and is for
-> preview/testing only. v0.1.2 uses a different Android signing key from v0.1.1,
-> so uninstall the v0.1.1 APK before installing this one; local server settings
-> and WebView data are cleared. Install only from a source you trust, and expect
-> version/source warnings.
+> preview/testing only. The v0.1.3 APK uses the same project preview (debug)
+> key as the published v0.1.2 GitHub APK, so an installed v0.1.2 app can update
+> in place to v0.1.3. Only older or differently signed builds need to be
+> uninstalled first; that clears local app data, including the saved server
+> address and sign-in, while server-side account and session data stay put. If
+> you only need hosted AW web updates, you can keep the existing app and
+> refresh. Install only from a source you trust, and expect version/source
+> warnings.
 
 Platform details are in [Desktop](docs/desktop.md) and [Android](docs/android.md).
 
@@ -257,7 +261,7 @@ for deployment, backups, and upgrades.
 
 ## Requirements and status
 
-**Agents Waystation 0.1.2 is a preview using protocol v2.** Interfaces and
+**Agents Waystation 0.1.3 is a preview using protocol v2.** Interfaces and
 schemas may change. The server, web client, and Linux/macOS Connector are the
 supported path.
 
@@ -267,7 +271,7 @@ supported path.
 | Linux / macOS Connector | Works, including the systemd unit and LaunchAgent installers. |
 | Windows Connector | Preview. Runs from a per-user startup entry; a native Windows service is not implemented. |
 | Desktop app | Windows/macOS preview with a bundled Connector sidecar. Installers are **unsigned**. |
-| Android app | Arm64 preview APK from CI is signed with the project preview (debug) key. v0.1.2 uses a different signing key from v0.1.1, so uninstall the old APK first. It is a viewer/controller with no sidecar and loads the server's web client. |
+| Android app | Arm64 preview APK from CI is signed with the project preview (debug) key. v0.1.3 uses the same signing key as the published v0.1.2 GitHub APK, so an installed v0.1.2 app can update in place; only older or differently signed builds need to be uninstalled first (local app data is cleared). It is a viewer/controller with no sidecar and loads the server's web client. |
 | Hosted instance | [aw.wkcaeser.top](https://aw.wkcaeser.top) — best-effort preview, open registration; use it to try the product, self-host for anything private. |
 | iOS | Not supported. |
 | Scaling | Single server instance; multi-replica deployment is not supported. |
@@ -281,7 +285,7 @@ entry points, grouped by task:
 **Get started**
 
 - [Getting started](docs/getting-started.md) — Docker, first user, Connector, clients.
-- [0.1.2 release notes](docs/releases/v0.1.2.md) — full current behavior and upgrade notes.
+- [0.1.3 release notes](docs/releases/v0.1.3.md) — full current behavior and upgrade notes.
 
 **Run and operate**
 

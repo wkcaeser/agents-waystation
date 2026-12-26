@@ -28,6 +28,7 @@ import { create } from "@bufbuild/protobuf";
 import {
   CommandFrameSchema,
   CreateSessionSchema,
+  SessionAccessSchema,
   type CommandFrame,
   type ServerFrame,
 } from "@waystation/protocol-bindings/v2/sync";
@@ -62,6 +63,8 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 20_000;
 const DEFAULT_CREATE_RESOLVE_TIMEOUT_MS = 60_000;
 const DEFAULT_CREATE_POLL_MS = 400;
+/** Status checks and confirmed stop/takeover actions are user actions; bound both. */
+export const SESSION_ACCESS_TIMEOUT_MS = 20_000;
 const MAX_CACHED_COMMAND_RESULTS = 256;
 /**
  * Single deadline covering the whole socket preparation (`beforeConnect` plus
@@ -244,6 +247,62 @@ export interface AwV2CreateSessionInput {
 export interface AwV2CreatedSession {
   readonly sessionId: string;
   readonly commandId: string;
+}
+
+export type AwV2SessionAccessStatus = "available" | "occupied" | "unknown" | "unsupported";
+export type AwV2SessionAccessOwner = "local" | "external";
+
+/** Parsed `result_json` of a successful `session_access` command. */
+export interface AwV2SessionAccess {
+  readonly status: AwV2SessionAccessStatus;
+  readonly owner?: AwV2SessionAccessOwner;
+  readonly takeoverToken?: string;
+  /** A verified local stop ended the task but external activity is unconfirmed. */
+  readonly released?: boolean;
+}
+
+export interface AwV2SessionAccessOptions {
+  /**
+   * Empty checks the current owner status. A non-empty token from a prior
+   * status result confirms a stop/takeover of that owner; it is never replayed
+   * automatically.
+   */
+  readonly takeoverToken?: string;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Parse a successful session-access result. Any malformed/unknown payload is
+ * reported as `unknown` (never as `available`) so the UI cannot claim a lock
+ * was released when the server did not say so.
+ */
+export function parseSessionAccessResult(resultJson: string): AwV2SessionAccess {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(resultJson) as unknown;
+  } catch {
+    return { status: "unknown", takeoverToken: "", released: false };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "unknown", takeoverToken: "", released: false };
+  }
+  const record = parsed as Record<string, unknown>;
+  const rawStatus = typeof record.status === "string" ? record.status.trim().toLowerCase() : "";
+  const status: AwV2SessionAccessStatus =
+    rawStatus === "available" || rawStatus === "occupied" || rawStatus === "unknown" || rawStatus === "unsupported"
+      ? rawStatus
+      : "unknown";
+  const rawOwner = typeof record.owner === "string" ? record.owner.trim().toLowerCase() : "";
+  const owner: AwV2SessionAccessOwner | undefined =
+    rawOwner === "local" || rawOwner === "external" ? rawOwner : undefined;
+  const takeoverToken = typeof record.takeoverToken === "string" ? record.takeoverToken : "";
+  const released = record.released === true;
+  return {
+    status,
+    ...(owner === undefined ? {} : { owner }),
+    takeoverToken,
+    released,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1190,6 +1249,48 @@ export class AwV2Client {
       );
     }
     return { sessionId, commandId };
+  }
+
+  /**
+   * Check one existing session's access state, or confirm a stop/takeover of
+   * the owner represented by `takeoverToken` for any harness.
+   *
+   * This goes through the shared realtime connection rather than a session
+   * controller: a status check must not subscribe to the session timeline or
+   * depend on the conversation being open. The Server answers with a durable
+   * `command_result`; only a successful terminal result whose JSON says
+   * `available` (or a verified local stop with `released: true`) means the
+   * action took effect.
+   */
+  async sessionAccess(
+    sessionId: string,
+    options: AwV2SessionAccessOptions = {},
+  ): Promise<AwV2SessionAccess> {
+    const target = sessionId.trim();
+    if (target === "") {
+      throw new AwV2CommandError(t("会话不存在。", "The session does not exist."), {
+        commandId: "",
+        state: "failed",
+        code: "session_not_found",
+      });
+    }
+    // An explicit user action may preempt an armed transient auth backoff.
+    await this.connect({ retryNow: true });
+    const commandId = this.newCommandId();
+    const frame = create(CommandFrameSchema, {
+      commandId,
+      sessionId: target,
+      command: {
+        case: "sessionAccess",
+        value: create(SessionAccessSchema, { takeoverToken: options.takeoverToken ?? "" }),
+      },
+    });
+    const timeoutMs = options.timeoutMs ?? SESSION_ACCESS_TIMEOUT_MS;
+    const terminal = this.awaitCommandTerminal(commandId, { timeoutMs });
+    terminal.catch(() => undefined);
+    this.transport.sendCommand(frame);
+    const result = await terminal;
+    return parseSessionAccessResult(result.resultJson);
   }
 
   private newCommandId(): string {

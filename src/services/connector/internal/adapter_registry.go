@@ -33,6 +33,9 @@ type harnessAdapter struct {
 	// Interrupt handles a harness-specific graceful stop. handled=false falls
 	// back to canceling the active run.
 	Interrupt func(context.Context, *Runtime, *Command, *ParsedSession) (handled bool, state string, result []byte, err error)
+	// ProbeAccess optionally provides authoritative native activity and a
+	// verified external owner. Local activeRun tracking applies to all adapters.
+	ProbeAccess func(context.Context, *Runtime, *ParsedSession) (sessionAccessResult, externalSessionOwner)
 	// PrepareSendAttachments runs before the generic attachment download so an
 	// adapter can reject unsupported attachments with its own capability error.
 	PrepareSendAttachments func(context.Context, *Runtime, *Command, *ParsedSession, sessionSendPayload) error
@@ -255,6 +258,9 @@ func init() {
 func registerBuiltInAdapters() {
 	registerHarnessAdapter(harnessAdapter{
 		Kind: "codex", FailClosed: true, DefaultCreate: true,
+		ProbeAccess: func(_ context.Context, r *Runtime, session *ParsedSession) (sessionAccessResult, externalSessionOwner) {
+			return r.probeCodexSessionAccess(session)
+		},
 		Probe: func(ctx context.Context, cfg Config) harnessInfo {
 			return probeBinaryHarness(ctx, cfg, "codex", "codex", cfg.CodexHome, codexEnv(cfg.CodexHome))
 		},
@@ -368,6 +374,9 @@ func registerBuiltInAdapters() {
 		// descriptor capabilities stay unchanged while the bridge can answer.
 		Interrupt: func(ctx context.Context, r *Runtime, cmd *Command, session *ParsedSession) (bool, string, []byte, error) {
 			return r.interruptBoundACPSession(ctx, cmd, session)
+		},
+		ProbeAccess: func(ctx context.Context, r *Runtime, session *ParsedSession) (sessionAccessResult, externalSessionOwner) {
+			return r.probeDSHWebSessionAccess(ctx, session), nil
 		},
 		ApproveAvailable: func(r *Runtime) bool {
 			return r.driverApprovalAvailable("dsh", r.dshEventApprovalsAvailable())

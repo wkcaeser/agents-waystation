@@ -100,6 +100,19 @@ has locale or breakpoint behavior.
 
 ## Finish and record the result
 
+- [ ] C4 session access: with a Connector-owned active run and an externally
+  occupied session, check the composer dock on phone and desktop. Verify an
+  active Connector-owned run shows just the normal Stop, including on reload,
+  and the footer rechecks when it ends. Verify built-in Codex, Claude Code,
+  DSH and ACP share the check and the fallback Stop binds to the exact active
+  run when safe. Verify that a driver which cannot
+  verify external activity reports a probable native open turn or unknown
+  instead of available, and that DSH Web uses its native read-only wait/status
+  API for available/occupied while stopping remotely only a tracked run.
+  Verify there is no generic cross-client unlock and that only a verified
+  dedicated Linux Codex writer offers confirmed takeover. Verify retry
+  guidance is absent with an empty queue, then manually retry a failed item
+  after release and verify it runs once.
 - [ ] If the Connector's DSH integration changed, separately run its DSH
   bridge/runtime/event tests and exercise an isolated real DSH Host: create,
   catalog, stream, attachments, approval/question, interrupt/steer and native

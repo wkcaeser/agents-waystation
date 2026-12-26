@@ -31,6 +31,10 @@ import { createAccountFooter } from './aw-services/account-footer'
 import { installApprovalLayoutStyles } from './aw-services/approval-stop'
 import { createBrandMark, createBrandName } from './aw-services/brand'
 import { createConnection, createConnectionStore } from './aw-services/connection'
+import {
+  createSessionAccess,
+  type SessionAccessClient,
+} from './aw-services/session-access'
 import { setAwPluginContext } from './aw-services/conversation-settings'
 import { checkSession, record, showFatal } from './aw-services/core'
 import { createEmptySessions } from './aw-services/empty-sessions'
@@ -139,6 +143,7 @@ async function apply(ctx: PluginContext): Promise<void> {
     const pendingNotices: unknown[] = []
     let sessionsService: AwSessionsService
     let connectionStore: ReturnType<typeof createConnectionStore>
+    let sessionAccessClient: SessionAccessClient | undefined
     try {
       // One shared WTP v2 connection for every session plus the connection
       // badge. The v1 realtime socket is deleted; this is the only channel.
@@ -148,6 +153,7 @@ async function apply(ctx: PluginContext): Promise<void> {
         // cookie before every socket open and wake the socket on resume.
         beforeConnect: () => client.ensureAuth?.() ?? Promise.resolve(),
       })
+      sessionAccessClient = v2Client
       const sessionsOptions = {
         scope: (sessionId: string) => createAgentScope(ctx, sessionId),
         v2Client,
@@ -359,6 +365,34 @@ async function apply(ctx: PluginContext): Promise<void> {
       },
       HarnessFooter as never,
       'slots/harnessFooter',
+    )
+
+    // Session access in the composer dock, separate from the stock Stop. The
+    // fallback is unreachable while the sessions service is empty, but keeps
+    // the slot component type-safe when the v2 transport failed to start.
+    const SessionAccess = createSessionAccess(
+      sessionAccessClient ?? {
+        sessionAccess: () =>
+          Promise.reject(
+            Object.assign(
+              new Error(t('实时连接尚未建立，请稍后重试。', 'The realtime connection is not ready yet. Try again.')),
+              { code: 'offline' },
+            ),
+          ),
+      },
+      sessionsService,
+      connectionStore,
+    )
+    registerSlot(
+      {
+        name: 'conversation.composer.dock',
+        id: 'aw.session-access',
+        order: 1,
+        priority: 0,
+        inject: (sessionId?: string) => ({ sessionId }),
+      },
+      SessionAccess as never,
+      'slots/sessionAccess',
     )
 
     // One teardown for every AW slot registration: the Cordis effect owns the

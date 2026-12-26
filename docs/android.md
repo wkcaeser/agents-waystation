@@ -5,15 +5,19 @@ The Android app is built from the same Tauri 2 project as the desktop app
 Waystation server: it renders the server's responsive web client and never runs
 a Connector or scans local agent files on the phone.
 
-The current preview is **Agents Waystation 0.1.2** (protocol v2). The app
+The current preview is **Agents Waystation 0.1.3** (protocol v2). The app
 version comes from [`version.json`](../version.json), and the release
-`versionCode` is derived from it (`1002` for this release). Download the arm64
+`versionCode` is derived from it (`1003` for this release). Download the arm64
 APK
-[`waystation-0.1.2-arm64-android.apk`](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.2/waystation-0.1.2-arm64-android.apk)
-from the [v0.1.2 release](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.2).
-It is a preview build signed with the project preview (debug) key and is for
-preview/testing only; v0.1.2 uses a different signing key from v0.1.1, so
-uninstall the old app before installing this one. Official builds default to the hosted instance
+[`waystation-0.1.3-arm64-android.apk`](https://github.com/wkcaeser/agents-waystation/releases/download/v0.1.3/waystation-0.1.3-arm64-android.apk)
+from the [v0.1.3 release](https://github.com/wkcaeser/agents-waystation/releases/tag/v0.1.3).
+It is a preview build for preview/testing only, signed with the project preview
+(debug) key. The v0.1.3 APK uses the same signing key as the published v0.1.2
+GitHub APK, so an installed v0.1.2 app can update in place to v0.1.3. Only older
+or differently signed builds need to be uninstalled first (local app data is
+cleared). If you only need hosted AW web updates, you can keep the existing app
+and refresh.
+Official builds default to the hosted instance
 (`https://aw.wkcaeser.top`); the Server serves the web client same-origin at its
 root, and the Android shell loads that page.
 
@@ -162,7 +166,7 @@ node scripts/android-patch-manifest.mjs
 # 3. Build the arm64 release APK with the version and versionCode.
 pnpm --filter @waystation/desktop-shell exec tauri android build --apk --ci \
   --target aarch64 \
-  --config '{"version":"0.1.2","bundle":{"android":{"versionCode":1002}}}'
+  --config '{"version":"0.1.3","bundle":{"android":{"versionCode":1003}}}'
 ```
 
 `scripts/android-patch-manifest.mjs` is required before building. It:
@@ -246,8 +250,10 @@ adb install -r path/to/app-release-signed.apk
 
 Sideloading from a file manager also works if the device allows installing
 unknown apps. If the signing key changed, uninstall the old app first; its local
-server URL and WebView data will be lost. In particular, v0.1.2 uses a different
-signing key from v0.1.1, so uninstall an existing v0.1.1 app first.
+server URL and WebView data will be lost. The v0.1.3 APK uses the same signing
+key as the published v0.1.2 GitHub APK, so v0.1.2 can update in place; only older
+or differently signed builds need to be uninstalled first. If you only need
+hosted AW web updates, keep the existing app and refresh.
 
 ## CI preview
 
@@ -257,13 +263,14 @@ both build every platform job). The Android job:
 
 - installs JDK 17, SDK 35, build-tools 35.0.0 and NDK 27.2.12479018;
 - derives `version` and `versionCode` from `version.json`
-  (`major * 1e6 + minor * 1e3 + patch`, so `1002` for `0.1.2`);
+  (`major * 1e6 + minor * 1e3 + patch`, so `1003` for `0.1.3`);
 - restores a shared debug keystore from the
   `ANDROID_DEBUG_KEYSTORE_BASE64` repository secret, or generates an ephemeral
-  debug key when the secret is unset;
+  debug key when the secret is unset; the published v0.1.3 APK uses the same
+  project preview key as the published v0.1.2 GitHub APK;
 - builds the arm64 APK, signs it, and uploads the
-  `waystation-android-preview` artifact. The published v0.1.2 asset is
-  `waystation-0.1.2-arm64-android.apk`.
+  `waystation-android-preview` artifact. The published v0.1.3 asset is
+  `waystation-0.1.3-arm64-android.apk`.
 
 The artifact is signed with a preview (debug) key and intended for
 **preview/testing only**, not for distribution. When the secret is unset, each
@@ -280,7 +287,7 @@ an APK that includes the remote opener capability and the Tauri opener plugin.
 
 Android `versionCode` is derived in CI, not stored in `tauri.conf.json`. It must
 never decrease, because Android refuses to install a lower `versionCode` over an
-existing app. For 0.1.2 the value is `1002`; the formula
+existing app. For 0.1.3 the value is `1003`; the formula
 (`major * 1e6 + minor * 1e3 + patch`) and the mirrored version literals are
 described in [Development](development.md#version-policy).
 

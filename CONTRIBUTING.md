@@ -242,7 +242,7 @@ The full workflow, commands and verification steps are in
 [Development](docs/development.md#release-procedure).
 
 - `version.json` is the source of truth for the app version, channel and
-  protocol (currently `0.1.2` preview, protocol `2`). Mirrored literals must
+  protocol (currently `0.1.3` preview, protocol `2`). Mirrored literals must
   match it, and `make check` enforces them:
   - `src/apps/shell-desktop/src-tauri/tauri.conf.json`
   - `src/apps/shell-desktop/src-tauri/Cargo.toml`

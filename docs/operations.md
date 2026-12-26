@@ -266,7 +266,7 @@ version. The published asset set and checksum rules are in
 1. Back up PostgreSQL, the attachment volume and the env files (see
    [Backup and restore](#backup-and-restore)). For a destructive migration this
    dump is the only rollback path.
-2. Read the [0.1.2 release notes](releases/v0.1.2.md) and the
+2. Read the [0.1.3 release notes](releases/v0.1.3.md) and the
    [migration notes](#migration-notes) below.
 3. Keep the previous Server image or binary. For a locally built Compose image,
    tag it before rebuilding — for example
@@ -318,7 +318,10 @@ version. The published asset set and checksum rules are in
 Android APKs use a preview (debug) signing key. If the signing key changes
 between releases, Android refuses an in-place update and the old APK must be
 uninstalled first; uninstalling clears app-local server settings and sign-in but
-not server-side data. The 0.1.2 APK uses a different key from 0.1.1.
+not server-side data. The v0.1.3 APK uses the same signing key as the published
+v0.1.2 GitHub APK, so an installed v0.1.2 app can update in place; only older or
+differently signed builds need to be uninstalled first. If you only need hosted
+AW web updates, keep the existing app and refresh.
 
 ### Migration notes
 

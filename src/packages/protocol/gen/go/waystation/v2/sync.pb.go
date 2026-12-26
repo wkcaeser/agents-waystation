@@ -506,6 +506,7 @@ type CommandFrame struct {
 	//	*CommandFrame_InterruptSession
 	//	*CommandFrame_RespondNotice
 	//	*CommandFrame_UpdateSelection
+	//	*CommandFrame_SessionAccess
 	Command       isCommandFrame_Command `protobuf_oneof:"command"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -628,6 +629,15 @@ func (x *CommandFrame) GetUpdateSelection() *UpdateSelection {
 	return nil
 }
 
+func (x *CommandFrame) GetSessionAccess() *SessionAccess {
+	if x != nil {
+		if x, ok := x.Command.(*CommandFrame_SessionAccess); ok {
+			return x.SessionAccess
+		}
+	}
+	return nil
+}
+
 type isCommandFrame_Command interface {
 	isCommandFrame_Command()
 }
@@ -652,6 +662,10 @@ type CommandFrame_UpdateSelection struct {
 	UpdateSelection *UpdateSelection `protobuf:"bytes,24,opt,name=update_selection,json=updateSelection,proto3,oneof"`
 }
 
+type CommandFrame_SessionAccess struct {
+	SessionAccess *SessionAccess `protobuf:"bytes,25,opt,name=session_access,json=sessionAccess,proto3,oneof"`
+}
+
 func (*CommandFrame_CreateSession) isCommandFrame_Command() {}
 
 func (*CommandFrame_SendMessage) isCommandFrame_Command() {}
@@ -661,6 +675,8 @@ func (*CommandFrame_InterruptSession) isCommandFrame_Command() {}
 func (*CommandFrame_RespondNotice) isCommandFrame_Command() {}
 
 func (*CommandFrame_UpdateSelection) isCommandFrame_Command() {}
+
+func (*CommandFrame_SessionAccess) isCommandFrame_Command() {}
 
 type CreateSession struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -843,6 +859,51 @@ func (*InterruptSession) Descriptor() ([]byte, []int) {
 	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{9}
 }
 
+// Read session access, or ask to release the exact previously verified owner.
+type SessionAccess struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TakeoverToken string                 `protobuf:"bytes,1,opt,name=takeover_token,json=takeoverToken,proto3" json:"takeover_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionAccess) Reset() {
+	*x = SessionAccess{}
+	mi := &file_waystation_v2_sync_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionAccess) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionAccess) ProtoMessage() {}
+
+func (x *SessionAccess) ProtoReflect() protoreflect.Message {
+	mi := &file_waystation_v2_sync_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionAccess.ProtoReflect.Descriptor instead.
+func (*SessionAccess) Descriptor() ([]byte, []int) {
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *SessionAccess) GetTakeoverToken() string {
+	if x != nil {
+		return x.TakeoverToken
+	}
+	return ""
+}
+
 type RespondNotice struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	NoticeId       string                 `protobuf:"bytes,1,opt,name=notice_id,json=noticeId,proto3" json:"notice_id,omitempty"`
@@ -855,7 +916,7 @@ type RespondNotice struct {
 
 func (x *RespondNotice) Reset() {
 	*x = RespondNotice{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[10]
+	mi := &file_waystation_v2_sync_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -867,7 +928,7 @@ func (x *RespondNotice) String() string {
 func (*RespondNotice) ProtoMessage() {}
 
 func (x *RespondNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[10]
+	mi := &file_waystation_v2_sync_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -880,7 +941,7 @@ func (x *RespondNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RespondNotice.ProtoReflect.Descriptor instead.
 func (*RespondNotice) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{10}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RespondNotice) GetNoticeId() string {
@@ -921,7 +982,7 @@ type UpdateSelection struct {
 
 func (x *UpdateSelection) Reset() {
 	*x = UpdateSelection{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[11]
+	mi := &file_waystation_v2_sync_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -933,7 +994,7 @@ func (x *UpdateSelection) String() string {
 func (*UpdateSelection) ProtoMessage() {}
 
 func (x *UpdateSelection) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[11]
+	mi := &file_waystation_v2_sync_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -946,7 +1007,7 @@ func (x *UpdateSelection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSelection.ProtoReflect.Descriptor instead.
 func (*UpdateSelection) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{11}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *UpdateSelection) GetCatalogRevision() string {
@@ -986,7 +1047,7 @@ type ServerFrame struct {
 
 func (x *ServerFrame) Reset() {
 	*x = ServerFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[12]
+	mi := &file_waystation_v2_sync_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -998,7 +1059,7 @@ func (x *ServerFrame) String() string {
 func (*ServerFrame) ProtoMessage() {}
 
 func (x *ServerFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[12]
+	mi := &file_waystation_v2_sync_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1011,7 +1072,7 @@ func (x *ServerFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerFrame.ProtoReflect.Descriptor instead.
 func (*ServerFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{12}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ServerFrame) GetRequestId() string {
@@ -1210,7 +1271,7 @@ type TransientDeltaFrame struct {
 
 func (x *TransientDeltaFrame) Reset() {
 	*x = TransientDeltaFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[13]
+	mi := &file_waystation_v2_sync_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1222,7 +1283,7 @@ func (x *TransientDeltaFrame) String() string {
 func (*TransientDeltaFrame) ProtoMessage() {}
 
 func (x *TransientDeltaFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[13]
+	mi := &file_waystation_v2_sync_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1235,7 +1296,7 @@ func (x *TransientDeltaFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransientDeltaFrame.ProtoReflect.Descriptor instead.
 func (*TransientDeltaFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{13}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TransientDeltaFrame) GetSessionId() string {
@@ -1268,7 +1329,7 @@ type HelloFrame struct {
 
 func (x *HelloFrame) Reset() {
 	*x = HelloFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[14]
+	mi := &file_waystation_v2_sync_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1280,7 +1341,7 @@ func (x *HelloFrame) String() string {
 func (*HelloFrame) ProtoMessage() {}
 
 func (x *HelloFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[14]
+	mi := &file_waystation_v2_sync_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1293,7 +1354,7 @@ func (x *HelloFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HelloFrame.ProtoReflect.Descriptor instead.
 func (*HelloFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{14}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *HelloFrame) GetProtocolVersion() string {
@@ -1355,7 +1416,7 @@ type Coverage struct {
 
 func (x *Coverage) Reset() {
 	*x = Coverage{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[15]
+	mi := &file_waystation_v2_sync_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1367,7 +1428,7 @@ func (x *Coverage) String() string {
 func (*Coverage) ProtoMessage() {}
 
 func (x *Coverage) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[15]
+	mi := &file_waystation_v2_sync_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1380,7 +1441,7 @@ func (x *Coverage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Coverage.ProtoReflect.Descriptor instead.
 func (*Coverage) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{15}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Coverage) GetEarliestSeq() int64 {
@@ -1451,7 +1512,7 @@ type SnapshotFrame struct {
 
 func (x *SnapshotFrame) Reset() {
 	*x = SnapshotFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[16]
+	mi := &file_waystation_v2_sync_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1463,7 +1524,7 @@ func (x *SnapshotFrame) String() string {
 func (*SnapshotFrame) ProtoMessage() {}
 
 func (x *SnapshotFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[16]
+	mi := &file_waystation_v2_sync_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1476,7 +1537,7 @@ func (x *SnapshotFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotFrame.ProtoReflect.Descriptor instead.
 func (*SnapshotFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{16}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SnapshotFrame) GetSessionId() string {
@@ -1573,7 +1634,7 @@ type EventsFrame struct {
 
 func (x *EventsFrame) Reset() {
 	*x = EventsFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[17]
+	mi := &file_waystation_v2_sync_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1585,7 +1646,7 @@ func (x *EventsFrame) String() string {
 func (*EventsFrame) ProtoMessage() {}
 
 func (x *EventsFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[17]
+	mi := &file_waystation_v2_sync_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1598,7 +1659,7 @@ func (x *EventsFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventsFrame.ProtoReflect.Descriptor instead.
 func (*EventsFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{17}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *EventsFrame) GetSessionId() string {
@@ -1633,7 +1694,7 @@ type FetchResultFrame struct {
 
 func (x *FetchResultFrame) Reset() {
 	*x = FetchResultFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[18]
+	mi := &file_waystation_v2_sync_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1645,7 +1706,7 @@ func (x *FetchResultFrame) String() string {
 func (*FetchResultFrame) ProtoMessage() {}
 
 func (x *FetchResultFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[18]
+	mi := &file_waystation_v2_sync_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1658,7 +1719,7 @@ func (x *FetchResultFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchResultFrame.ProtoReflect.Descriptor instead.
 func (*FetchResultFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{18}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *FetchResultFrame) GetSessionId() string {
@@ -1713,7 +1774,7 @@ type QueueSnapshotFrame struct {
 
 func (x *QueueSnapshotFrame) Reset() {
 	*x = QueueSnapshotFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[19]
+	mi := &file_waystation_v2_sync_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1725,7 +1786,7 @@ func (x *QueueSnapshotFrame) String() string {
 func (*QueueSnapshotFrame) ProtoMessage() {}
 
 func (x *QueueSnapshotFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[19]
+	mi := &file_waystation_v2_sync_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1738,7 +1799,7 @@ func (x *QueueSnapshotFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueSnapshotFrame.ProtoReflect.Descriptor instead.
 func (*QueueSnapshotFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{19}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *QueueSnapshotFrame) GetQueue() *QueueSnapshot {
@@ -1766,7 +1827,7 @@ type ResyncFrame struct {
 
 func (x *ResyncFrame) Reset() {
 	*x = ResyncFrame{}
-	mi := &file_waystation_v2_sync_proto_msgTypes[20]
+	mi := &file_waystation_v2_sync_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1778,7 +1839,7 @@ func (x *ResyncFrame) String() string {
 func (*ResyncFrame) ProtoMessage() {}
 
 func (x *ResyncFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_waystation_v2_sync_proto_msgTypes[20]
+	mi := &file_waystation_v2_sync_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1791,7 +1852,7 @@ func (x *ResyncFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResyncFrame.ProtoReflect.Descriptor instead.
 func (*ResyncFrame) Descriptor() ([]byte, []int) {
-	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{20}
+	return file_waystation_v2_sync_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ResyncFrame) GetSessionId() string {
@@ -1855,7 +1916,7 @@ const file_waystation_v2_sync_proto_rawDesc = "" +
 	"\n" +
 	"before_seq\x18\x02 \x01(\x03R\tbeforeSeq\x12\x14\n" +
 	"\x05limit\x18\x03 \x01(\x05R\x05limit\x12\x16\n" +
-	"\x06cursor\x18\x04 \x01(\tR\x06cursor\"\xa7\x04\n" +
+	"\x06cursor\x18\x04 \x01(\tR\x06cursor\"\xee\x04\n" +
 	"\fCommandFrame\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x1d\n" +
@@ -1869,7 +1930,8 @@ const file_waystation_v2_sync_proto_rawDesc = "" +
 	"\fsend_message\x18\x15 \x01(\v2\x1a.waystation.v2.SendMessageH\x00R\vsendMessage\x12N\n" +
 	"\x11interrupt_session\x18\x16 \x01(\v2\x1f.waystation.v2.InterruptSessionH\x00R\x10interruptSession\x12E\n" +
 	"\x0erespond_notice\x18\x17 \x01(\v2\x1c.waystation.v2.RespondNoticeH\x00R\rrespondNotice\x12K\n" +
-	"\x10update_selection\x18\x18 \x01(\v2\x1e.waystation.v2.UpdateSelectionH\x00R\x0fupdateSelectionB\t\n" +
+	"\x10update_selection\x18\x18 \x01(\v2\x1e.waystation.v2.UpdateSelectionH\x00R\x0fupdateSelection\x12E\n" +
+	"\x0esession_access\x18\x19 \x01(\v2\x1c.waystation.v2.SessionAccessH\x00R\rsessionAccessB\t\n" +
 	"\acommand\"\xd5\x01\n" +
 	"\rCreateSession\x12\x10\n" +
 	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12!\n" +
@@ -1882,7 +1944,9 @@ const file_waystation_v2_sync_proto_rawDesc = "" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12%\n" +
 	"\x0eattachment_ids\x18\x02 \x03(\tR\rattachmentIds\x12\x12\n" +
 	"\x04mode\x18\x03 \x01(\tR\x04mode\"\x12\n" +
-	"\x10InterruptSession\"\x97\x01\n" +
+	"\x10InterruptSession\"6\n" +
+	"\rSessionAccess\x12%\n" +
+	"\x0etakeover_token\x18\x01 \x01(\tR\rtakeoverToken\"\x97\x01\n" +
 	"\rRespondNotice\x12\x1b\n" +
 	"\tnotice_id\x18\x01 \x01(\tR\bnoticeId\x12'\n" +
 	"\x0fnotice_revision\x18\x02 \x01(\x03R\x0enoticeRevision\x12\x1b\n" +
@@ -1979,7 +2043,7 @@ func file_waystation_v2_sync_proto_rawDescGZIP() []byte {
 	return file_waystation_v2_sync_proto_rawDescData
 }
 
-var file_waystation_v2_sync_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_waystation_v2_sync_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_waystation_v2_sync_proto_goTypes = []any{
 	(*ClientFrame)(nil),         // 0: waystation.v2.ClientFrame
 	(*AuthFrame)(nil),           // 1: waystation.v2.AuthFrame
@@ -1991,24 +2055,25 @@ var file_waystation_v2_sync_proto_goTypes = []any{
 	(*CreateSession)(nil),       // 7: waystation.v2.CreateSession
 	(*SendMessage)(nil),         // 8: waystation.v2.SendMessage
 	(*InterruptSession)(nil),    // 9: waystation.v2.InterruptSession
-	(*RespondNotice)(nil),       // 10: waystation.v2.RespondNotice
-	(*UpdateSelection)(nil),     // 11: waystation.v2.UpdateSelection
-	(*ServerFrame)(nil),         // 12: waystation.v2.ServerFrame
-	(*TransientDeltaFrame)(nil), // 13: waystation.v2.TransientDeltaFrame
-	(*HelloFrame)(nil),          // 14: waystation.v2.HelloFrame
-	(*Coverage)(nil),            // 15: waystation.v2.Coverage
-	(*SnapshotFrame)(nil),       // 16: waystation.v2.SnapshotFrame
-	(*EventsFrame)(nil),         // 17: waystation.v2.EventsFrame
-	(*FetchResultFrame)(nil),    // 18: waystation.v2.FetchResultFrame
-	(*QueueSnapshotFrame)(nil),  // 19: waystation.v2.QueueSnapshotFrame
-	(*ResyncFrame)(nil),         // 20: waystation.v2.ResyncFrame
-	(*PingFrame)(nil),           // 21: waystation.v2.PingFrame
-	(*CommandResultFrame)(nil),  // 22: waystation.v2.CommandResultFrame
-	(*RuntimeStatusFrame)(nil),  // 23: waystation.v2.RuntimeStatusFrame
-	(*ErrorFrame)(nil),          // 24: waystation.v2.ErrorFrame
-	(*PongFrame)(nil),           // 25: waystation.v2.PongFrame
-	(*ConversationEvent)(nil),   // 26: waystation.v2.ConversationEvent
-	(*QueueSnapshot)(nil),       // 27: waystation.v2.QueueSnapshot
+	(*SessionAccess)(nil),       // 10: waystation.v2.SessionAccess
+	(*RespondNotice)(nil),       // 11: waystation.v2.RespondNotice
+	(*UpdateSelection)(nil),     // 12: waystation.v2.UpdateSelection
+	(*ServerFrame)(nil),         // 13: waystation.v2.ServerFrame
+	(*TransientDeltaFrame)(nil), // 14: waystation.v2.TransientDeltaFrame
+	(*HelloFrame)(nil),          // 15: waystation.v2.HelloFrame
+	(*Coverage)(nil),            // 16: waystation.v2.Coverage
+	(*SnapshotFrame)(nil),       // 17: waystation.v2.SnapshotFrame
+	(*EventsFrame)(nil),         // 18: waystation.v2.EventsFrame
+	(*FetchResultFrame)(nil),    // 19: waystation.v2.FetchResultFrame
+	(*QueueSnapshotFrame)(nil),  // 20: waystation.v2.QueueSnapshotFrame
+	(*ResyncFrame)(nil),         // 21: waystation.v2.ResyncFrame
+	(*PingFrame)(nil),           // 22: waystation.v2.PingFrame
+	(*CommandResultFrame)(nil),  // 23: waystation.v2.CommandResultFrame
+	(*RuntimeStatusFrame)(nil),  // 24: waystation.v2.RuntimeStatusFrame
+	(*ErrorFrame)(nil),          // 25: waystation.v2.ErrorFrame
+	(*PongFrame)(nil),           // 26: waystation.v2.PongFrame
+	(*ConversationEvent)(nil),   // 27: waystation.v2.ConversationEvent
+	(*QueueSnapshot)(nil),       // 28: waystation.v2.QueueSnapshot
 }
 var file_waystation_v2_sync_proto_depIdxs = []int32{
 	1,  // 0: waystation.v2.ClientFrame.auth:type_name -> waystation.v2.AuthFrame
@@ -2017,36 +2082,37 @@ var file_waystation_v2_sync_proto_depIdxs = []int32{
 	4,  // 3: waystation.v2.ClientFrame.ack:type_name -> waystation.v2.ClientAckFrame
 	5,  // 4: waystation.v2.ClientFrame.fetch:type_name -> waystation.v2.FetchFrame
 	6,  // 5: waystation.v2.ClientFrame.command:type_name -> waystation.v2.CommandFrame
-	21, // 6: waystation.v2.ClientFrame.ping:type_name -> waystation.v2.PingFrame
+	22, // 6: waystation.v2.ClientFrame.ping:type_name -> waystation.v2.PingFrame
 	7,  // 7: waystation.v2.CommandFrame.create_session:type_name -> waystation.v2.CreateSession
 	8,  // 8: waystation.v2.CommandFrame.send_message:type_name -> waystation.v2.SendMessage
 	9,  // 9: waystation.v2.CommandFrame.interrupt_session:type_name -> waystation.v2.InterruptSession
-	10, // 10: waystation.v2.CommandFrame.respond_notice:type_name -> waystation.v2.RespondNotice
-	11, // 11: waystation.v2.CommandFrame.update_selection:type_name -> waystation.v2.UpdateSelection
-	14, // 12: waystation.v2.ServerFrame.hello:type_name -> waystation.v2.HelloFrame
-	16, // 13: waystation.v2.ServerFrame.snapshot:type_name -> waystation.v2.SnapshotFrame
-	17, // 14: waystation.v2.ServerFrame.events:type_name -> waystation.v2.EventsFrame
-	18, // 15: waystation.v2.ServerFrame.fetch_result:type_name -> waystation.v2.FetchResultFrame
-	22, // 16: waystation.v2.ServerFrame.command_result:type_name -> waystation.v2.CommandResultFrame
-	23, // 17: waystation.v2.ServerFrame.runtime:type_name -> waystation.v2.RuntimeStatusFrame
-	19, // 18: waystation.v2.ServerFrame.queue:type_name -> waystation.v2.QueueSnapshotFrame
-	20, // 19: waystation.v2.ServerFrame.resync:type_name -> waystation.v2.ResyncFrame
-	24, // 20: waystation.v2.ServerFrame.error:type_name -> waystation.v2.ErrorFrame
-	25, // 21: waystation.v2.ServerFrame.pong:type_name -> waystation.v2.PongFrame
-	13, // 22: waystation.v2.ServerFrame.transient_delta:type_name -> waystation.v2.TransientDeltaFrame
-	26, // 23: waystation.v2.TransientDeltaFrame.events:type_name -> waystation.v2.ConversationEvent
-	26, // 24: waystation.v2.SnapshotFrame.events:type_name -> waystation.v2.ConversationEvent
-	15, // 25: waystation.v2.SnapshotFrame.coverage:type_name -> waystation.v2.Coverage
-	23, // 26: waystation.v2.SnapshotFrame.runtime:type_name -> waystation.v2.RuntimeStatusFrame
-	27, // 27: waystation.v2.SnapshotFrame.queue:type_name -> waystation.v2.QueueSnapshot
-	26, // 28: waystation.v2.EventsFrame.events:type_name -> waystation.v2.ConversationEvent
-	26, // 29: waystation.v2.FetchResultFrame.events:type_name -> waystation.v2.ConversationEvent
-	27, // 30: waystation.v2.QueueSnapshotFrame.queue:type_name -> waystation.v2.QueueSnapshot
-	31, // [31:31] is the sub-list for method output_type
-	31, // [31:31] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	11, // 10: waystation.v2.CommandFrame.respond_notice:type_name -> waystation.v2.RespondNotice
+	12, // 11: waystation.v2.CommandFrame.update_selection:type_name -> waystation.v2.UpdateSelection
+	10, // 12: waystation.v2.CommandFrame.session_access:type_name -> waystation.v2.SessionAccess
+	15, // 13: waystation.v2.ServerFrame.hello:type_name -> waystation.v2.HelloFrame
+	17, // 14: waystation.v2.ServerFrame.snapshot:type_name -> waystation.v2.SnapshotFrame
+	18, // 15: waystation.v2.ServerFrame.events:type_name -> waystation.v2.EventsFrame
+	19, // 16: waystation.v2.ServerFrame.fetch_result:type_name -> waystation.v2.FetchResultFrame
+	23, // 17: waystation.v2.ServerFrame.command_result:type_name -> waystation.v2.CommandResultFrame
+	24, // 18: waystation.v2.ServerFrame.runtime:type_name -> waystation.v2.RuntimeStatusFrame
+	20, // 19: waystation.v2.ServerFrame.queue:type_name -> waystation.v2.QueueSnapshotFrame
+	21, // 20: waystation.v2.ServerFrame.resync:type_name -> waystation.v2.ResyncFrame
+	25, // 21: waystation.v2.ServerFrame.error:type_name -> waystation.v2.ErrorFrame
+	26, // 22: waystation.v2.ServerFrame.pong:type_name -> waystation.v2.PongFrame
+	14, // 23: waystation.v2.ServerFrame.transient_delta:type_name -> waystation.v2.TransientDeltaFrame
+	27, // 24: waystation.v2.TransientDeltaFrame.events:type_name -> waystation.v2.ConversationEvent
+	27, // 25: waystation.v2.SnapshotFrame.events:type_name -> waystation.v2.ConversationEvent
+	16, // 26: waystation.v2.SnapshotFrame.coverage:type_name -> waystation.v2.Coverage
+	24, // 27: waystation.v2.SnapshotFrame.runtime:type_name -> waystation.v2.RuntimeStatusFrame
+	28, // 28: waystation.v2.SnapshotFrame.queue:type_name -> waystation.v2.QueueSnapshot
+	27, // 29: waystation.v2.EventsFrame.events:type_name -> waystation.v2.ConversationEvent
+	27, // 30: waystation.v2.FetchResultFrame.events:type_name -> waystation.v2.ConversationEvent
+	28, // 31: waystation.v2.QueueSnapshotFrame.queue:type_name -> waystation.v2.QueueSnapshot
+	32, // [32:32] is the sub-list for method output_type
+	32, // [32:32] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_waystation_v2_sync_proto_init() }
@@ -2071,8 +2137,9 @@ func file_waystation_v2_sync_proto_init() {
 		(*CommandFrame_InterruptSession)(nil),
 		(*CommandFrame_RespondNotice)(nil),
 		(*CommandFrame_UpdateSelection)(nil),
+		(*CommandFrame_SessionAccess)(nil),
 	}
-	file_waystation_v2_sync_proto_msgTypes[12].OneofWrappers = []any{
+	file_waystation_v2_sync_proto_msgTypes[13].OneofWrappers = []any{
 		(*ServerFrame_Hello)(nil),
 		(*ServerFrame_Snapshot)(nil),
 		(*ServerFrame_Events)(nil),
@@ -2091,7 +2158,7 @@ func file_waystation_v2_sync_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_waystation_v2_sync_proto_rawDesc), len(file_waystation_v2_sync_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   21,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
